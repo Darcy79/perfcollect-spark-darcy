@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """APK 应用名（label）提取 —— 无 aapt 时的纯 Python 方案。
 
-荣耀等 ROM 不带 aapt，`dumpsys package` 也没有 label 字段。改用设备自带 unzip
+部分 ROM 不带 aapt，`dumpsys package` 也没有 label 字段。改用设备自带 unzip
 提取 APK 内的两个二进制文件，在本机解析出应用名：
 
   1) AndroidManifest.xml（AXML，Android binary XML）→ 解析出 <application
@@ -9,7 +9,7 @@
      则拿到资源 ID。
   2) resources.arsc → 按资源 ID 定位 string 类型的 entry，取全局字符串池里的值。
 
-2026-08-21 荣耀 ADT-AN00（Android 14）真机验证。仅标准库，无外部依赖。
+2026-08-21 Android 14 设备真机验证。仅标准库，无外部依赖。
 
 内存安全（2026-08-21 加固）：解析的是不可信的二进制内容（异常/恶意/损坏 APK），
 所有长度、数量、偏移字段都按"数据区实际容纳能力"做上限校验，防止超大值一次性
@@ -311,7 +311,7 @@ def parse_arsc_label(data, res_id):
 
 # ---------------- 对外入口 ----------------
 
-def _extract(adb, apk_path, entry, timeout=20, max_size=10 * 1024 * 1024):
+def _extract(adb, apk_path, entry, timeout=20, max_size=10 * 1024 * 1024, diagnostics=None):
     """用设备自带 unzip 提取 APK 内条目（exec-out 裸参数，保留二进制）。
 
     ⚠️ 用 exec-out 直传 unzip 参数（无管道、无引号）：Windows adb 客户端对
@@ -348,10 +348,14 @@ def _extract(adb, apk_path, entry, timeout=20, max_size=10 * 1024 * 1024):
                 break
             total += len(chunk)
             if total > max_size:
+                if diagnostics is not None:
+                    diagnostics["reason"] = "extract_size_limit"
                 proc.kill()
                 return None
             buf.append(chunk)
     except Exception:
+        if diagnostics is not None:
+            diagnostics["reason"] = "extract_read_failed"
         proc.kill()
         return None
     finally:
@@ -364,40 +368,67 @@ def _extract(adb, apk_path, entry, timeout=20, max_size=10 * 1024 * 1024):
         except Exception:
             proc.kill()
     if state["timeout"]:
+        if diagnostics is not None:
+            diagnostics["reason"] = "extract_timeout"
         return None   # 超时得到的是截断数据，不能当有效内容解析
     return b"".join(buf)
 
 
-def _apk_label_once(adb, apk_path):
+def _apk_label_once(adb, apk_path, *, diagnostics=None, cancelled=None):
     """对单个 apk 文件解析应用名。成功返回字符串，失败返回 None。"""
+    diagnostic = diagnostics if diagnostics is not None else {}
+    diagnostic.clear()
     try:
+        if cancelled is not None and cancelled():
+            diagnostic["reason"] = "cancelled"
+            return None
+        diagnostic["stage"] = "manifest"
         # 大 APK（微信/QQ/浏览器等）unzip 提取慢，timeout 到点即跳过（显示包名），
         # 避免单个大包拖死整体解析；中小包（游戏/工具）秒级完成。
         # manifest 超过 10MB 属异常，直接放弃该文件不进内存。
         axml = _extract(adb, apk_path, "AndroidManifest.xml",
-                        timeout=8, max_size=_MAX_AXML_SIZE)
+                        timeout=8, max_size=_MAX_AXML_SIZE, diagnostics=diagnostic)
+        if cancelled is not None and cancelled():
+            diagnostic["reason"] = "cancelled"
+            return None
         if not axml or len(axml) < 8:
+            diagnostic.setdefault("reason", "manifest_unavailable_or_invalid")
             return None
         label, res_id = parse_axml_label(axml)
         if label:
+            diagnostic["reason"] = "found" if label.strip() else "label_empty"
             return label.strip() or None
         if res_id:
+            if cancelled is not None and cancelled():
+                diagnostic["reason"] = "cancelled"
+                return None
+            diagnostic["stage"] = "resources"
             arsc = _extract(adb, apk_path, "resources.arsc",
-                            timeout=12, max_size=_MAX_ARSC_SIZE)
+                            timeout=12, max_size=_MAX_ARSC_SIZE, diagnostics=diagnostic)
+            if cancelled is not None and cancelled():
+                diagnostic["reason"] = "cancelled"
+                return None
             if arsc and len(arsc) > 8:
                 v = parse_arsc_label(arsc, res_id)
                 if v:
+                    diagnostic["reason"] = "found" if v.strip() else "label_empty"
                     return v.strip() or None
-    except Exception:
+                diagnostic["reason"] = "base_resource_unresolved_or_unsupported"
+            else:
+                diagnostic.setdefault("reason", "base_resources_unavailable_or_invalid")
+        else:
+            diagnostic["reason"] = "manifest_label_missing_or_unsupported"
+    except Exception as exc:
+        diagnostic.update(reason="apk_lookup_exception", exception_type=type(exc).__name__[:80])
         return None
     return None
 
 
-def get_apk_label(adb, pkg, apk_path):
+def get_apk_label(adb, pkg, apk_path, *, diagnostics=None, cancelled=None):
     """提取应用名（仅解析 base.apk）。
 
     多 APK 应用的 label 资源可能在 split apk 里，但 split 同样是大文件、
     解析成本高，且实测价值有限（qmqswd 无 split 也解析不出），
     为控制整体解析耗时，本版不做 split 补查。
     """
-    return _apk_label_once(adb, apk_path)
+    return _apk_label_once(adb, apk_path, diagnostics=diagnostics, cancelled=cancelled)

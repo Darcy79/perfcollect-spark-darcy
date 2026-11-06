@@ -11,7 +11,8 @@ from adb import Adb
 from adb_fps import FpsShellError
 from fps_probe import FpsDeltaDecoder, FpsProbe, select_fps_probe
 from metrics.fps import FpsCollector
-from sampling import SamplerScheduler, MetricMailbox, sample_metric_once
+from sampling import SamplerScheduler, MetricMailbox
+from android_sampling import sample_android_metric_once as sample_metric_once
 from target_context import TargetContext
 
 TOKEN = "a" * 32

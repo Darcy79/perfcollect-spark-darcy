@@ -79,7 +79,7 @@ class TestSamplingConfig(unittest.TestCase):
             config = Path(folder) / "sampling.json"
             output = Path(folder) / "output"
             config.write_text('{"cpu": 0.01}', encoding="utf-8")
-            with patch.object(sys, "argv", ["main.py", "--sampling-config", str(config), "--output", str(output)]), patch.object(main, "load_config", return_value={}), patch.object(main, "Adb") as adb, contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(sys, "argv", ["main.py", "--sampling-config", str(config), "--output", str(output)]), patch("android_capture.load_config", return_value={}), patch("android_capture.AndroidPreparation") as adb, contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     main.main()
                 self.assertEqual(raised.exception.code, 2)

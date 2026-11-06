@@ -1,0 +1,61 @@
+{
+  "provenance": "synthetic",
+  "session_id": "ios-offline-i2",
+  "platform": "ios",
+  "cases": [
+    {
+      "file": "normal_missing.events.jsonl",
+      "expected_samples": 5,
+      "expected_status": "complete",
+      "expected_error_contains": null
+    },
+    {
+      "file": "twenty_samples.events.jsonl",
+      "expected_samples": 20,
+      "expected_status": "complete",
+      "expected_error_contains": null
+    },
+    {
+      "file": "ten_samples.events.jsonl",
+      "expected_samples": 10,
+      "expected_status": "complete",
+      "expected_error_contains": null
+    },
+    {
+      "file": "same_event_retry.events.jsonl",
+      "expected_samples": 10,
+      "expected_status": "complete",
+      "expected_error_contains": null
+    },
+    {
+      "file": "new_seq_reused_batch_rejected.events.jsonl",
+      "expected_samples": 10,
+      "expected_status": null,
+      "expected_error_contains": "duplicate/invalid batch ID"
+    },
+    {
+      "file": "same_seq_conflict_rejected.events.jsonl",
+      "expected_samples": 10,
+      "expected_status": null,
+      "expected_error_contains": "same event ID with different content"
+    },
+    {
+      "file": "source_regression_failed.events.jsonl",
+      "expected_samples": 10,
+      "expected_status": "failed",
+      "expected_error_contains": null
+    },
+    {
+      "file": "later_batch_failed.events.jsonl",
+      "expected_samples": 10,
+      "expected_status": "failed",
+      "expected_error_contains": null
+    },
+    {
+      "file": "first_batch_failed.events.jsonl",
+      "expected_samples": 0,
+      "expected_status": "failed",
+      "expected_error_contains": null
+    }
+  ]
+}

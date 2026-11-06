@@ -1,0 +1,93 @@
+import sys
+from pathlib import Path
+import unittest
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'collector'))
+from platform_live import LiveBatchProjection
+
+def sample(t,value,unit='widgets'):
+    return {'source_timestamp':{'value':t,'unit':'ms'},'metrics':{'custom':{'value':value,'unit':unit}}}
+
+class LiveProjectionTests(unittest.TestCase):
+    def test_sample_cadence_and_delivery_cadence_are_separate(self):
+        live = LiveBatchProjection()
+        live.accept([sample(i*1000,i) for i in range(10)], 100,
+                    received_monotonic_ns=1000000000, persist_ms=2)
+        state = live.accept([sample(i*1000,i) for i in range(10,20)], 1,
+                            received_monotonic_ns=14000000000, persist_ms=3)
+        self.assertEqual(state['platform_source_interval_ms'], 1000)
+        self.assertEqual(state['platform_arrival_interval_ms'], 13000)
+        self.assertEqual(state['platform_persist_ms'], 3)
+
+    def test_one_sample_batches_publish_immediately_and_keep_target_snapshot(self):
+        live=LiveBatchProjection()
+        item=sample(0,7);item['target']={'app_id':'com.host','process_id':42,'process_instance':{'status':'unverified'}}
+        first=live.accept([item],0,received_monotonic_ns=0)
+        self.assertEqual(first['platform_series'][0]['values']['custom'],7)
+        self.assertIsNone(first['platform_arrival_interval_ms'])
+        item['target']['process_instance']['status']='modified'
+        self.assertEqual(first['platform_target']['process_instance']['status'],'unverified')
+        second=live.accept([sample(1000,8)],1,received_monotonic_ns=1000000000)
+        self.assertEqual(second['platform_batches'],2)
+        self.assertEqual(second['platform_arrival_interval_ms'],1000)
+
+    def test_high_rate_projection_keeps_origin_and_reports_eviction(self):
+        live = LiveBatchProjection()
+        for i in range(0, 1800, 10):
+            state = live.accept([sample(j * 1000 / 60, j) for j in range(i, i + 10)], i)
+        self.assertEqual(len(state['platform_series']), 1200)
+        self.assertEqual(state['platform_display_omitted'], 600)
+        self.assertEqual(state['platform_origin'], 0)
+        self.assertEqual(state['platform_series'][-1]['values']['custom'], 1799)
+
+    def test_retains_bounded_latest_points_without_changing_batch(self):
+        live=LiveBatchProjection(2)
+        samples=[sample(i,i) for i in range(4)]
+        state=live.accept(samples,10)
+        self.assertEqual([p['time'] for p in state['platform_series']],[2,3])
+        self.assertEqual(len(samples),4)
+        self.assertEqual(state['platform_batches'],1)
+        self.assertEqual(state['platform_last_batch_at'],10)
+
+    def test_missing_and_non_numeric_are_not_zero(self):
+        state=LiveBatchProjection().accept([sample(1,None),sample(2,False),sample(3,[1])],10)
+        self.assertEqual([p['values']['custom'] for p in state['platform_series']],[None,None,None])
+
+    def test_changed_semantics_are_explicit(self):
+        live=LiveBatchProjection()
+        live.accept([sample(1,1)],10)
+        state=live.accept([sample(2,1,'other')],20)
+        self.assertEqual(state['platform_changed_metrics'],['custom'])
+        self.assertEqual(state['platform_batches'],2)
+
+    def test_new_session_has_no_old_history(self):
+        LiveBatchProjection().accept([sample(1,1)],10)
+        self.assertEqual(list(LiveBatchProjection().points),[])
+
+    def test_sparse_updates_retain_descriptors_without_copying_old_values_into_points(self):
+        live=LiveBatchProjection()
+        first=sample(0,7);first['observation_mode']='metric_update'
+        live.accept([first],0)
+        second={'source_timestamp':{'value':500,'unit':'ms'},'observation_mode':'metric_update',
+                'metrics':{'fps':{'value':60,'unit':'fps','scope':'display'}}}
+        state=live.accept([second],.5)
+        self.assertEqual(state['platform_latest']['custom']['value'],7)
+        self.assertEqual(state['platform_latest']['custom']['display_observed_timestamp']['value'],0)
+        self.assertNotIn('custom',state['platform_series'][-1]['values'])
+        self.assertEqual(state['platform_series'][-1]['observation_mode'],'metric_update')
+        third=sample(1000,None);third['observation_mode']='metric_update'
+        state=live.accept([third],1)
+        self.assertEqual(state['platform_metric_interval_ms']['custom'],1000)
+        self.assertIsNone(state['platform_latest']['custom']['value'])
+        self.assertEqual(state['platform_metric_numeric_counts']['custom'],1)
+        self.assertEqual(state['platform_metric_numeric_counts']['fps'],1)
+        self.assertEqual(state['platform_latest']['fps']['display_observed_timestamp']['value'],500)
+
+    def test_window_reason_change_is_not_a_new_measurement_definition(self):
+        live=LiveBatchProjection();first=sample(0,None)
+        first['metrics']['custom']['window']={'value':None,'unit':'s','reason':'warming up'}
+        live.accept([first],0)
+        second=sample(1000,60)
+        second['metrics']['custom']['window']={'value':None,'unit':'s','reason':'native interval unknown'}
+        self.assertEqual(live.accept([second],1)['platform_changed_metrics'],[])
+        second['source_timestamp']['value']=2000;second['metrics']['custom']['scale']='changed'
+        self.assertEqual(live.accept([second],2)['platform_changed_metrics'],['custom'])

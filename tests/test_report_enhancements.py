@@ -21,15 +21,15 @@ class TestReportEnhancements(unittest.TestCase):
             os.mkdir(folder)
             html_path = os.path.join(folder, "perfcollect_20260929_100010.html")
             rows = [
-                {"event": "meta", "device": {"model": "ADT-AN00",
-                 "market_name": "Magic3 Pro"}, "proc_name": "com.example.game",
+                {"event": "meta", "device": {"model": "MODEL-A",
+                 "market_name": "Test Model A"}, "proc_name": "com.example.game",
                  "cores": 8},
                 {"t_ms": 0}, {"t_ms": 2500},
             ]
             export_html(rows, html_path)
             with open(html_path, encoding="utf-8") as stream:
                 page = stream.read()
-            for value in ("生成时目录", "20260929_100010", "Magic3 Pro",
+            for value in ("生成时目录", "20260929_100010", "Test Model A",
                           "com.example.game", "2.5 秒", "8", "打开所在文件夹",
                           "下载 ZIP", "reportNameFromLocation"):
                 self.assertIn(value, page)

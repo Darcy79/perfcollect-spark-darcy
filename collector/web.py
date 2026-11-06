@@ -23,9 +23,9 @@ web.add_sample(row)，页面通过轮询 /api/latest 实时刷新。
     POST /api/annotations    新增/删除性能区间备注
 """
 
+from pathlib import Path
 import json
 import os
-import random
 import re
 import shutil
 import socket
@@ -43,7 +43,8 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-from android_queries import AndroidQueries
+from workspace_targets import DirectApplicationTargets
+from capture_storage import report_partition
 from timeline_annotations import AnnotationStore
 from run_lock import is_run_active
 from report_view import enhance_served_report
@@ -51,15 +52,22 @@ from sample_diagnostics import load_diagnostics
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
 RING_SIZE = 600  # 默认2Hz报告保留约5分钟；只影响实时缓存
-# 已装应用 label 缓存（避免每次下拉都逐包 aapt 解析）：按设备序列号分 key
-APP_LABEL_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".app_labels.json")
 _REPORT_STAMP = re.compile(r"(?:^|_)(\d{8}_\d{6})\.jsonl$")
 _DIR_STAMP = re.compile(r"(?:^|_)(\d{8}_\d{6})$")
 _WINDOWS_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
 _REPORT_ARTIFACT_SUFFIXES = (
     ".jsonl", ".html", ".csv", ".annotations.json",
-    ".events.jsonl", ".samples.jsonl", ".crash.log", ".jsonl.remark.txt",
+    ".events.jsonl", ".samples.jsonl", ".crash.log", ".jsonl.remark.txt", ".evidence.json",
 )
+
+
+def _is_report_sidecar(name):
+    normalized = str(name).replace('\\','/')
+    return (normalized.endswith(('.events.jsonl','.samples.jsonl','.native.jsonl'))
+            or normalized.endswith('/owned-raw/segments.jsonl')
+            or '/ios-fps-native/' in '/' + normalized
+            or '/ios-continuous/' in '/' + normalized
+            or '/_preparation/' in '/' + normalized)
 
 
 def open_report_folder(folder):
@@ -151,9 +159,6 @@ def open_browser_when_ready(port, path="/", timeout=5.0, opener=None):
         target=_wait_and_open, daemon=True, name="open-browser")
     thread.start()
     return thread
-# label 解析失败后的重试间隔（秒）：失败也写缓存（fail 标记），
-# 期间不再重复昂贵的 unzip 解析（此前失败不缓存导致每次下拉都重解析）
-LABEL_RETRY_INTERVAL = 24 * 3600.0
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
@@ -211,10 +216,10 @@ def trim_report_cache(cache, points, max_entries, max_points):
 
 
 class WebServer:
-    def __init__(self, port=8080, output_dir="output", adb=None, switch_cb=None,
-                 process_pattern="appbrand", device_queries=None):
+    def __init__(self, port=8080, output_dir="output", switch_cb=None,
+                 process_pattern="", target_queries=None):
         self.port = port
-        self.process_pattern = process_pattern   # 启动向导探测用（如 appbrand）
+        self.process_pattern = process_pattern
         self.output_dir = os.path.abspath(output_dir)
         self.latest = []            # 环形缓冲
         self._seq = 0               # 采样序号：SSE 用它作增量游标（替代 count）
@@ -222,23 +227,17 @@ class WebServer:
                        "run_id": "", "report_name": "", "started_at": None,
                        "target": None, "process_pattern": "",
                        "outdir": os.path.abspath(output_dir)}
+        self.platform_apps = None
         self.preparation = None     # persistent pre-capture workspace (optional)
-        self.adb = adb              # 采集器注入的 adb 实例（离线看板为 None）
-        self.device_queries = AndroidQueries() if device_queries is None else device_queries
+        self.device_context = None
+        self._abort_device_tasks = lambda: None
         self.switch_cb = switch_cb  # 采集器注入的热切换回调 apply_target(package, pattern)
         self._stop_cb = None        # 采集器注入的停止采集回调（复用 Ctrl+C 停止路径）
         self._shutdown_cb = None    # 采集器注入的彻底退出回调（停止采集 + 结束进程）
-        self._resolving = False     # 后台应用名(label)解析进行中
-        self._abort_label = threading.Event()  # 中止后台 label 解析（停止采集时置位）
         self._lock = threading.Lock()
         self._httpd = None
         self._thread = None
-        # label 缓存文件读写锁：串行化 HTTP 线程读、后台线程写，
-        # 避免"读-改-写"竞态覆盖其他设备记录或产生半截 JSON
-        self._labels_file_lock = threading.Lock()
-        # 失败缓存的随机抖动（0~1h）：防止大量包在同一时刻到期引发解析风暴
-        self._label_retry_jitter = random.uniform(0, 3600)
-        # /api/runs 行数缓存：{rel: (mtime_ns, size, n, has_meta)}，历史文件不可变，
+        # /api/runs 行数缓存：{rel: (mtime_ns, size, n, has_meta, platform, report_format)}，历史文件不可变，
         # 只对 (mtime,size) 变化的文件重算行数（2026-08-21，output 27MB 不再每次全读）；
         # has_meta 记录首行是否 meta 行（v41 起），组响应时 points = n - has_meta
         self._runs_lines = {}
@@ -264,12 +263,49 @@ class WebServer:
         # 避免重复全文解析
         self._report_lock = threading.Lock()
         # ---- 启动向导（2026-09-11）----
-        # 探测缓存（TTL 8s）：探测需多次 adb 往返 + ~0.8s 增量采样，避免连点"刷新探测"打爆设备
-        self._probe_cache = (0.0, None)
+        # Candidate caching and device queries are owned by the injected strategy.
+        self._target_queries = target_queries
+        self._direct_targets = DirectApplicationTargets()
+        self._target_generation = 0
         self._probe_lock = threading.Lock()
         # 用户"开始采集"请求：/api/start 写入，main.py 用 take_start_request() 轮询取走
         self._start_req = None
         self.annotations = AnnotationStore(self.output_dir)
+
+    def attach_device_services(self, *, context, targets, applications, abort, process_pattern=""):
+        """Bind an adapter-owned service bundle; the platform never constructs it."""
+        with self._lock:
+            with self._probe_lock:
+                self._retire_device_services()
+                self.device_context = context
+                self._target_queries = targets
+                self.platform_apps = applications
+                self._abort_device_tasks = abort
+                self.process_pattern = process_pattern
+                self._target_generation += 1
+
+    def detach_device_services(self):
+        """Retire adapter work while retaining recorded data and history state."""
+        with self._lock:
+            with self._probe_lock:
+                self._retire_device_services()
+
+    def _retire_device_services(self):
+        # Caller holds both state and probe locks.
+        self._abort_device_tasks()
+        if self._target_queries is not None:
+            self._target_queries.invalidate()
+        self._abort_device_tasks = lambda: None
+        self._target_queries = None
+        self.device_context = None
+        self.platform_apps = None
+        self.process_pattern = ''
+        self._target_generation += 1
+        self._start_req = None
+
+    @property
+    def target_queries(self):
+        return self._target_queries if self._target_queries is not None else self._direct_targets
 
     # ---------------- 采集器调用 ----------------
     def add_sample(self, row):
@@ -285,92 +321,122 @@ class WebServer:
             self.status.update(kw)
 
     def set_pending_target(self, package, process_pattern=""):
-        """更新尚未开始采集的目标，并让启动向导按新目标重新判定。
-
-        普通 APK（空 ``process_pattern``）启动时由 ``PidResolver`` 按包名解析
-        主进程，不需要经过微信 AppBrand 候选 PID 选择；带进程模式的目标仍走
-        原有候选探测，避免微信多实例时静默采错进程。
-        """
+        """Update pending target and invalidate previous candidate selections."""
         pattern = process_pattern or ""
-        with self._probe_lock:
-            self.process_pattern = pattern
-            self._probe_cache = (0.0, None)
-        self.set_status(target=package, process_pattern=pattern)
+        with self._lock:
+            with self._probe_lock:
+                self.process_pattern = pattern
+                self._target_generation += 1
+                self.target_queries.invalidate()
+            self.status.update(target=package, process_pattern=pattern)
 
     # ---------------- 启动向导（2026-09-11）----------------
     # 设计：探测只读、不写任何采集数据；用户在看板上选定进程后 /api/start 记录请求，
     # main.py 轮询 take_start_request() 取走后**才开始创建 jsonl 并采样**——避免"先采
     # 了错进程再切"造成脏数据（2026-09-11 真机事故：采到 appbrand0 而非游戏的 appbrand1）。
-    def probe_candidates(self, force=False):
-        """返回启动方式；普通 APK 直启，进程模式目标执行只读候选探测。"""
-        with self._lock:
-            target = self.status.get("target")
+    def _target_snapshot(self):
+        # Caller holds _lock; target changes use the same lock ordering.
         with self._probe_lock:
-            pattern = self.process_pattern
-        if not pattern:
-            return {
-                "ok": True,
-                "direct": True,
-                "target": target,
-                "candidates": [],
-                "layer": {"name": None, "appbrand_index": None},
-            }
-        now = time.time()
-        with self._probe_lock:
-            ts, cached = self._probe_cache
-            if not force and cached is not None and (now - ts) < 8.0:
-                return cached
-        if not self.adb:
-            res = {"ok": False, "error": "看板未连接采集器（离线模式无法探测进程）",
-                   "candidates": [], "layer": {"name": None, "appbrand_index": None}}
-        else:
-            try:
-                res = self.device_queries.probe_candidates(self.adb, pattern)
-            except Exception as e:
-                res = {"ok": False, "error": f"探测失败: {e}", "candidates": [],
-                       "layer": {"name": None, "appbrand_index": None}}
-        with self._probe_lock:
-            self._probe_cache = (time.time(), res)
-        return res
+            return self._target_generation, (self.device_context, self.process_pattern, self.status.get("target"))
 
-    def request_start(self, pid=None):
-        """记录开始请求；普通 APK 自动解析主进程，进程模式目标校验候选 pid。"""
+    def probe_candidates(self, force=False):
         with self._lock:
-            target = self.status.get("target")
-            phase = self.status.get("phase")
-            if self.preparation and (phase != "waiting" or self._start_req is not None):
+            generation, context = self._target_snapshot()
+            strategy = self.target_queries
+        result = strategy.probe(context, force=force)
+        if result.get('direct') and isinstance(self.status.get('platform_capture_notice'),str):
+            result = dict(result)
+            result['presentation'] = {**result.get('presentation',{}), 'notice':self.status['platform_capture_notice']}
+            plan=self.status.get('platform_default_capture_window') or {}
+            result['capture_rounds'] = plan.get('rounds')
+            result['capture_start_label'] = plan.get('start_label')
+        with self._lock:
+            if self._target_snapshot() != (generation, context):
+                return {"ok": False, "error": "目标或设备已切换，请重新探测。", "candidates": []}
+        return result
+
+    def request_start(self, pid=None, selection_id=None, hosted_scene=None, capture_route=None, capture_profile=None, capture_options=None):
+        """Resolve via the target policy, then atomically claim the workspace state."""
+        with self._lock:
+            if getattr(self, '_candidate_observing', False):
+                return False, '正在读取候选CPU/内存，请等待完成。'
+            if capture_profile is not None:
+                profiles=self.status.get('platform_capture_profiles') or []
+                if (self.status.get('capture_format') != 'perfcollect-platform-v1' or
+                        self.status.get('platform_capture_profiles_platform') != self.status.get('platform') or
+                        capture_profile not in {p['id'] for p in profiles} or
+                        self.status.get('phase') != 'waiting' or capture_route is not None or
+                        (selection_id is not None and not any(p.get('id')==capture_profile and p.get('process_selection') is True for p in profiles))):
+                    return False, '当前准备状态不支持此采集方案。'
+            if capture_options is not None:
+                advertised=next((p for p in profiles if p['id']==capture_profile),{}) if capture_profile is not None else {}
+                allowed={p['id'] for p in advertised.get('options',[])}
+                if (capture_profile is None or not isinstance(capture_options,dict) or
+                        set(capture_options)-allowed or any(type(v) is not bool for v in capture_options.values())):
+                    return False, '当前采集方案不支持这些选项。'
+                capture_options=dict(capture_options)
+            if capture_route is not None and (capture_route != 'finite_stream_probe' or self.status.get('supports_stream_probe') is not True):
+                return False, '当前后端不支持此逐样本验证入口。'
+            if hosted_scene is not None:
+                if self.status.get('supports_hosted_scene') is not True or self.status.get('capture_format') != 'perfcollect-platform-v1':
+                    return False, '当前采集入口不支持宿主场景绑定。'
+                if not isinstance(hosted_scene, str) or not hosted_scene.strip() or len(hosted_scene.encode('utf-8')) > 256 or any(ord(c) < 32 for c in hosted_scene):
+                    return False, '请填写小程序场景备注（最多256字节，不含控制字符）。'
+            if self.preparation and (self.status.get("phase") != "waiting" or self._start_req is not None):
                 return False, "请完成设备和目标准备；采集中或保存时不能重复开始。"
-        with self._probe_lock:
-            pattern = self.process_pattern
-        if not pattern:
-            if not target:
-                return False, "请先选择要采集的应用"
-            with self._lock:
-                if self.preparation and (self.status.get("phase") != "waiting" or self._start_req is not None):
-                    return False, "已有开始请求，请稍候。"
-                if self.preparation:
-                    self.status["phase"] = "starting"
-                self._start_req = {"pid": None, "name": target,
-                                   "ts": time.time()}
-            return True, None
-        try:
-            pid = int(pid)
-        except (TypeError, ValueError):
-            return False, "pid 非法"
-        res = self.probe_candidates(force=False)
-        cands = {c.get("pid"): c for c in (res.get("candidates") or [])}
-        if not cands:
-            return False, res.get("error") or "没有可用的候选进程（请先刷新探测）"
-        if pid not in cands:
-            return False, f"pid {pid} 不在当前候选列表中（请刷新探测后重新选择）"
+            generation, context = self._target_snapshot()
+            strategy = self.target_queries
+        if selection_id is not None:
+            selector = getattr(strategy, 'select_token', None)
+            if selector is None:
+                return False, '当前目标策略不支持候选选择标识。'
+            selected, error = selector(context, selection_id)
+        else:
+            selected, error = strategy.select(context, pid)
+        if error:
+            return False, error
         with self._lock:
+            current_generation, current_context = self._target_snapshot()
+            if current_generation != generation or current_context != context:
+                return False, "目标或设备已切换，请重新选择。"
             if self.preparation and (self.status.get("phase") != "waiting" or self._start_req is not None):
                 return False, "已有开始请求，请稍候。"
+            if getattr(self, '_candidate_observing', False):
+                return False, '正在读取候选CPU/内存，请等待完成。'
             if self.preparation:
                 self.status["phase"] = "starting"
-            self._start_req = {"pid": pid, "name": cands[pid].get("name"),
-                               "ts": time.time()}
+            self._start_req = {**selected, "ts": time.time()}
+            if capture_profile is not None:
+                self._start_req['capture_profile'] = capture_profile
+            if capture_options is not None:
+                self._start_req['capture_options'] = capture_options
+            if capture_route is not None:
+                self._start_req['capture_route'] = capture_route
+            if hosted_scene is not None:
+                self._start_req['hosted_scene'] = hosted_scene
         return True, None
+
+    def observe_candidate(self, selection_id):
+        with self._lock:
+            if self.status.get('phase') != 'waiting':
+                return {'ok': False, 'error': '仅准备阶段可读取候选CPU/内存。'}
+            generation, context = self._target_snapshot()
+            strategy = self.target_queries
+            if getattr(self, '_candidate_observing', False):
+                return {'ok': False, 'error': '正在读取候选，请等待完成。'}
+            self._candidate_observing = True
+        try:
+            observe = getattr(strategy, 'observe_token', None)
+            if observe is None:
+                return {'ok': False, 'error': '当前后端不支持候选观测。'}
+            result = observe(context, selection_id)
+            with self._lock:
+                if self._target_snapshot() != (generation, context) or self.status.get('phase') != 'waiting':
+                    return {'ok': False, 'error': '目标或设备已切换，本次观测不再显示。'}
+            return result
+        finally:
+            with self._lock:
+                self._candidate_observing = False
 
     def take_start_request(self):
         """取走"开始采集"请求（main.py 轮询用）；无请求返回 None。"""
@@ -395,178 +461,21 @@ class WebServer:
 
     def abort_label_resolve(self):
         """请求中止后台 label 解析（停止采集时调用，避免解析线程空转）。"""
-        self._abort_label.set()
+        self._abort_device_tasks()
 
     def clear_latest(self):
         """清空实时缓冲（切换被测目标后新目标从零开始显示）。"""
         with self._lock:
             self.latest = []
 
-    # ---------------- 已装应用名（label）解析 ----------------
-    # label 解析较慢（逐包 unzip + Python 解析，adb 并发被 server 串行化、并行无效），
-    # 采用懒解析：下拉秒回缓存/包名，后台串行补齐，前端轮询刷新。
     def list_device_apps(self, force=False):
-        """adb 列出已装第三方应用（pm list packages -3 -f），尝试解析应用名（label）。
-
-        label 来源：设备自带 aapt（部分 ROM 有 /system/bin/aapt）→ `aapt dump badging`
-        解析 application-label；解析结果缓存到本地 .app_labels.json（按 serial 分 key）。
-        无 aapt / 解析失败 → label 回退为包名（不影响点选切换）。
-
-        包列表结果带 60s TTL 缓存，避免每次打开下拉/刷新都全量 pm list；
-        force=True（?force=1，刷新按钮用）绕过缓存强制重新扫描。
-        """
-        adb = self.adb
-        if not adb:
+        provider = self.platform_apps
+        if provider is None:
             return {"ok": False, "apps": [], "error": "请先在页面连接手机并选择采集方式"}
-        serial = adb.serial
-        scanned, err = self.device_queries.scan_apps(adb, force=force)
-        if err:
-            return {"ok": False, "apps": [], "error": err}
-        # 浅拷贝条目：缓存里的 dict 是共享引用，本次响应会 pop 掉 apk，
-        # 直接改缓存对象会导致下次请求 KeyError
-        apps = [dict(a) for a in scanned]
-        labels = self._load_app_labels(serial)
-        # 需要解析的包：无缓存，或失败条目已过 24h 重试期。
-        # 后台串行解析（adb 并发被 server 串行化，并行无效），
-        # 本次下拉先显示包名，前端轮询自动刷新。
-        todo = [(a["pkg"], a["apk"]) for a in apps
-                if a["apk"] and self._need_resolve(labels.get(a["pkg"]))]
-        # resolving = 后台是否正在解析（含上次请求已启动的线程）；
-        # 不能只返回"本次是否启动"，否则后台在跑时前端会停止轮询。
-        resolving = False
-        with self._lock:
-            if todo and not self._resolving and self.adb is adb and not self._abort_label.is_set():
-                self._resolving = True
-                threading.Thread(
-                    target=self._resolve_labels_async,
-                    args=(serial, todo, adb, self._abort_label),
-                    daemon=True,
-                ).start()
-            resolving = self._resolving
-        for a in apps:
-            a["label"] = self._label_text(labels.get(a["pkg"])) or a["pkg"]
-            a.pop("apk", None)
-        return {"ok": True, "apps": apps, "resolving": resolving}
-
-    def _label_expired(self, ts):
-        """失败 label 是否到达重试时间（24h 基础间隔 + 随机抖动）。"""
-        return (ts or 0) + LABEL_RETRY_INTERVAL + self._label_retry_jitter <= time.time()
-
-    def _normalize_label(self, v):
-        """把缓存条目归一化为 {label, fail, ts} dict；非法条目返回 None。
-
-        兼容旧格式（裸 label 字符串）。
-        """
-        if isinstance(v, str):                      # 旧格式：裸 label 字符串
-            return {"label": v}
-        if not isinstance(v, dict):
-            return None
-        return v
-
-    def _need_resolve(self, entry):
-        """该包是否需要（重新）解析：无缓存，或失败条目已过重试期。"""
-        e = self._normalize_label(entry)
-        if e is None:
-            return True
-        if e.get("fail"):
-            return self._label_expired(e.get("ts"))
-        return not e.get("label")
-
-    def _label_text(self, entry):
-        """取条目可显示的 label；失败条目/无 label 返回 None（回退显示包名）。"""
-        e = self._normalize_label(entry)
-        if e and not e.get("fail") and e.get("label"):
-            return e["label"]
-        return None
-
-    def _load_app_labels(self, serial):
-        """读 label 缓存（锁保护；文件损坏/不存在返回空）。"""
-        with self._labels_file_lock:
-            try:
-                with open(APP_LABEL_CACHE, encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                return {}
-        raw = data.get(serial, {})
-        if not isinstance(raw, dict):
-            return {}
-        out = {}
-        for k, v in raw.items():
-            e = self._normalize_label(v)
-            if e is not None:
-                out[k] = e
-        return out
-
-    def _save_app_label(self, serial, pkg, entry):
-        """持久化单个包的 label 条目（锁内读-改-写 + 临时文件 + os.replace）。
-
-        原子替换保证并发/轮询下不产生半截 JSON；失败保留旧文件不丢数据。
-        """
         try:
-            with self._labels_file_lock:
-                data = {}
-                try:
-                    with open(APP_LABEL_CACHE, encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception:
-                    pass
-                if not isinstance(data, dict):
-                    data = {}
-                cur = data.get(serial)
-                cur = cur if isinstance(cur, dict) else {}
-                cur[pkg] = entry
-                data[serial] = cur
-                tmp = APP_LABEL_CACHE + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, APP_LABEL_CACHE)
-        except Exception as e:
-            print(f"[!] label 缓存写入失败 {pkg}: {e}", flush=True)
-
-    def _resolve_labels_async(self, serial, todo, adb=None, abort=None):
-        """后台串行解析未缓存的应用名，每解析完一个立即持久化。
-
-        成功写 {label, ts}，失败也写 {fail, ts}（带重试时间），避免每次
-        打开下拉都对失败包重复昂贵的 unzip 解析。
-        """
-        adb = adb or self.adb
-        abort = abort or self._abort_label
-        labels = self._load_app_labels(serial)
-        aapt = self.device_queries.find_aapt(adb)
-        try:
-            for pkg, apk in todo:
-                # 中止标志：看板停止采集时终止剩余解析（2026-08-21）
-                if abort.is_set():
-                    print("[-] label 解析已中止（采集停止）", flush=True)
-                    break
-                # 已解析成功 / 失败未到重试期 → 跳过（防止重复昂贵解析）
-                if not self._need_resolve(labels.get(pkg)):
-                    continue
-                try:
-                    if aapt:
-                        lbl = self.device_queries.aapt_label(adb, aapt, apk) or ""
-                    else:
-                        lbl = self.device_queries.apk_label(adb, pkg, apk) or ""
-                except Exception as e:
-                    print(f"[!] label解析 {pkg} 异常: {e}", flush=True)
-                    lbl = ""
-                if abort.is_set():
-                    break
-                if lbl:
-                    entry = {"label": lbl, "ts": time.time()}
-                    print(f"[+] 应用名解析: {pkg} = {lbl}", flush=True)
-                else:
-                    entry = {"fail": True, "ts": time.time()}
-                    print(f"[-] 应用名解析失败，24 小时后重试: {pkg}", flush=True)
-                labels[pkg] = entry
-                self._save_app_label(serial, pkg, entry)
-        except Exception:
-            import traceback
-            traceback.print_exc()
-        finally:
-            with self._lock:
-                if self._abort_label is abort:
-                    self._resolving = False
+            return provider(force)
+        except Exception as exc:
+            return {"ok": False, "apps": [], "error": str(exc)}
 
     # ---------------- HTTP 服务 ----------------
     def start(self):
@@ -661,8 +570,22 @@ class WebServer:
                             "application/octet-stream"
                     self._send_file(fp, ctype)
                 elif path == "/api/status":
+                    metric = parse_qs(parsed.query, keep_blank_values=True).get('live_metric')
                     with server._lock:
-                        self._send(200, json.dumps(server.status, ensure_ascii=False))
+                        status = dict(server.status)
+                    if metric is not None:
+                        key = metric[0]
+                        # Registered cross-platform cards now exceed 16 keys.
+                        # Keep the response bounded without dropping later cards.
+                        selected = list(dict.fromkeys(metric))[:64]
+                        status['platform_series'] = [
+                            {'time': p['time'], 'values': {k: p['values'].get(k) for k in selected
+                                if p.get('observation_mode') != 'metric_update' or k in p['values']},
+                             **{k:p[k] for k in ('observation_mode','observation_source') if k in p}}
+                            for p in status.get('platform_series', [])]
+                        status['platform_series_metric'] = key
+                        status['platform_series_metrics'] = selected
+                    self._send(200, json.dumps(status, ensure_ascii=False))
                 elif path == "/api/target":
                     # 当前被测目标（供看板下拉回显）
                     with server._lock:
@@ -706,6 +629,19 @@ class WebServer:
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
                     self._send_json_api(lambda: self._load_report(name))
+                elif path == "/api/platform-html":
+                    qs = parse_qs(parsed.query)
+                    rows = self._load_report((qs.get('name') or [''])[0])
+                    if not isinstance(rows, list):
+                        self._send(400, json.dumps(rows, ensure_ascii=False))
+                    else:
+                        from platform_export import render_platform_html
+                        try:
+                            html = render_platform_html(rows)
+                        except ValueError as error:
+                            self._send(400, json.dumps({'error': str(error)}, ensure_ascii=False))
+                        else:
+                            self._send(200, html, 'text/html; charset=utf-8')
                 elif path == "/api/sample-detail":
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
@@ -752,19 +688,41 @@ class WebServer:
                     return
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
-                if parsed.path == "/api/prepare-device":
+                if parsed.path == "/api/platform":
+                    ok, error = server.preparation.set_platform((qs.get("platform") or [""])[0]) if server.preparation else (False, "未启用工作台")
+                    self._send(200, json.dumps({"ok": ok, "error": error}, ensure_ascii=False))
+                elif parsed.path == "/api/prepare-device":
                     if server.preparation:
                         ok, error = server.preparation.choose(
                             (qs.get("serial") or [""])[0], (qs.get("wireless") or [""])[0] == "1",
-                            (qs.get("identity") or [None])[0])
+                            (qs.get("identity") or [None])[0],
+                            (qs.get("platform") or [None])[0])
                     else:
                         ok, error = False, "此入口没有启用设备准备，请使用普通采集入口。"
                     self._send(200, json.dumps({"ok": ok, "error": error}, ensure_ascii=False))
+                elif parsed.path == "/api/candidate-observation":
+                    result = server.observe_candidate((qs.get('selection_id') or [''])[0])
+                    self._send(200, json.dumps(result, ensure_ascii=False))
                 elif parsed.path == "/api/start":
                     # 启动向导（2026-09-11）：用户选定进程后请求开始采集；
                     # main.py 轮询 take_start_request() 取走 → 创建 jsonl 并启动采样。
-                    qs2 = parse_qs(parsed.query)
-                    ok, err = server.request_start((qs2.get("pid") or [""])[0])
+                    qs2 = parse_qs(parsed.query, keep_blank_values=True)
+                    try:
+                        capture_options=json.loads(qs2['capture_options'][0]) if 'capture_options' in qs2 else None
+                        options_invalid='capture_options' in qs2 and (len(qs2['capture_options'])!=1 or not isinstance(capture_options,dict))
+                    except (ValueError,TypeError):
+                        capture_options=None
+                        options_invalid=True
+                    if options_invalid:
+                        ok, err = False, '采集选项格式无效。'
+                    elif 'pid' in qs2 and 'selection_id' in qs2:
+                        ok, err = False, '不能同时指定PID和候选选择标识。'
+                    else:
+                        ok, err = server.request_start((qs2.get("pid") or [""])[0],
+                                                      (qs2.get('selection_id') or [None])[0],
+                                                      (qs2.get('hosted_scene') or [None])[0],
+                                                      (qs2.get('capture_route') or [None])[0],
+                                                      (qs2.get('capture_profile') or [None])[0],capture_options)
                     self._send(200, json.dumps(
                         {"ok": ok, "error": None if ok else err,
                          "message": "已开始采集" if ok else None},
@@ -903,6 +861,14 @@ class WebServer:
                     return False, "包名不合法（仅允许字母、数字、点、下划线、冒号）"
                 if not server.switch_cb:
                     return False, "未运行采集器，无法切换目标（请用 start_perfcollect.bat 启动后再切换）"
+                with server._lock:
+                    capabilities = server.status.get('target_capabilities')
+                    phase = server.status.get('phase')
+                if capabilities is not None:
+                    if phase == 'running' and not capabilities.get('hot_switch', False):
+                        return False, '当前平台不支持采集中切换目标，请先停止采集。'
+                    if pattern and 'process' not in capabilities.get('target_modes', []):
+                        return False, '当前平台不支持进程模式目标。'
                 try:
                     ok, msg = server.switch_cb(package, pattern)
                     return ok, msg
@@ -912,7 +878,7 @@ class WebServer:
             def _rename_run(self, name, newname):
                 """有效时间戳报告移动目录；无时间戳的旧报告保留旁车改名。"""
                 if (not name or not name.endswith(".jsonl")
-                        or name.endswith((".events.jsonl", ".samples.jsonl")) or len(name) > 1024):
+                        or _is_report_sidecar(name) or len(name) > 1024):
                     return 400, {"ok": False, "error": "报告名称无效"}
                 base = os.path.realpath(server.output_dir)
                 fp = os.path.realpath(os.path.join(base, name))
@@ -949,7 +915,8 @@ class WebServer:
                         return 500, {"ok": False, "error": f"改名失败: {exc}"}
 
                 with server._rename_lock:
-                    if is_run_active(base, run_id):
+                    partition = report_partition(os.path.relpath(fp, base))
+                    if is_run_active(base, run_id, partition):
                         return 409, {"ok": False, "error": "采集中，请停止后再改名"}
                     parent = os.path.realpath(os.path.dirname(source_dir))
                     if not parent.startswith(base + os.sep) and parent != base:
@@ -1000,12 +967,15 @@ class WebServer:
                 # 第一遍：收集文件集合与 stat（不读内容）
                 files = []
                 if os.path.isdir(base):
-                    for root, _, names in os.walk(base):
+                    for root, directories, names in os.walk(base):
+                        # Native segmented archives are sidecars, not reports;
+                        # avoid walking thousands of raw files every history poll.
+                        directories[:]=[name for name in directories if name not in ('ios-fps-native','ios-continuous','_preparation')]
                         for fn in names:
                             # *.events.jsonl 是 logcat 事件旁车文件，不是独立
                             # 性能报告；列出它会让用户看到伪造的“2 个采样点”记录。
                             if (not fn.endswith(".jsonl")
-                                    or fn.endswith((".events.jsonl", ".samples.jsonl"))):
+                                    or _is_report_sidecar(os.path.join(root,fn))):
                                 continue
                             fp = os.path.join(root, fn)
                             rel = os.path.relpath(fp, base).replace("\\", "/")
@@ -1031,24 +1001,42 @@ class WebServer:
                         try:
                             n = 0
                             has_meta = False
+                            platform = "unknown"
+                            report_format = None
                             with open(fp, encoding="utf-8") as f:
                                 first = f.readline()
                                 if first:
                                     n = 1
-                                    # 解析首行 JSON 判 meta（比子串匹配稳，不受空格/字段序影响）
                                     try:
                                         head = json.loads(first)
                                         has_meta = isinstance(head, dict) and head.get("event") == "meta"
+                                        if has_meta:
+                                            candidate = head.get("platform")
+                                            if candidate in ("android", "ios", "harmonyos"):
+                                                platform = candidate
+                                            elif candidate is None and head.get("schema_version") == 3 and head.get("fps_window_mode") == "preserved" and head.get("metric_freshness_mode") == "sampled_at":
+                                                platform = "android"
+                                            report_format = head.get("format")
                                     except Exception:
-                                        has_meta = False
-                                n += sum(1 for _ in f)
+                                        pass
+                                if report_format == "perfcollect-platform-v1":
+                                    n = 1
+                                    from platform_capture import read_events
+                                    try:
+                                        for record in read_events(fp):
+                                            if record.get("event") == "sample_batch":
+                                                n += len(record.get("payload", {}).get("samples", []))
+                                    except (ValueError, TypeError):
+                                        pass  # 保留损坏报告入口；详情读取明确报错。
+                                else:
+                                    n += sum(1 for _ in f)
                         except Exception:
                             continue
                         try:
                             st = os.stat(fp)
-                            server._runs_lines[rel] = (st.st_mtime_ns, st.st_size, n, has_meta)
+                            server._runs_lines[rel] = (st.st_mtime_ns, st.st_size, n, has_meta, platform, report_format)
                         except Exception:
-                            server._runs_lines[rel] = (mtime_ns, size, n, has_meta)
+                            server._runs_lines[rel] = (mtime_ns, size, n, has_meta, platform, report_format)
                     counts = {rel: server._runs_lines.get(rel) for rel, _, _ in files}
                 # 组响应（用锁外快照，remark 读取等文件 IO 不持锁）
                 out = []
@@ -1075,6 +1063,8 @@ class WebServer:
                         remark = directory[:-(len(run_id) + 1)]
                     out.append({
                         "name": rel,
+                        "platform": entry[4] if len(entry) > 4 else "unknown",
+                        "format": entry[5] if len(entry) > 5 else None,
                         "size_kb": round(size / 1024, 1),
                         "points": points,
                         "mtime": (datetime.strptime(run_id, "%Y%m%d_%H%M%S")
@@ -1090,7 +1080,7 @@ class WebServer:
             def _load_events(self, name):
                 """读与报告同目录的 <name>.events.jsonl（logcat 事件标注）。"""
                 if (not name or not name.endswith(".jsonl")
-                        or name.endswith((".events.jsonl", ".samples.jsonl"))):
+                        or _is_report_sidecar(name)):
                     return []
                 base = os.path.realpath(server.output_dir)
                 fp = os.path.realpath(os.path.join(base, name.replace(".jsonl", ".events.jsonl")))
@@ -1113,7 +1103,7 @@ class WebServer:
                 return events
 
             def _load_sample_detail(self, name):
-                if not name.endswith(".jsonl") or name.endswith((".samples.jsonl", ".events.jsonl")):
+                if not name.endswith(".jsonl") or _is_report_sidecar(name):
                     return {"error": "bad report name"}
                 code, report = self._report_path(name)
                 if code != 200 or not os.path.isfile(report):
@@ -1161,7 +1151,7 @@ class WebServer:
                 self._send(200, '{"ok":true}')
 
             def _send_report_zip(self, name):
-                if not name.endswith((".jsonl", ".html")) or name.endswith((".events.jsonl", ".samples.jsonl")):
+                if not name.endswith((".jsonl", ".html")) or _is_report_sidecar(name):
                     self._send(400, json.dumps({"error": "报告名称无效"}, ensure_ascii=False))
                     return
                 code, path = self._report_path(name)
@@ -1179,6 +1169,18 @@ class WebServer:
                 archive_dir = os.path.basename(folder)
                 headers_sent = False
                 try:
+                    stream_artifacts = []
+                    from platform_capture import read_report_rows
+                    with open(primary, encoding='utf-8') as report_stream:
+                        head = json.loads(report_stream.readline(8*1024*1024+2))
+                    if head.get('format') == 'perfcollect-platform-v1':
+                        report_rows = read_report_rows(primary)
+                    else:
+                        report_rows = []
+                    from platform_evidence import requires_archive
+                    if requires_archive(report_rows):
+                        from platform_evidence import archive_files
+                        stream_artifacts = archive_files(primary, report_rows)
                     # 在临时文件上完成打包后才发送响应头；zipfile.write 逐文件流式压缩。
                     # 不持有报告缓存锁，ThreadingHTTPServer 的其他请求可并行服务。
                     with tempfile.TemporaryFile(mode="w+b") as temporary:
@@ -1191,6 +1193,9 @@ class WebServer:
                                     continue
                                 archive.write(candidate, arcname=archive_dir + "/" +
                                               os.path.basename(candidate))
+                            for candidate in stream_artifacts:
+                                if candidate.name != Path(primary).with_suffix('.evidence.json').name:
+                                    archive.write(candidate, arcname=archive_dir+'/'+candidate.relative_to(Path(folder).resolve()).as_posix())
                         size = temporary.tell()
                         temporary.seek(0)
                         self.send_response(200)
@@ -1247,7 +1252,7 @@ class WebServer:
             def _load_report(self, name):
                 # 允许子目录路径，但做防穿越校验：规范化后必须仍在 output 目录内
                 if (not name or not name.endswith(".jsonl")
-                        or name.endswith((".events.jsonl", ".samples.jsonl"))):
+                        or _is_report_sidecar(name)):
                     return {"error": "bad name"}
                 # name 来自 URL query（parse_qs 已解码）：超长/畸形值直接拒绝，
                 # 避免 join/realpath 对极端输入做无意义处理
@@ -1274,14 +1279,14 @@ class WebServer:
                         server._report_cache.move_to_end(name)
                         return entry[2]
                     try:
-                        rows = []
-                        with open(fp, encoding="utf-8") as f:
-                            for line in f:
-                                line = line.strip()
-                                if line:
-                                    rows.append(json.loads(line))
+                        from platform_capture import read_report_rows
+                        rows = read_report_rows(fp)
                     except Exception as e:
                         return {"error": str(e)}
+                    # Large diagnostic evidence is read on demand, not retained
+                    # in the row-count-based cache alongside ordinary reports.
+                    if rows and rows[0].get('event_capacity_profile'):
+                        return rows
                     # 覆盖旧条目（jsonl 被追加写后 mtime/size 变化会走到这里）：先扣旧点数，
                     # 否则同一点数被重复计入预算，会过早淘汰其他条目
                     old_entry = server._report_cache.pop(name, None)

@@ -18,6 +18,7 @@
 
 import argparse
 import datetime
+from pathlib import Path
 import os
 import re
 import sys
@@ -35,9 +36,14 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 打进分发包的顶层目录 / 文件（相对项目根）
-INCLUDE_DIRS = ["collector", "web", "sdk", "tests"]
+INCLUDE_DIRS = ["collector", "web", "sdk", "tests", "platforms/android",
+                "platforms/ios/src", "platforms/ios/native", "platforms/ios/deployment",
+                "platforms/harmonyos/src"]
 INCLUDE_FILES = [
     "start_perfcollect.bat",
+    "tools/start_ios_workspace.ps1",
+    "platforms/__init__.py", "platforms/ios/run_ios.py", "platforms/ios/pyproject.toml",
+    "platforms/harmonyos/pyproject.toml",
     "README.md", "使用教程-保姆级.md", "指标说明.md", "devices.md",
 ]
 # 进包时改名（源文件 → 包内路径）
@@ -45,6 +51,7 @@ RENAME = {"分享说明.md": "先读我-使用说明.md"}
 
 # 排除规则
 EXCLUDE_DIRS = {
+    "docs-local", ".venv-ios", ".uv-cache", "probe-output", "work-pycache",
     "__pycache__", "output", ".git", ".github", "share", "build", "dist",
     "packaging", "staging", "installer_output", ".venv", "venv", ".idea",
 }
@@ -54,6 +61,9 @@ EXCLUDE_FILES = {
     "验证统计卡片.html",
 }
 EXCLUDE_PATTERNS = [
+    re.compile(r"^harmony_adapter_real\."),
+    re.compile(r"^real_"),
+    re.compile(r".*\.obj$", re.IGNORECASE),
     re.compile(r"^项目评估与优化待办-.*\.md$"),
     re.compile(r"^评估报告-.*\.md$"),
     re.compile(r".*\.pyc$"),
@@ -61,6 +71,13 @@ EXCLUDE_PATTERNS = [
     re.compile(r".*\.log$"),
     re.compile(r".*\.local\.json$"),
 ]
+
+
+IOS_DECODERS = {
+    "activity_decoder": "ff3b1fe6b7e38ff81055e101bca28914aa53b7b2ed411fdd29afae42274f7a27",
+    "activity_decoder_continuous": "c56473626a80c53e596d6416c96d63bd903c9468fa3fc0774a19c41e0a53d796",
+    "activity_decoder_stream": "0f0937853274eafa71ede86d9d9f8646dd1f0aeb3f84248f68e875c7fcebdf3a",
+}
 
 
 def _excluded(name, is_dir):
@@ -93,12 +110,22 @@ def collect():
             print("  [warn] 缺少目录，跳过:", d)
             continue
         for cur, dirs, files in os.walk(base):
-            dirs[:] = [x for x in dirs if not _excluded(x, True)]
+            dirs[:] = [x for x in dirs if not _excluded(x, True) and not x.startswith("build-")]
             for fn in files:
                 if _excluded(fn, False):
                     continue
                 full = os.path.join(cur, fn)
                 items.append((full, os.path.relpath(full, ROOT).replace("\\", "/")))
+    # The native probe DLLs are reviewed runtime inputs, even though their
+    # compiler output directories are otherwise excluded.
+    if "platforms/ios/native" in INCLUDE_DIRS:
+        from hashlib import sha256
+        for decoder, digest in IOS_DECODERS.items():
+            relative = f"platforms/ios/native/{decoder}/build/activity_decoder.dll"
+            dll = Path(ROOT, relative)
+            if sha256(dll.read_bytes()).hexdigest() != digest:
+                raise ValueError(f"Unreviewed native runtime: {relative}")
+            items.append((str(dll), relative))
     for f in INCLUDE_FILES:
         full = os.path.join(ROOT, f)
         if os.path.isfile(full):

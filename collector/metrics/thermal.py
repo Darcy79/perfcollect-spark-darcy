@@ -25,7 +25,7 @@ class ThermalCollector:
         self.adb = adb
         self.base = base
         self.sys_reprobe_interval = max(float(sys_reprobe_interval), 0.0)
-        # 降级模式缓存：sys 节点若确认不可读（如荣耀需 root），直接走 dumpsys，
+        # 降级模式缓存：sys 节点若确认不可读（如部分设备需 root），直接走 dumpsys，
         # 避免每轮都做 3 次无效 cat 往返（性能优化 2026-08-12）
         self.sys_unavailable = None   # None=未探测, True=当前不可读
         self._next_sys_probe = 0.0

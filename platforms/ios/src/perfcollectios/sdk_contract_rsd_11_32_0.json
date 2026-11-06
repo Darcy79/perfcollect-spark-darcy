@@ -1,0 +1,404 @@
+{
+  "sdk_version": "11.32.0",
+  "commit": "29aadfe30c14e91148fd14f399ccbae1fa937149",
+  "scope": "USB userspace/RSD exact reviewed modules; no SDK execution",
+  "modules": {
+    "pymobiledevice3.remote.userspace_tunnel": {
+      "path": "pymobiledevice3/remote/userspace_tunnel.py",
+      "review_filename": "rsd_pymobiledevice3_remote_userspace_tunnel.py",
+      "sha256": "6d2908f23e4d1cc7829ea57509bdbb6f4a15aa5055066a240a913e0fd8eb4eca",
+      "bytes": 55232,
+      "methods": [
+        {
+          "name": "_create_no_root_tunnel_provider",
+          "line": 741,
+          "arguments": [
+            "serial",
+            "autopair",
+            "remotepairing_fallback"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 186,
+          "arguments": [
+            "self",
+            "address"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 200,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 258,
+          "arguments": [
+            "self",
+            "interface_name"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 374,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 441,
+          "arguments": [
+            "self",
+            "tun",
+            "device_addr"
+          ]
+        },
+        {
+          "name": "_handle",
+          "line": 541,
+          "arguments": [
+            "self",
+            "creader",
+            "cwriter"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 713,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 736,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 836,
+          "arguments": [
+            "self",
+            "serial",
+            "autopair",
+            "remotepairing_fallback"
+          ]
+        },
+        {
+          "name": "aopen",
+          "line": 847,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "aclose",
+          "line": 932,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.remote.remote_service_discovery": {
+      "path": "pymobiledevice3/remote/remote_service_discovery.py",
+      "review_filename": "rsd_pymobiledevice3_remote_remote_service_discovery.py",
+      "sha256": "654d4c2cdb6876d0e0e0035e07ffeaa0b2db2e1d576c4b19179823d9b48a32cf",
+      "bytes": 30024,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 103,
+          "arguments": [
+            "self",
+            "address",
+            "name",
+            "open_connection",
+            "auxiliary_metadata",
+            "handshake_uuid"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 303,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "get_service_connection_attributes",
+          "line": 382,
+          "arguments": [
+            "self",
+            "name",
+            "include_escrow_bag"
+          ]
+        },
+        {
+          "name": "create_service_connection",
+          "line": 398,
+          "arguments": [
+            "self",
+            "port"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 552,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.remote.tunnel_service": {
+      "path": "pymobiledevice3/remote/tunnel_service.py",
+      "review_filename": "rsd_pymobiledevice3_remote_tunnel_service.py",
+      "sha256": "57ab50ad29dc762be737426513aa380f1a86030b8cc8b31204f1163cd9afde42",
+      "bytes": 94430,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 301,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "request_tunnel_establish",
+          "line": 316,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 458,
+          "arguments": [
+            "self",
+            "quic",
+            "stream_handler"
+          ]
+        },
+        {
+          "name": "request_tunnel_establish",
+          "line": 474,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 517,
+          "arguments": [
+            "self",
+            "reader",
+            "writer",
+            "service"
+          ]
+        },
+        {
+          "name": "request_tunnel_establish",
+          "line": 580,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 650,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 666,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 681,
+          "arguments": [
+            "self",
+            "autopair"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1268,
+          "arguments": [
+            "self",
+            "rsd"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 1273,
+          "arguments": [
+            "self",
+            "autopair"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 1287,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1304,
+          "arguments": [
+            "self",
+            "remote_identifier",
+            "hostname",
+            "port"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 1336,
+          "arguments": [
+            "self",
+            "autopair"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 1357,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 1402,
+          "arguments": [
+            "self",
+            "autopair"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1433,
+          "arguments": [
+            "self",
+            "service",
+            "remote_identifier"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 1439,
+          "arguments": [
+            "self",
+            "autopair"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 1443,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1460,
+          "arguments": [
+            "self",
+            "service",
+            "remote_identifier"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 1494,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1816,
+          "arguments": [
+            "self",
+            "reader",
+            "writer",
+            "host_info",
+            "ed25519_private_key"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 2133,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.remote.remotexpc": {
+      "path": "pymobiledevice3/remote/remotexpc.py",
+      "review_filename": "rsd_pymobiledevice3_remote_remotexpc.py",
+      "sha256": "354e821feae5baaf95c6de3a39840a1c068b1d44ccb5ff7a4ba5271cb4d52b77",
+      "bytes": 29228,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 170,
+          "arguments": [
+            "self",
+            "address",
+            "open_connection"
+          ]
+        },
+        {
+          "name": "connect",
+          "line": 213,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 264,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "_receive_next_data_frame",
+          "line": 562,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "_receive_frame",
+          "line": 607,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.remote.xpc_message": {
+      "path": "pymobiledevice3/remote/xpc_message.py",
+      "review_filename": "rsd_pymobiledevice3_remote_xpc_message.py",
+      "sha256": "a816f7bd38842a2fa64c8f85ae0bafab42fe153b8dd07d8c74c4834d92d68e0d",
+      "bytes": 14497,
+      "methods": []
+    }
+  }
+}

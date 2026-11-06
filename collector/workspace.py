@@ -1,14 +1,11 @@
 """Persistent local dashboard and pre-capture device preparation."""
-import ipaddress
 import errno
-import re
 import signal
 import sys
 import threading
 import time
 
-from adb import AdbError
-from wireless import WirelessAdb
+from capture_outcome import invoke_capture, completion_message
 
 
 class ConsoleStartInput:
@@ -90,134 +87,104 @@ def start_workspace_server(preferred, explicit, output_dir, server_factory=None)
     raise WorkspacePortError(preferred)
 
 
-def wifi_address(output):
-    """Only select Wi-Fi interfaces; never use a cellular/VPN default route."""
-    addresses = []
-    for line in output.splitlines():
-        match = re.search(r"\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line)
-        if match and re.fullmatch(r"(?:wlan|wifi)\d+", match[1]):
-            address = ipaddress.IPv4Address(match[2])
-            if not address.is_loopback and not address.is_link_local and not address.is_unspecified:
-                addresses.append(str(address))
-    addresses = list(dict.fromkeys(addresses))
-    if len(addresses) != 1:
-        raise AdbError("无法确定手机的Wi-Fi地址，请确认手机已连接Wi-Fi；仍可使用USB采集。")
-    return addresses[0]
-
-
-def prepare_device(manager, serial, wireless=False, expected_identity=None):
-    devices = manager.devices()
-    device = next((d for d in devices if d["serial"] == serial and d["state"] == "device"), None)
-    if not device:
-        raise AdbError("所选手机已离线，请重新连接；若手机提示USB调试授权，请点允许。")
-    if expected_identity:
-        actual = manager._run(["-s", serial, "shell", "getprop", "ro.serialno"]).strip()
-        if actual != expected_identity:
-            raise AdbError("设备身份已变化，请刷新设备列表后重新选择。")
-    if not wireless:
-        manager._run(["-s", serial, "shell", "echo", "perfcollect-ready"])
-        return serial
-    kind = manager.identify_transport(device) if device["transport"] == "unknown" else device["transport"]
-    if kind != "usb":
-        raise AdbError("一键转无线需要先通过USB连接并授权手机。已在线的无线设备可直接选择采集。")
-    identity = manager._run(["-s", serial, "shell", "getprop", "ro.serialno"]).strip()
-    if not identity:
-        raise AdbError("无法核对手机身份，本次不切换无线；请使用USB采集。")
-    address = wifi_address(manager._run(["-s", serial, "shell", "ip", "-o", "-4", "addr", "show", "scope", "global"]))
-    endpoint = address + ":5555"
-    manager._run(["-s", serial, "tcpip", "5555"])
-    # adbd restarts after tcpip. Retry only the selected endpoint, with a finite budget.
-    error = None
-    for attempt in range(3):
-        try:
-            manager.connect(endpoint)
-            actual = manager._run(["-s", endpoint, "shell", "getprop", "ro.serialno"]).strip()
-            if actual != identity:
-                raise AdbError("无线端设备身份不一致，已拒绝使用；请保留USB线并检查网络。")
-            manager._run(["-s", endpoint, "shell", "echo", "perfcollect-ready"])
-            return endpoint
-        except AdbError as exc:
-            error = exc
-            if "身份不一致" in str(exc):
-                break
-            if attempt < 2:
-                time.sleep(1)
-    raise AdbError("无线连接未通过验证，请保留USB线，确认电脑与手机在可互通的同一局域网。详情：" + str(error))
-
-
 class Preparation:
-    def __init__(self, web, manager_factory=WirelessAdb):
+    def __init__(self, web, manager_factory=None, harmony_factory=None, platforms=None, ios_factory=None):
         self.web = web
-        self.manager_factory = manager_factory
+        self.backends = None
+        if platforms is None:
+            from builtin_platforms import builtin_platforms, BuiltinBackends
+            self.backends = BuiltinBackends(manager_factory, harmony_factory, ios_factory)
+            platforms = builtin_platforms(self.backends)
+        self.platforms = dict(platforms)
+        if not self.platforms:
+            raise ValueError("至少需要注册一个采集平台")
+        self.platform = next(iter(self.platforms))
+        self.generation = 0
         self.lock = threading.Lock()
         self.closed = threading.Event()
         self.ready = threading.Event()
+        self.discovery_wake = threading.Event()
         self.serial = None
         self.busy = False
         self.refreshing = False
-        self.identities = {}
         self.accepting = True
-        self.state = {"devices": [], "message": "请用USB连接手机，并在手机上允许USB调试。", "busy": False}
+        self.state = {"devices": [], "message": self.platforms[self.platform].connection_prompt, "busy": False}
 
     def snapshot(self):
         with self.lock:
-            return {**self.state, "busy": self.busy, "refreshing": self.refreshing, "available": self.accepting}
+            return {**self.state, "platform": self.platform, "busy": self.busy, "refreshing": self.refreshing,
+                    "available": self.accepting,
+                    "capabilities": self.platforms[self.platform].capabilities.to_dict(),
+                    "connection_prompt": self.platforms[self.platform].connection_prompt,
+                    "platforms": {key: {"label": item.label or key, **item.capabilities.to_dict()}
+                                  for key, item in self.platforms.items()}}
+
+    def set_platform(self, platform):
+        if platform not in self.platforms:
+            return False, "此平台尚未提供采集后端"
+        with self.lock:
+            if self.busy or not self.accepting or self.closed.is_set():
+                return False, "请先停止并返回连接准备页"
+            self.platform = platform
+            self.generation += 1
+            self.state.update(devices=[], message="正在检测所选系统的设备…")
+            self.platforms[platform].reset()
+        self.web.detach_device_services()
+        self.web.set_status(platform=platform, target="", process_pattern="",
+                            target_capabilities=self.platforms[platform].capabilities.to_dict())
+        self.discovery_wake.set()
+        return True, None
 
     def refresh(self):
         with self.lock:
             if self.busy or self.refreshing or not self.accepting or self.closed.is_set():
                 return
             self.refreshing = True
+            platform, generation = self.platform, self.generation
         try:
-            manager = self.manager_factory()
-            devices = manager.devices()
-            for device in devices:
-                if device["state"] == "device" and device["transport"] == "unknown":
-                    device["transport"] = manager.identify_transport(device)
-                if device["state"] == "device" and device["transport"] in ("usb", "wifi"):
-                    cached = self.identities.get(device["serial"])
-                    if not cached or time.monotonic() - cached[0] > 15:
-                        try:
-                            identity = manager._run(["-s", device["serial"], "shell", "getprop", "ro.serialno"]).strip()
-                            if not identity or identity.lower() in ("unknown", "null", "none", "0"):
-                                identity = ""
-                        except (AdbError, OSError):
-                            identity = ""
-                        cached = (time.monotonic(), identity)
-                        self.identities[device["serial"]] = cached
-                    device["identity"] = cached[1]
-            online_serials = {d["serial"] for d in devices if d["state"] == "device"}
-            self.identities = {k: v for k, v in self.identities.items() if k in online_serials}
+            registration = self.platforms[platform]
+            devices = registration.devices()
+            message = registration.discovery_message(devices)
             with self.lock:
-                if self.accepting and not self.busy:
+                if generation == self.generation and self.accepting and not self.busy:
                     self.state["devices"] = devices
-        except (AdbError, OSError) as exc:
+                    if message is not None:
+                        self.state["message"] = message
+        except Exception as exc:
             with self.lock:
-                if self.accepting and not self.busy:
+                if generation == self.generation and self.accepting and not self.busy:
+                    self.state["devices"] = []
                     self.state["message"] = str(exc)
         finally:
             with self.lock:
                 self.refreshing = False
 
-    def choose(self, serial, wireless=False, expected_identity=None):
+    def choose(self, serial, wireless=False, expected_identity=None, platform=None):
         with self.lock:
             if self.busy or not self.accepting or self.closed.is_set():
                 return False, "正在准备或采集中，请稍候；停止并保存后才能更换连接。"
+            if platform is not None and platform != self.platform:
+                return False, "平台选择已变化，请刷新设备列表。"
             if not serial:
                 return False, "请先选择手机。"
+            selected_platform = self.platform
+            registration = self.platforms[selected_platform]
+            error = registration.prepare_error(wireless)
+            if error:
+                return False, error
             self.busy = True
-            self.state["message"] = "正在准备并验证无线连接，请保留USB线…" if wireless else "正在验证手机连接…"
+            self.state["message"] = registration.wireless_preparing_message if wireless else registration.preparing_message
         def work():
             try:
-                selected = prepare_device(self.manager_factory(), serial, wireless, expected_identity)
+                selected = registration.prepare(serial, wireless, expected_identity)
                 with self.lock:
                     if self.closed.is_set():
                         return
                     self.serial = selected
                     self.accepting = False
-                    self.state["message"] = "无线已连接，可以拔掉USB线。请选择采集目标。" if wireless else "手机已连接，请选择采集目标。"
+                    self.state["message"] = registration.wireless_ready_message if wireless else registration.ready_message
                     self.ready.set()
-            except (AdbError, OSError, ValueError) as exc:
+            except Exception as exc:
                 with self.lock:
                     self.state["message"] = str(exc)
             finally:
@@ -227,8 +194,7 @@ class Preparation:
         return True, None
 
     def reset(self, message=None):
-        self.web.abort_label_resolve()
-        self.web.adb = None
+        self.web.detach_device_services()
         self.web.set_switch_callback(None)
         self.web.set_stop_callback(None)
         self.web.take_start_request()
@@ -236,11 +202,13 @@ class Preparation:
             self.serial = None
             self.ready.clear()
             self.accepting = True
-            self.state["message"] = message or "请选择手机及本次采集方式。"
+            self.state["message"] = message or self.platforms[self.platform].connection_prompt
         status = getattr(self.web, "status", {})
-        completed = isinstance(status, dict) and bool(status.get("report_name"))
-        cleared = {} if completed else dict(device="", device_info=None, connection=None, pid=None)
-        self.web.set_status(phase="prepare", workspace=True, running=False, completed=completed,
+        # Legacy `completed` controls review visibility, never capture success.
+        has_recording = isinstance(status, dict) and bool(status.get("report_name"))
+        cleared = {} if has_recording else dict(device="", device_info=None, connection=None, pid=None)
+        self.web.set_status(phase="prepare", platform=self.platform, workspace=True, running=False, completed=has_recording,
+                            target_capabilities=self.platforms[self.platform].capabilities.to_dict(),
                             completion_error=message or "", mismatch=None, **cleared)
 
 
@@ -264,8 +232,9 @@ def run_workspace(args, capture):
 
     def discover():
         while not prep.closed.is_set():
+            prep.discovery_wake.clear()
             prep.refresh()
-            prep.closed.wait(3)
+            prep.discovery_wake.wait(3)
     threading.Thread(target=discover, daemon=True, name="device-discovery").start()
     signal.signal(signal.SIGINT, lambda *_: prep.closed.set())
     try:
@@ -275,10 +244,17 @@ def run_workspace(args, capture):
             serial = prep.serial
             web.clear_latest()
             web.set_status(phase="initializing", completed=False, run_id="", report_name="", started_at=None,
+                           report_exports=None, capture_outcome=None,
                            message="正在读取设备信息，请稍候…")
             error = None
             try:
-                capture(web, serial)
+                registration = prep.platforms[prep.platform]
+                outcome = invoke_capture(lambda: registration.capture(web, serial, capture))
+                web.set_status(capture_outcome=outcome.to_dict())
+                exports = web.status.get("report_exports") if isinstance(web.status, dict) else None
+                error = completion_message(outcome, exports)
+                if error:
+                    print(error, flush=True)
             except (Exception, SystemExit) as exc:
                 error = f"采集准备或运行失败：{exc}。请检查连接后重试；已有记录不会被覆盖。"
                 print(error, flush=True)

@@ -27,7 +27,8 @@ from metrics.cpu import CpuCollector
 from metrics.thermal import ThermalCollector
 from pidresolver import PidResolver
 from adb import Adb, AdbError
-from runtime_health import ChannelAlertTracker, row_has_any_value
+from runtime_health import ChannelAlertTracker
+from android_health import row_has_any_value
 from export_report import COLUMNS, flatten, extract_cores, data_rows, script_safe_json
 
 
@@ -212,9 +213,9 @@ class TestFpsLayerSwitch(unittest.TestCase):
 
 
 class TestFpsSparseSegment(unittest.TestCase):
-    """OPPO 稀疏缓冲修复（2026-09-01）：按大 gap 切段取主段算 FPS。
+    """稀疏缓冲修复（2026-09-01）：按大 gap 切段取主段算 FPS。
 
-    现象：OPPO ded7a388 的 SF --latency 缓冲 128 帧时间戳稀疏分布在约 35 分钟里
+    现象：个别设备 的 SF --latency 缓冲 128 帧时间戳稀疏分布在约 35 分钟里
     （相邻帧间隔中位 16.7ms），旧版全缓冲首尾跨度算出 127/2108s ≈ 0.06 → 显示 0.01；
     修复后取帧数最多的密集主段，FPS 反映当前真实渲染节奏。
     """
@@ -284,7 +285,7 @@ class TestFpsSparseSegment(unittest.TestCase):
         self.assertEqual(r["frame_p50_ms"], 16.67)   # 帧时间统计不受影响
 
     def test_contiguous_buffer_unchanged(self):
-        """荣耀回归保护：128 帧连续缓冲 → 单段，行为与修复前完全一致。"""
+        """连续缓冲回归保护：128 帧连续缓冲 → 单段，行为与修复前完全一致。"""
         adb = SfMockAdb(self.L, sf_latency(1_000_000_000_000, 128, 16_666_666))
         c = self._collector(adb)
         r = c.sample(1.0)
@@ -666,7 +667,7 @@ App Summary
         self.assertEqual(d.get("rss_kb"), 5678)
 
     def test_meminfo_real_honor_format_with_inner_blank_line(self):
-        # 荣耀 ADT-AN00 (Android 14) 真实输出（2026-08-24 抓取）：
+        # 部分 Android 14 设备 真实输出（2026-08-24 抓取）：
         # App Summary 段内 "Unknown:" 与 "TOTAL PSS:" 之间有空行——
         # 旧版按"段内第一个空行截断"会切掉 TOTAL 行导致 PSS 全空（v36 回归 bug）
         out = """\
@@ -1009,11 +1010,11 @@ class TestJankRhythmThreshold(unittest.TestCase):
         self.assertGreater(thr / 1e6, 60)            # >60ms
 
 
-class TestOppoLayerResolve(unittest.TestCase):
-    """OPPO 机型层匹配（2026-08-27 适配）：跳过 ActivityRecordInputSink 输入层，
+class TestSparseLayerResolve(unittest.TestCase):
+    """部分机型层匹配（2026-08-27 适配）：跳过 ActivityRecordInputSink 输入层，
     优先 SurfaceView；窗口层兜底不被输入层污染。"""
 
-    LIST_OPPO = (
+    LIST_SPARSE = (
         "dumpsys SurfaceFlinger --list:\n"
         "c2601e6 ActivityRecordInputSink com.tencent.mm/.ui.LauncherUI#147\n"
         "ActivityRecord{e6a8841 u0 com.tencent.mm/.ui.LauncherUI t738}#143\n"
@@ -1031,7 +1032,7 @@ class TestOppoLayerResolve(unittest.TestCase):
         return c.resolve_layer()
 
     def test_prefers_surfaceview_blast_over_input_sink(self):
-        layer = self._resolve(self.LIST_OPPO)
+        layer = self._resolve(self.LIST_SPARSE)
         self.assertIn("SurfaceView[", layer)
         self.assertIn("(BLAST)", layer)
 
@@ -1097,7 +1098,7 @@ class TestFpsPhysicalClamp(unittest.TestCase):
         self.assertAlmostEqual(c._fps_cap(), 180.0, places=4)   # 120Hz×1.5
 
     def test_normal_contiguous_no_clamp_no_warn(self):
-        # 荣耀连续缓冲回归保护：60.0 正常值，无钳制无告警
+        # 连续缓冲回归保护：60.0 正常值，无钳制无告警
         adb = SfMockAdb(self.L, sf_latency(1_000_000_000_000, 128, 16_666_666))
         c = self._collector(adb)
         r = c.sample(1.0)
@@ -1106,7 +1107,7 @@ class TestFpsPhysicalClamp(unittest.TestCase):
         self.assertNotIn("fps_warn", r)
 
     def test_sparse_buffer_main_segment_value_unchanged(self):
-        # OPPO 稀疏缓冲回归保护：主段法 60.0 保持不变
+        # 稀疏缓冲回归保护：主段法 60.0 保持不变
         step = 16_666_666
         t0 = 1_000_000_000_000
         gap_ns = 2_000 * 1_000_000_000
@@ -1169,7 +1170,7 @@ class TestParseLatencyFirstLine(unittest.TestCase):
 class TestPidResolverIdentity(unittest.TestCase):
     """pid 身份校验（2026-09-11）：cmdline 优先，comm 截断形态不再误杀。
 
-    真机实测（荣耀 ADT-AN00 / Android 14）：comm = 进程名**末 15 字符**
+    真机实测（参考设备 / Android 14）：comm = 进程名**末 15 字符**
     （com.android.systemui → "ndroid.systemui"），appbrand 进程 comm 碰巧含
     "appbrand"；但标准 Linux 是首 15 截断（→ "com.tencent.mm:"，不含关键字）
     → 旧校验在这类 ROM 上对正确进程恒失败，每 5s 触发 pid=None + 节流窗口。

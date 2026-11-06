@@ -56,7 +56,7 @@ def parse_meminfo(out):
 
     返回 {"pss_kb":.., "rss_kb":..}（能拿到的字段），失败返回空 dict。
 
-    ⚠️ 2026-08-24 真机回归：荣耀 ADT-AN00 (Android 14) 的 App Summary 段内存在空行
+    ⚠️ 2026-08-24 真机回归：部分 Android 14 设备 的 App Summary 段内存在空行
     （"Unknown:" 与 "TOTAL PSS:" 之间），旧版按"段内第一个空行截断"会切掉 TOTAL 行，
     导致 v36 起 PSS 全空。改为全输出搜索——与 v35 实测有效的行为一致，同时大小写不敏感
     并补 TOTAL RSS（同源双值）。

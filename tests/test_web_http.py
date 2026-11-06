@@ -18,11 +18,169 @@ _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "col
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
+from android_web_services import attach_android_services
 from web import RING_SIZE, WebServer, report_run_id  # noqa: E402
 from run_lock import CaptureRunLock  # noqa: E402
 
 
 class TestWebHttp(unittest.TestCase):
+    def test_unfiltered_status_keeps_all_sources_beyond_the_metric_filter_limit(self):
+        objects={f'fps.object_{i:012x}':60 for i in range(64)}
+        points=[{'time':1,'values':objects,'observation_mode':'metric_update','observation_source':'app_frames'},
+            {'time':2,'values':{'cpu.process_percent_of_core':127.5,'memory.phys_footprint_bytes':1048576},
+             'observation_mode':'metric_update','observation_source':'sysmon'},
+            {'time':3,'values':{'network.process_rx_bytes':0},'observation_mode':'metric_update','observation_source':'network'},
+            {'time':4,'values':{'gpu.device_utilization':None},'observation_mode':'metric_update','observation_source':'graphics'}]
+        self.server.set_status(platform_series=points)
+        code,body=self.request_json('GET','/api/status')
+        self.assertEqual(code,200)
+        self.assertEqual(body['platform_series'],points)
+        self.assertNotIn('platform_series_metric',body)
+        self.assertEqual(self.server.status['platform_series'],points)
+
+    def test_ios_fps_raw_archive_is_not_listed_as_separate_reports(self):
+        from pathlib import Path
+        root=Path(self.tempdir.name)
+        report=root/'ios'/'run'/'perfcollect_20261104_134957.jsonl'
+        report.parent.mkdir(parents=True)
+        report.write_text('{"fps":60}\n',encoding='utf8')
+        raw=report.parent/'ios-fps-native'/'source'/'activity-long'/'selected-events.jsonl'
+        raw.parent.mkdir(parents=True)
+        raw.write_text('{"event":"raw"}\n',encoding='utf8')
+        segmented=report.parent/'ios-continuous'/'source'/'continuous'/'segments'/'sysmon'/'000000'/'projections.jsonl'
+        segmented.parent.mkdir(parents=True)
+        segmented.write_text('{"event":"raw"}\n',encoding='utf8')
+        preparation=root/'_preparation'/'ios'/'snapshot'/'source'/'preparation-sysmon.jsonl'
+        preparation.parent.mkdir(parents=True)
+        preparation.write_text('{"event":"raw"}\n',encoding='utf8')
+        code,body=self.request_json('GET','/api/runs')
+        self.assertEqual(code,200)
+        self.assertIn(report.relative_to(root).as_posix(),[r['name'] for r in body])
+        self.assertNotIn(raw.relative_to(root).as_posix(),[r['name'] for r in body])
+        self.assertNotIn(segmented.relative_to(root).as_posix(),[r['name'] for r in body])
+        self.assertNotIn(preparation.relative_to(root).as_posix(),[r['name'] for r in body])
+        self.assertTrue(raw.exists())
+
+    def test_status_preserves_sparse_source_updates_without_inserting_missing_metrics(self):
+        points=[{'time':1,'values':{'fps':0},'observation_mode':'metric_update','observation_source':'graphics'},
+                {'time':2,'values':{'cpu':None},'observation_mode':'metric_update','observation_source':'sysmon'},
+                {'time':3,'values':{'cpu':8}}]
+        self.server.set_status(platform_series=points)
+        code,body=self.request_json('GET','/api/status?live_metric=fps&live_metric=cpu')
+        self.assertEqual(code,200)
+        self.assertEqual(body['platform_series'][:2],points[:2])
+        self.assertEqual(body['platform_series'][2]['values'],{'fps':None,'cpu':8})
+        self.assertEqual(self.server.status['platform_series'],points)
+
+    def test_large_ios_diagnostic_history_html_and_zip_use_persisted_capacity(self):
+        from platform_capture import BatchReceiver, IOS_BOUNDED_PROFILE, MAX_BYTES, CONTRACT
+        name = 'ios-large.jsonl'
+        path = os.path.join(self.tempdir.name, name)
+        receiver = BatchReceiver(path, 'large-synthetic', 'ios', execution='synthetic',
+                                 capacity_profile=IOS_BOUNDED_PROFILE)
+        def event(seq, kind, payload):
+            return {'contract_version':CONTRACT,'session_id':'large-synthetic','platform':'ios',
+                    'adapter_id':'synthetic','adapter_version':'test','event_seq':seq,
+                    'event':kind,'payload':payload}
+        try:
+            receiver.emit(event(0,'session_info',{}))
+            receiver.emit(event(1,'diagnostic',{'raw':'\\'*(MAX_BYTES//2+100)}))
+            receiver.emit(event(2,'session_end',{'status':'complete','sample_count':0,'batch_count':0}))
+        finally:
+            receiver.close()
+        code, rows = self.request_json('GET','/api/report?'+urlencode({'name':name}))
+        self.assertEqual(code,200)
+        self.assertEqual(len(rows[2]['payload']['raw']),MAX_BYTES//2+100)
+        self.assertNotIn(name,self.server._report_cache)
+        code, _, body = self.request('GET','/api/platform-html?'+urlencode({'name':name}))
+        self.assertEqual(code,200)
+        self.assertIn('离线性能报告',body.decode('utf-8'))
+        code, _, body = self.request('GET','/api/zip?'+urlencode({'name':name}))
+        self.assertEqual(code,200)
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            archived = [entry for entry in archive.namelist() if entry.endswith('/'+name)]
+            self.assertEqual(len(archived),1)
+            with open(path,'rb') as source:
+                self.assertEqual(archive.read(archived[0]),source.read())
+
+    def test_status_projects_only_requested_metric_without_mutating_snapshot(self):
+        points = [{'time':10, 'values':{'fast':3, 'slow':None}}]
+        self.server.set_status(platform_series=points)
+        _, body = self.request_json('GET', '/api/status?live_metric=slow')
+        self.assertEqual(body['platform_series'], [{'time':10, 'values':{'slow':None}}])
+        self.assertEqual(body['platform_series_metric'], 'slow')
+        self.assertEqual(self.server.status['platform_series'], points)
+        _, full = self.request_json('GET', '/api/status')
+        self.assertEqual(full['platform_series'], points)
+        _, multiple = self.request_json('GET', '/api/status?live_metric=slow&live_metric=fast')
+        self.assertEqual(multiple['platform_series'], points)
+        self.assertEqual(multiple['platform_series_metrics'], ['slow', 'fast'])
+        extra=[f'metric{i}' for i in range(80)]
+        self.server.set_status(platform_series=[{'time':0,'values':{k:i for i,k in enumerate(extra)}}])
+        _, expanded=self.request_json('GET','/api/status?'+urlencode({'live_metric':extra},doseq=True))
+        self.assertEqual(expanded['platform_series'][0]['values']['metric16'],16)
+        self.assertEqual(len(expanded['platform_series'][0]['values']),64)
+        self.assertEqual(len(self.server.status['platform_series'][0]['values']),80)
+
+    def test_start_accepts_opaque_selection_and_rejects_ambiguous_input(self):
+        policy = Mock()
+        policy.select_token.return_value = ({'target_token': 'opaque', 'name': 'worker'}, None)
+        self.server._target_queries = policy
+        _, body = self.request_json('POST', '/api/start?selection_id=opaque-worker')
+        self.assertTrue(body['ok'])
+        self.assertEqual(self.server.take_start_request()['target_token'], 'opaque')
+        self.assertEqual(policy.select_token.call_args.args[1], 'opaque-worker')
+        _, body = self.request_json('POST', '/api/start?selection_id=opaque-worker&pid=42')
+        self.assertFalse(body['ok'])
+        self.assertIsNone(self.server.take_start_request())
+
+    def test_target_capabilities_reject_hot_switch_and_process_mode(self):
+        self.server.switch_cb = Mock(return_value=(True, None))
+        self.server.set_status(phase='running', target_capabilities={'hot_switch': False, 'target_modes': ['application']})
+        _, body = self.request_json('POST', '/api/switch-target?package=game.app')
+        self.assertFalse(body['ok'])
+        self.server.set_status(phase='waiting')
+        _, body = self.request_json('POST', '/api/switch-target?package=game.app&process_pattern=appbrand')
+        self.assertFalse(body['ok'])
+        self.server.switch_cb.assert_not_called()
+        _, body = self.request_json('POST', '/api/switch-target?package=game.app')
+        self.assertTrue(body['ok'])
+        self.server.switch_cb.assert_called_once_with('game.app', '')
+
+    def test_capture_profile_requires_advertised_waiting_plan(self):
+        policy=Mock();policy.select.return_value=({'name':'fixture.app'},None)
+        self.server._target_queries=policy
+        self.server.set_status(phase='waiting',platform='ios',capture_format='perfcollect-platform-v1',
+                               platform_capture_profiles_platform='ios',platform_capture_profiles=[{'id':'graphics'}])
+        _,result=self.request_json('POST','/api/start?capture_profile=unknown')
+        self.assertFalse(result['ok']);self.assertIsNone(self.server.take_start_request())
+        _,result=self.request_json('POST','/api/start?capture_profile=graphics')
+        self.assertTrue(result['ok'])
+        self.assertEqual(self.server.take_start_request()['capture_profile'],'graphics')
+        self.server.set_status(phase='waiting',platform='android',capture_format='android-samples-v3')
+        _,result=self.request_json('POST','/api/start?capture_profile=graphics')
+        self.assertFalse(result['ok'])
+        self.server.set_status(phase='running')
+        _,result=self.request_json('POST','/api/start?capture_profile=graphics')
+        self.assertFalse(result['ok'])
+
+    def test_capture_options_require_explicit_advertised_boolean_option(self):
+        policy=Mock();policy.select.return_value=({'name':'fixture.app'},None)
+        self.server._target_queries=policy
+        self.server.set_status(phase='waiting',platform='ios',capture_format='perfcollect-platform-v1',
+            platform_capture_profiles_platform='ios',platform_capture_profiles=[{'id':'combined','options':[{'id':'include_gpu'}]}])
+        for raw in ('null','[]','true','{','{"other":true}','{"include_gpu":1}','{"include_gpu":"true"}'):
+            _,result=self.request_json('POST','/api/start?'+urlencode({'capture_profile':'combined','capture_options':raw}))
+            self.assertFalse(result['ok'],raw);self.assertIsNone(self.server.take_start_request())
+        _,result=self.request_json('POST','/api/start?'+urlencode({'capture_options':'{"include_gpu":true}'}))
+        self.assertFalse(result['ok'])
+        _,result=self.request_json('POST','/api/start?'+urlencode({'capture_profile':'combined','capture_options':'{"include_gpu":true}'}))
+        self.assertTrue(result['ok'])
+        self.assertEqual(self.server.take_start_request()['capture_options'],{'include_gpu':True})
+        self.server.set_status(phase='running')
+        _,result=self.request_json('POST','/api/start?'+urlencode({'capture_profile':'combined','capture_options':'{}'}))
+        self.assertFalse(result['ok'])
+
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.server = WebServer(port=0, output_dir=self.tempdir.name)
@@ -146,7 +304,7 @@ class TestWebHttp(unittest.TestCase):
         with open(jsonl_path, "w", encoding="utf-8") as stream:
             stream.write(json.dumps({
                 "event": "meta", "ts": 1789700000, "proc_name": "com.example.game",
-                "cores": 8, "device": {"market_name": "Magic3 Pro"},
+                "cores": 8, "device": {"market_name": "Test Model A"},
             }, ensure_ascii=False) + "\n")
             stream.write('{"t_ms":0,"target":"com.example.game"}\n')
             stream.write('{"t_ms":2000,"target":"com.example.game"}\n')
@@ -165,7 +323,7 @@ class TestWebHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
         self.assertIn("<title>perfcollect·" + run_id + "</title>", page)
-        for value in ("Magic3 Pro", "com.example.game", run_id, "2.0 秒",
+        for value in ("Test Model A", "com.example.game", run_id, "2.0 秒",
                       "打开所在文件夹", "下载 ZIP", "report_actions.js", "原有图表",
                       '<script>var preview = "</body>"; window.chartReady = true;</script>'):
             self.assertIn(value, page)
@@ -200,6 +358,81 @@ class TestWebHttp(unittest.TestCase):
         return self.request_json("POST", "/api/rename?" + urlencode({
             "name": name, "newname": label,
         }))
+
+    def test_platform_directory_round_trip_and_legacy_coexistence(self):
+        from capture_storage import capture_paths
+        run_id = "20261014_120000"
+        legacy, _ = self.make_timestamp_run("20261013_120000")
+        for platform in ("android", "ios", "harmonyos"):
+            with self.subTest(platform=platform):
+                paths = capture_paths(self.tempdir.name, platform, run_id)
+                name, path = self.make_timestamp_run(run_id, platform + "/" + run_id)
+                self.assertEqual(name, paths.report_name)
+                with open(path[:-6] + ".html", "w", encoding="utf-8") as stream:
+                    stream.write("<html>fixture</html>")
+                lock = CaptureRunLock(self.tempdir.name, run_id, platform).acquire()
+                try:
+                    code, _ = self.rename_run(name, "采集中")
+                    self.assertEqual(code, 409)
+                    code, _ = self.rename_run("./" + name, "路径别名")
+                    self.assertEqual(code, 409)
+                finally:
+                    lock.release()
+                code, renamed = self.rename_run(name, "平台联调")
+                self.assertEqual(code, 200)
+                new_name = renamed["name"]
+                self.assertTrue(new_name.startswith(platform + "/平台联调_"))
+                code, rows = self.request_json("GET", "/api/report?" + urlencode({"name": new_name}))
+                self.assertEqual(code, 200)
+                self.assertEqual(rows[-1]["t_ms"], 0)
+                code, _, body = self.request("GET", "/api/zip?" + urlencode({"name": new_name}))
+                self.assertEqual(code, 200)
+                with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                    self.assertEqual(len(archive.namelist()), 2)
+                code, cleared = self.rename_run(new_name, "")
+                self.assertEqual(code, 200)
+                self.assertEqual(cleared["name"], name)
+        _, runs = self.request_json("GET", "/api/runs")
+        self.assertEqual({r["name"] for r in runs}, {legacy} | {
+            capture_paths(self.tempdir.name, p, run_id).report_name
+            for p in ("android", "ios", "harmonyos")})
+
+    def test_owned_archive_zip_contains_three_portable_raw_files(self):
+        from owned_evidence_fixture import write_owned_report
+        report,rows=write_owned_report(os.path.join(self.tempdir.name,'owned-case'))
+        name='owned-case/capture.jsonl'
+        code,_,body=self.request('GET','/api/zip?'+urlencode({'name':name}))
+        self.assertEqual(code,200,body)
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertIn('owned-case/owned-raw/raw.bin',archive.namelist())
+            self.assertIn('owned-case/owned-raw/segments.jsonl',archive.namelist())
+            self.assertIn('owned-case/owned-raw/manifest.json',archive.namelist())
+        _,runs=self.request_json('GET','/api/runs')
+        self.assertEqual(len(runs),1)
+        self.assertFalse(any('segments.jsonl' in r['name'] for r in runs))
+        (report.parent/'owned-raw/raw.bin').write_bytes(b'altered')
+        code,_,_=self.request('GET','/api/zip?'+urlencode({'name':name}))
+        self.assertNotEqual(code,200)
+
+    def test_platform_capture_history_counts_reads_and_downloads(self):
+        from platform_cli import main
+        fixture = os.path.join(os.path.dirname(__file__), "fixtures", "harmony_adapter_synthetic.jsonl")
+        self.assertEqual(main(["--replay", fixture, "--output", self.tempdir.name]), 0)
+        _, runs = self.request_json("GET", "/api/runs")
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertEqual((run["platform"], run["points"], run["format"]),
+                         ("harmonyos", 2, "perfcollect-platform-v1"))
+        _, rows = self.request_json("GET", "/api/report?" + urlencode({"name": run["name"]}))
+        self.assertEqual(len([r for r in rows if r.get("event") == "sample_batch"]), 1)
+        code, renamed = self.rename_run(run["name"], "Harmony离线联调")
+        self.assertEqual(code, 200)
+        code, _, body = self.request("GET", "/api/zip?" + urlencode({"name": renamed["name"]}))
+        self.assertEqual(code, 200)
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertEqual(len(archive.namelist()), 1)
+        _, updated = self.request_json("GET", "/api/runs")
+        self.assertEqual(updated[0]["platform"], "harmonyos")
 
     def test_status_and_latest_round_trip(self):
         self.server.set_status(running=True, target="com.example.game", pid=123)
@@ -290,26 +523,28 @@ class TestWebHttp(unittest.TestCase):
         self.assertIsNone(self.server.take_start_request())
 
     def test_injected_device_queries_preserve_http_apps_candidates_and_start(self):
-        self.server.adb = Mock(serial="fixture")
-        queries = self.server.device_queries = Mock()
+        adb = Mock(serial="fixture")
+        queries = Mock()
+        services = attach_android_services(self.server, adb, queries=queries)
         queries.scan_apps.return_value = ([{"pkg": "game", "apk": "/game.apk"}], None)
         queries.probe_candidates.return_value = {
             "ok": True, "candidates": [{"pid": 42, "name": "game:appbrand0"}],
             "layer": {"name": "SurfaceView[game]#8", "appbrand_index": 0}}
-        with patch.object(self.server, "_load_app_labels", return_value={"game": "游戏"}):
+        with patch.object(services.apps, "_load_app_labels", return_value={"game": "游戏"}):
             code, apps = self.request_json("GET", "/api/device-apps?force=1")
         self.assertEqual(code, 200)
         self.assertEqual(apps, {"ok": True, "apps": [{"pkg": "game", "label": "游戏"}], "resolving": False})
-        queries.scan_apps.assert_called_once_with(self.server.adb, force=True)
+        queries.scan_apps.assert_called_once_with(adb, force=True)
         self.server.set_pending_target("game", "appbrand")
         _, candidates = self.request_json("GET", "/api/candidates?force=1")
-        self.assertEqual(candidates, queries.probe_candidates.return_value)
+        self.assertEqual(candidates["candidates"][0]["pid"], queries.probe_candidates.return_value["candidates"][0]["pid"])
         _, start = self.request_json("POST", "/api/start?pid=42")
         self.assertTrue(start["ok"])
         self.assertEqual(self.server.take_start_request()["pid"], 42)
         self.assertEqual(queries.probe_candidates.call_count, 1)
 
     def test_offline_target_device_apps_candidates_and_start(self):
+        self.server.set_pending_target("com.example.game", ":render")
         self.server.set_status(
             running=False, target="com.example.game", process_pattern=":render",
             device="offline-serial")
@@ -381,13 +616,15 @@ class TestWebHttp(unittest.TestCase):
     def test_sample_sidecar_is_not_listed_or_loadable_as_report(self):
         run_dir = os.path.join(self.tempdir.name, "run1")
         os.makedirs(run_dir)
-        for filename in ("capture.jsonl", "capture.samples.jsonl"):
+        for filename in ("capture.jsonl", "capture.samples.jsonl", "stream-session.native.jsonl"):
             with open(os.path.join(run_dir, filename), "w", encoding="utf-8") as stream:
                 stream.write('{"t_ms": 1}\n')
         _, runs = self.request_json("GET", "/api/runs")
         self.assertEqual([run["name"] for run in runs], ["run1/capture.jsonl"])
         _, result = self.request_json("GET", "/api/report?" + urlencode({"name": "run1/capture.samples.jsonl"}))
         self.assertEqual(result, {"error": "bad name"})
+        _, result = self.request_json("GET", "/api/report?" + urlencode({"name":"run1/stream-session.native.jsonl"}))
+        self.assertEqual(result, {"error":"bad name"})
 
     def test_rename_events_and_raw_report_round_trip(self):
         run_dir = os.path.join(self.tempdir.name, "run1")

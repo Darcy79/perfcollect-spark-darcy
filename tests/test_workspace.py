@@ -12,7 +12,9 @@ from urllib.error import HTTPError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "collector"))
 from adb import AdbError
 from wireless import WirelessAdb
-from workspace import Preparation, prepare_device, wifi_address, run_workspace, ConsoleStartInput
+from workspace import Preparation, run_workspace, ConsoleStartInput
+from android_discovery import prepare_device, wifi_address
+from android_web_services import attach_android_services
 from web import WebServer
 
 
@@ -79,7 +81,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertTrue(entered.wait(1))
             self.assertTrue(prep.snapshot()["refreshing"])
             self.assertFalse(prep.snapshot()["busy"])
-            with patch("workspace.prepare_device", return_value="USB1"):
+            with patch("android_discovery.prepare_device", return_value="USB1"):
                 self.assertTrue(prep.choose("USB1")[0])
                 self.assertTrue(prep.ready.wait(1))
         finally:
@@ -160,7 +162,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_failed_connect_has_finite_retry_and_no_reset(self):
         m = manager()
         m.connect.side_effect = AdbError("refused")
-        with patch("workspace.time.sleep"), self.assertRaisesRegex(AdbError, "保留USB线"):
+        with patch("android_discovery.time.sleep"), self.assertRaisesRegex(AdbError, "保留USB线"):
             prepare_device(m, "USB1", True)
         self.assertEqual(m.connect.call_count, 3)
         self.assertFalse(any("kill-server" in c.args[0] for c in m._run.call_args_list))
@@ -173,7 +175,7 @@ class WorkspaceTests(unittest.TestCase):
             entered.set()
             finish.wait(2)
             return "USB1"
-        with patch("workspace.prepare_device", side_effect=work), patch.object(prep, "manager_factory", return_value=manager()):
+        with patch("android_discovery.prepare_device", side_effect=work), patch.object(prep.backends.android, "manager_factory", return_value=manager()):
             self.assertTrue(prep.choose("USB1")[0])
             self.assertTrue(entered.wait(1))
             self.assertFalse(prep.choose("USB1", True)[0])
@@ -183,7 +185,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_failure_preserves_preparation_and_does_not_signal_ready(self):
         prep = Preparation(Mock(), manager_factory=manager)
-        with patch("workspace.prepare_device", side_effect=AdbError("failure")):
+        with patch("android_discovery.prepare_device", side_effect=AdbError("failure")):
             prep.choose("USB1")
             for _ in range(100):
                 if not prep.snapshot()["busy"]:
@@ -206,7 +208,7 @@ class WorkspaceTests(unittest.TestCase):
         prep.ready.set()
         prep.accepting = False
         prep.reset()
-        self.assertIsNone(web.adb)
+        web.detach_device_services.assert_called_once()
         self.assertFalse(prep.ready.is_set())
         self.assertTrue(prep.accepting)
         web.set_switch_callback.assert_called_with(None)
@@ -215,25 +217,25 @@ class WorkspaceTests(unittest.TestCase):
     def test_bootstrap_happens_before_adb_validation(self):
         import main
         with patch.object(sys, "argv", ["main.py", "--web", "--no-browser"]), \
-             patch("main.load_config", return_value={}), \
+             patch("android_capture.load_config", return_value={}), \
              patch("workspace.run_workspace", return_value="opened") as start, \
-             patch("main.Adb", side_effect=AssertionError("must not require device")):
+             patch("android_capture.AndroidPreparation", side_effect=AssertionError("must not require device")):
             self.assertEqual(main.main(), "opened")
         start.assert_called_once()
 
     def test_bootstrap_does_not_read_or_validate_capture_config(self):
         import main
         with patch.object(sys, "argv", ["main.py", "--web", "--interval", "-1", "--config", "missing.json"]), \
-             patch("main.load_config", side_effect=AssertionError("history must not read config")), \
-             patch("main.validate_probe_options", side_effect=AssertionError("not capturing")), \
+             patch("android_capture.load_config", side_effect=AssertionError("history must not read config")), \
+             patch("android_capture.validate_probe_options", side_effect=AssertionError("not capturing")), \
              patch("workspace.run_workspace", return_value="opened"):
             self.assertEqual(main.main(), "opened")
 
     def test_prepared_capture_config_error_is_reportable_without_adb(self):
         import main
         with patch.object(sys, "argv", ["main.py", "--web"]), \
-             patch("main.load_config", side_effect=ValueError("bad config")), \
-             patch("main.Adb") as adb:
+             patch("android_capture.load_config", side_effect=ValueError("bad config")), \
+             patch("android_capture.AndroidPreparation") as adb:
             with self.assertRaisesRegex(ValueError, "采集配置错误.*bad config"):
                 main.main(Mock(), "USB1")
         adb.assert_not_called()
@@ -275,15 +277,43 @@ class WorkspaceTests(unittest.TestCase):
             prep.serial = "USB1"
             prep.ready.set()
         def capture(server, serial):
+            from capture_outcome import CaptureOutcome
             captures.append(serial)
             if len(captures) == 2:
                 server.preparation.closed.set()
+            return CaptureOutcome('complete', 'duration_elapsed', samples=2)
         args = SimpleNamespace(port=8080, output="unused", no_browser=True)
         with patch("web.WebServer", return_value=web), patch("workspace.Preparation.reset", reset), \
              patch("workspace.Preparation.refresh"), patch("workspace.signal.signal"):
             run_workspace(args, capture)
         self.assertEqual(captures, ["USB1", "USB1"])
         web.stop.assert_called_once()
+
+    def test_failed_capture_with_report_path_remains_reviewable_but_not_successful(self):
+        web = Mock(port=8080)
+        web.status = {}
+        web.set_status.side_effect = lambda **kw: web.status.update(kw)
+        web.start.return_value = 8080
+        original_reset = Preparation.reset
+        resets = []
+        def reset(prep, message=None):
+            original_reset(prep, message)
+            resets.append(message)
+            if len(resets) == 1:
+                prep.serial = 'USB1'
+                prep.ready.set()
+            else:
+                prep.closed.set()
+        def capture(server, serial):
+            server.set_status(report_name='android/run/evidence.jsonl')
+            raise OSError('sample failure')
+        args = SimpleNamespace(port=8080, output='unused', no_browser=True)
+        with patch('web.WebServer', return_value=web), patch('workspace.Preparation.reset', reset), \
+             patch('workspace.Preparation.refresh'), patch('workspace.signal.signal'):
+            run_workspace(args, capture)
+        self.assertTrue(web.status['completed'])  # Review visibility only.
+        self.assertEqual(web.status['capture_outcome']['status'], 'failed')
+        self.assertIn('sample failure', web.status['completion_error'])
 
     def test_http_preparation_available_without_adb_and_cross_origin_denied(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -325,20 +355,21 @@ class WorkspaceTests(unittest.TestCase):
     def test_old_label_worker_keeps_original_device_and_cannot_write_after_cancel(self):
         with tempfile.TemporaryDirectory() as directory:
             old_adb, new_adb = Mock(), Mock()
-            web = WebServer(output_dir=directory, adb=new_adb)
+            web = WebServer(output_dir=directory)
+            services = attach_android_services(web, new_adb)
             old_abort = threading.Event()
-            web._resolving = True
+            services.apps._resolving = True
             def resolve(adb, *args):
                 self.assertIs(adb, old_adb)
                 old_abort.set()
                 return "Old label"
-            with patch.object(web, "_load_app_labels", return_value={}), \
-                 patch.object(web.device_queries, "find_aapt", return_value=None), \
-                 patch.object(web.device_queries, "apk_label", side_effect=resolve), \
-                 patch.object(web, "_save_app_label") as save:
-                web._resolve_labels_async("OLD", [("game", "/old.apk")], old_adb, old_abort)
+            with patch.object(services.apps, "_load_app_labels", return_value={}), \
+                 patch.object(services.queries, "find_aapt", return_value=None), \
+                 patch.object(services.queries, "apk_label", side_effect=resolve), \
+                 patch.object(services.apps, "_save_app_label") as save:
+                services.apps._resolve_labels_async("OLD", [("game", "/old.apk")], old_adb, old_abort)
             save.assert_not_called()
-            self.assertTrue(web._resolving)
+            self.assertTrue(services.apps._resolving)
 
 
 class ConsoleStartInputTests(unittest.TestCase):

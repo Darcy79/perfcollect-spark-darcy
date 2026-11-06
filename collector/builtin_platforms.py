@@ -1,0 +1,93 @@
+"""Application composition root for installed platform adapters."""
+import os
+from workspace_platforms import WorkspacePlatform, PreparationCapabilities
+from android_workspace import ANDROID_CAPABILITIES
+
+
+class BuiltinBackends:
+    def __init__(self, manager_factory=None, harmony_factory=None, ios_factory=None):
+        self.manager_factory = manager_factory
+        self.harmony_factory = harmony_factory or default_harmony_backend
+        self.android_instance = None
+        self.harmony = None
+        self.ios_factory = ios_factory or default_ios_backend
+        self.ios = None
+
+    @property
+    def android(self):
+        if self.android_instance is None:
+            from android_discovery import AndroidDiscovery
+            self.android_instance = AndroidDiscovery(self.manager_factory)
+        return self.android_instance
+
+
+def default_harmony_backend():
+    from harmony_backend import HarmonyBackend
+    profile=os.environ.get('PERFCOLLECT_HARMONY_CAPTURE_PROFILE')
+    if profile is None:
+        profile='app_window' if any(os.environ.get('PERFCOLLECT_HARMONY_'+k)=='1' for k in ('FPS','NETWORK','GPU','TEMPERATURE')) else 'owned_n60'
+    return HarmonyBackend(capture_profile=profile)
+
+def default_ios_backend():
+    from ios_continuous_backend import IOSContinuousBackend
+    return IOSContinuousBackend(production=True)
+
+
+def builtin_platforms(backends):
+    def ios():
+        if backends.ios is None:
+            backends.ios = backends.ios_factory()
+        return backends.ios
+
+    def capture_ios(web, serial, android_capture):
+        from platform_workspace import run_platform_capture
+        from ios_workspace import IOS_CAPTURE_POLICY
+        return run_platform_capture(web, serial, ios(), platform='ios',
+                                    policy=IOS_CAPTURE_POLICY)
+
+    def harmony():
+        if backends.harmony is None:
+            backends.harmony = backends.harmony_factory()
+        return backends.harmony
+
+    def capture_harmony(web, serial, android_capture):
+        from platform_workspace import run_platform_capture
+        from harmony_workspace import HARMONY_CAPTURE_POLICY
+        return run_platform_capture(web, serial, harmony(), platform='harmonyos',
+                                    policy=HARMONY_CAPTURE_POLICY)
+
+    return {
+        'android': WorkspacePlatform(
+            label='Android',
+            capabilities=ANDROID_CAPABILITIES,
+            connection_prompt='请用USB连接手机，并在手机上允许USB调试。',
+            wireless_preparing_message='正在准备并验证无线连接，请保留USB线…',
+            wireless_ready_message='无线已连接，可以拔掉USB线。请选择采集目标。',
+            devices=lambda: backends.android.devices(),
+            prepare=lambda serial, wireless, identity: backends.android.prepare(serial, wireless, identity),
+            reset=lambda: backends.android.reset_cache(),
+            capture=lambda web, serial, capture: capture(web, serial)),
+        'harmonyos': WorkspacePlatform(
+            label='HarmonyOS',
+            capabilities=PreparationCapabilities(target_modes=('application', 'process'), application_scope='installed',
+                application_scenes=(('com.tencent.wechat', '微信', 'platform_process', 'process_candidates'),)),
+            connection_prompt='请连接HarmonyOS设备并允许HDC调试。',
+            devices=lambda: harmony().devices(),
+            prepare=lambda serial, wireless, identity: harmony().prepare(serial),
+            reset=lambda: getattr(backends.harmony, 'reset', lambda: None)(),
+            capture=capture_harmony,
+            discovery_message=lambda devices: '请选择HarmonyOS设备。' if devices else 'HDC未发现可用设备，请检查连接与调试授权。',
+            wireless_error='Harmony当前仅使用已有HDC连接，不支持Android无线准备。'),
+        'ios': WorkspacePlatform(
+            label='iOS',
+            capabilities=PreparationCapabilities(target_modes=('application','process'),
+                application_scenes=(('com.tencent.xin', '微信', 'platform_process', 'process_candidates'),)),
+            connection_prompt='请通过USB连接iPhone并信任电脑；采集依赖设备服务及开发者模式。',
+            devices=lambda: ios().devices(),
+            prepare=lambda serial, wireless, identity: ios().prepare(serial),
+            reset=lambda: getattr(backends.ios, 'reset', lambda: None)(),
+            capture=capture_ios,
+            discovery_message=lambda devices: '请选择iOS设备。' if devices else '未发现可用iPhone，请检查USB连接、信任状态与iOS工具链。',
+            wireless_error='iOS当前仅开放USB采集。'),
+
+    }

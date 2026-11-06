@@ -6,7 +6,7 @@
 改用 SurfaceFlinger 帧统计：
 
   1) `dumpsys SurfaceFlinger --list` 匹配小游戏的 SurfaceView layer
-     注意：荣耀 ADT-AN00 (Android 14) 实测必须带 `#id` 完整层名查询
+     注意：部分 Android 14 设备 实测必须带 `#id` 完整层名查询
      （不带 #id 返回 0 帧），因此 layer 名保留 #id；#id 随层重建变化，
      读取失败时自动重匹配（见容错逻辑）
   2) `dumpsys SurfaceFlinger --latency <layer>` 读帧时间戳（滚动缓冲，约 128 槽）
@@ -16,8 +16,8 @@
   3) 数据清洗：0 = 空槽位；实测此设备缓冲末位常驻哨兵值
      INT64_MAX (9223372036854775807)，必须过滤，否则 span 会算出天文数字
   4) FPS = 按大 gap 切段后取帧数最多的主段，(帧数-1) ÷ (主段首末时间戳跨度)
-     （2026-09-01）：OPPO 等机型 SF 缓冲 128 帧时间戳稀疏分布在约 35 分钟里，
-     全缓冲首尾跨度会算出病态低值（实测显示 0.01）；连续缓冲（如荣耀）全缓冲
+     （2026-09-01）：部分机型 SF 缓冲 128 帧时间戳稀疏分布在约 35 分钟里，
+     全缓冲首尾跨度会算出病态低值（实测显示 0.01）；连续缓冲全缓冲
      即单段，结果不变。对滚动缓冲/满槽稳定（增量法在缓冲满时会恒 0）
   5) 新鲜度：比较缓冲最新帧时间戳是否推进——持续渲染则单调前移，静止/暂停不变
      → FPS 归零（不需要 --latency-clear，避免 clear 后窗口内无帧导致的间歇性 0）
@@ -50,11 +50,11 @@ JANK_MULTIPLIER = 2.0
 # 单列格式的兜底刷新周期（ns，60Hz）——当首行解析失败时用
 DEFAULT_REFRESH_NS = 16_666_666
 # 缓冲内有效时间戳上限（ns，>3 年视为哨兵/异常值）：
-# 实测荣耀设备缓冲末位常驻 INT64_MAX 哨兵
+# 实测设备缓冲末位常驻 INT64_MAX 哨兵
 MAX_VALID_TS = 10 ** 17
 
 # ---- FPS 切段阈值（2026-09-01 OPPO 修复，供真机调参）----
-# OPPO ded7a388 实测：SF --latency 缓冲的 128 帧时间戳**稀疏分布在约 35 分钟**里
+# 个别设备 实测：SF --latency 缓冲的 128 帧时间戳**稀疏分布在约 35 分钟**里
 # （相邻帧间隔中位仍 16.7ms，帧时间统计正常），全跨度 span 法算出
 # 127/2108s ≈ 0.06 → FPS 显示病态低值 0.01。
 # 修复：相邻帧间隔超过此阈值的处切段，取**帧数最多的主段**算 FPS：
@@ -210,7 +210,7 @@ class FpsCollector:
                            "Background for ", "Bounds for ", "Ime", "StatusBar",
                            "NavigationBar", "Gesture", "Display Overlays", "RoundCorner")
             # OPPO 特有输入事件层（hex id 前缀，如 "6f89759 ActivityRecordInputSink ..."），
-            # 无帧统计，绝不能作为窗口层兜底（2026-08-27 OPPO 适配）
+            # 无帧统计，绝不能作为窗口层兜底（2026-08-27 层与稀疏缓冲适配）
             skip_kw = ("ActivityRecordInputSink",)
             if any(raw.startswith(p) for p in skip_prefix) or any(k in raw for k in skip_kw):
                 continue
@@ -540,7 +540,7 @@ class FpsCollector:
 
         # 关键：窗口层（非 SurfaceView）通常不提供 SF 帧统计 → 自动切 gfxinfo 通道
         # （微信小游戏是 SurfaceView 层，不走此分支，静止画面正常显示 0）
-        # OPPO 适配（2026-08-27）：窗口层 total_frames 可能为 1（无统计意义），
+        # 层与稀疏缓冲适配（2026-08-27）：窗口层 total_frames 可能为 1（无统计意义），
         # 且游戏启动初期 SurfaceView 渲染层尚未创建时不能死等——先主动重匹配
         # （5s 节流内不动作），SurfaceView 出现即换层；仍无帧再试 gfxinfo。
         if n <= 1 and not self.layer_is_surfaceview:
@@ -587,7 +587,7 @@ class FpsCollector:
         #
         # 【口径说明 / 2026-09-11】FPS 与 Jank/P95 的时间窗不同，是有意保留的设计，
         # 勿"顺手统一"：
-        #   - FPS 用全缓冲主段窗口（荣耀连续缓冲约 2.13s；OPPO 稀疏缓冲为主段
+        #   - FPS 用全缓冲主段窗口（连续缓冲约 2.13s；稀疏缓冲为主段
         #     跨度）——滚动缓冲下每个采样点都是一段平均节奏，读数稳定；
         #   - Jank/P50/P95 只用 0.5s 新增帧窗口——防止一次卡死帧在滚动缓冲里
         #     滞留 30-60s、期间重复污染每个采样点（2026-08-21 修复）。

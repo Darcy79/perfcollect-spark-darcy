@@ -145,25 +145,25 @@ if (typeof formatDeviceInfo !== 'function') {
 }
 {
   const pr = prepareRows([
-    { ts: 1.0, event: 'meta', cores: 8, device: { model: 'ADT-AN00', market_name: 'Magic3 Pro', cpu_hardware: 'SM8350', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' } },
+    { ts: 1.0, event: 'meta', cores: 8, device: { model: 'MODEL-A', market_name: 'Test Model A', cpu_hardware: 'TEST-SOC', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' } },
     { t_ms: 500, cpu: { cpu_proc_pct: 50 } },
   ]);
-  eq(pr.device && pr.device.model, 'ADT-AN00', 'prepareRows：抽出设备信息 model');
-  eq(pr.device.market_name, 'Magic3 Pro', 'prepareRows：抽出设备信息市场名');
+  eq(pr.device && pr.device.model, 'MODEL-A', 'prepareRows：抽出设备信息 model');
+  eq(pr.device.market_name, 'Test Model A', 'prepareRows：抽出设备信息市场名');
 }
 {
-  const dev = { model: 'ADT-AN00', market_name: 'Magic3 Pro', cpu_hardware: 'SM8350', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
+  const dev = { model: 'MODEL-A', market_name: 'Test Model A', cpu_hardware: 'TEST-SOC', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
   const text = formatDeviceInfo(dev, 8);
-  eq(text.indexOf('Magic3 Pro') >= 0, true, 'formatDeviceInfo：含市场名');
-  eq(text.indexOf('ADT-AN00') >= 0, true, 'formatDeviceInfo：含型号代码');
-  eq(text.indexOf('SM8350') >= 0, true, 'formatDeviceInfo：含 CPU 型号');
+  eq(text.indexOf('Test Model A') >= 0, true, 'formatDeviceInfo：含市场名');
+  eq(text.indexOf('MODEL-A') >= 0, true, 'formatDeviceInfo：含型号代码');
+  eq(text.indexOf('TEST-SOC') >= 0, true, 'formatDeviceInfo：含 CPU 型号');
   eq(text.indexOf('1080×2388') >= 0, true, 'formatDeviceInfo：含分辨率');
   eq(text.indexOf('8 核') >= 0, true, 'formatDeviceInfo：含核数');
 }
 {
   eq(formatDeviceInfo(null, 8), '', 'formatDeviceInfo：null → 空串');
   eq(formatDeviceInfo({}, 8), '', 'formatDeviceInfo：空对象 → 空串');
-  eq(formatDeviceInfo({ model: 'ADT-AN00' }, null), 'ADT-AN00', 'formatDeviceInfo：仅型号，无核数');
+  eq(formatDeviceInfo({ model: 'MODEL-A' }, null), 'MODEL-A', 'formatDeviceInfo：仅型号，无核数');
 }
 
 // ---------------- deviceInfoLines（v47：历史看板设备信息分行分字段） ----------------
@@ -180,45 +180,45 @@ if (typeof deviceInfoLines !== 'function') {
   eq(deviceInfoLines({ model: 'Phone', connection: { label: 'USB' } }, 8).length, 2, 'deviceInfoLines：USB不显示无线提示');
 }
 {
-  const dev = { model: 'ADT-AN00', system_version: 'Android 14' };
+  const dev = { model: 'MODEL-A', system_version: 'Android 14' };
   const lines = deviceInfoLines(dev, 8);
   eq(lines.length, 2, 'deviceInfoLines：设备+系统两行');
   eq(lines[1].label, '系统', 'deviceInfoLines：系统标签');
-  eq(formatDeviceInfo(dev, 8), 'ADT-AN00 · Android 14', 'formatDeviceInfo：保留系统版本');
+  eq(formatDeviceInfo(dev, 8), 'MODEL-A · Android 14', 'formatDeviceInfo：保留系统版本');
 }
 {
   // 全字段：设备(市场名+型号) / 芯片(硬件·主频·核数) / 分辨率 三行，顺序固定
-  const dev = { model: 'ADT-AN00', market_name: 'Magic3 Pro', cpu_hardware: 'SM8350', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
+  const dev = { model: 'MODEL-A', market_name: 'Test Model A', cpu_hardware: 'TEST-SOC', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
   const lines = deviceInfoLines(dev, 8);
   eq(lines.length, 3, 'deviceInfoLines：全字段 → 3 行');
   eq(lines[0].label, '设备', 'deviceInfoLines：第 1 行标签=设备');
-  eq(lines[0].value, 'Magic3 Pro (ADT-AN00)', 'deviceInfoLines：市场名+型号组合');
+  eq(lines[0].value, 'Test Model A (MODEL-A)', 'deviceInfoLines：市场名+型号组合');
   eq(lines[1].label, '芯片', 'deviceInfoLines：第 2 行标签=芯片');
-  eq(lines[1].value, 'SM8350 · 1804.8MHz · 8 核', 'deviceInfoLines：芯片行硬件·主频·核数');
+  eq(lines[1].value, 'TEST-SOC · 1804.8MHz · 8 核', 'deviceInfoLines：芯片行硬件·主频·核数');
   eq(lines[2].label, '分辨率', 'deviceInfoLines：第 3 行标签=分辨率');
   eq(lines[2].value, '1080×2388', 'deviceInfoLines：分辨率值');
 }
 {
   // 市场名与型号代码相同 → 不重复附 "(代码)"
-  const lines = deviceInfoLines({ model: 'ADT-AN00', market_name: 'ADT-AN00' }, null);
+  const lines = deviceInfoLines({ model: 'MODEL-A', market_name: 'MODEL-A' }, null);
   eq(lines.length, 1, 'deviceInfoLines：同名不附型号 → 仅设备行');
-  eq(lines[0].value, 'ADT-AN00', 'deviceInfoLines：市场名==型号时不重复');
+  eq(lines[0].value, 'MODEL-A', 'deviceInfoLines：市场名==型号时不重复');
 }
 {
   // 无市场名 → 设备行只显示型号代码
-  const lines = deviceInfoLines({ model: 'PKC110' }, null);
+  const lines = deviceInfoLines({ model: 'SYNTHETIC-MODEL' }, null);
   eq(lines.length, 1, 'deviceInfoLines：无市场名仅 1 行');
-  eq(lines[0].value, 'PKC110', 'deviceInfoLines：无市场名 → 用型号');
+  eq(lines[0].value, 'SYNTHETIC-MODEL', 'deviceInfoLines：无市场名 → 用型号');
 }
 {
   // 缺哪个跳哪个：无分辨率 → 无第 3 行；无主频 → 芯片行不含 MHz
-  const lines = deviceInfoLines({ model: 'ADT-AN00', cpu_hardware: 'SM8350' }, 8);
+  const lines = deviceInfoLines({ model: 'MODEL-A', cpu_hardware: 'TEST-SOC' }, 8);
   eq(lines.length, 2, 'deviceInfoLines：缺分辨率 → 2 行');
-  eq(lines[1].value, 'SM8350 · 8 核', 'deviceInfoLines：芯片行缺主频跳主频');
+  eq(lines[1].value, 'TEST-SOC · 8 核', 'deviceInfoLines：芯片行缺主频跳主频');
 }
 {
   // 核数仅随芯片信息出现：无芯片信息时不孤零零出 "8 核" 行
-  const lines = deviceInfoLines({ model: 'ADT-AN00', screen_resolution: '1080×2388' }, 8);
+  const lines = deviceInfoLines({ model: 'MODEL-A', screen_resolution: '1080×2388' }, 8);
   eq(lines.length, 2, 'deviceInfoLines：无芯片信息 → 设备+分辨率 2 行');
   eq(lines[1].label, '分辨率', 'deviceInfoLines：无芯片行，第 2 行=分辨率');
 }
@@ -230,9 +230,9 @@ if (typeof deviceInfoLines !== 'function') {
 }
 {
   // formatDeviceInfo 基于 deviceInfoLines 重组，一行版语义一致（index.html 状态栏不变）
-  const dev = { model: 'ADT-AN00', market_name: 'Magic3 Pro', cpu_hardware: 'SM8350', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
+  const dev = { model: 'MODEL-A', market_name: 'Test Model A', cpu_hardware: 'TEST-SOC', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
   eq(formatDeviceInfo(dev, 8),
-     'Magic3 Pro (ADT-AN00) · SM8350 · 1804.8MHz · 8 核 · 1080×2388',
+     'Test Model A (MODEL-A) · TEST-SOC · 1804.8MHz · 8 核 · 1080×2388',
      'formatDeviceInfo：基于 lines 重组为一行');
 }
 
@@ -553,6 +553,10 @@ if (typeof computeCompleteness !== 'function') {
     const opt = chart.options.find(o => o.series);
     eq(opt.series.every(line => line.connectNulls === false), true, '所有指标缺数断线');
   }
+  eq(charts.fps.options[0].yAxis[1].max,100,'共享绘图保留Android Jank独立百分比轴');
+  eq(charts.mem.options[0].series[1].lineStyle.width,2.2,'共享绘图保留Android RSS原线宽');
+  eq(charts.mem.options[0].series[0].data[0],100,'共享绘图保留Android PSS转换');
+  eq(charts.mem.options[0].yAxis.name,'MB','共享绘图保留Android历史单位标签');
   const gapRows = [0, 1, 2].map(i => ({ ...rows[0], t_ms: i * 500,
     fps: i === 1 ? { status: 'paused' } : rows[0].fps }));
   charts.frametime.options = [];
@@ -726,9 +730,40 @@ const actionChecks = [];
   eq(comp.metrics.fps.reasons.read_fail, 1, '暂停状态不掩盖真实错误码');
 }
 
+// Batch summaries use every raw numeric point, keep zeros/suspect flags, and reject mixed semantics.
+{
+  function raw(value,unit='kB',quality='ok') { return {metrics:{pss:{value,unit,scope:'process',source:'fixture',semantic_status:'unverified',quality:{status:quality}}}}; }
+  const stats=window.PerfPlatformSummary.statistics([raw(0),raw(10,'kB','suspect'),raw(null),raw(20)])[0];
+  eq(stats.numeric,3,'原始统计包含零值');
+  eq(stats.zero,1,'零值单独计数');
+  eq(stats.missing,1,'缺失不填零');
+  eq(stats.suspect,1,'可疑值显式计数');
+  eq(stats.mean,10,'可疑值保留在明确标注的原始均值');
+  eq(window.PerfPlatformSummary.statistics([raw(1),raw(2,'bytes')])[0].comparable,false,'单位变化禁止混合统计展示');
+  eq(stats.unverified,4,'语义未验证不被统计过程认证');
+}
+
+// Platform categories are separate from vendor OS branding.
+{
+  const html = fs.readFileSync(path.join(__dirname, '..', 'web', 'report.html'), 'utf8');
+  const filter = html.match(/<select id="filter-platform"[\s\S]*?<\/select>/)[0];
+  const values = Array.from(filter.matchAll(/<option value="([^"]*)"/g), m => m[1]);
+  eq(values.join(','), ',android,ios,harmonyos', '历史筛选只有全部与三种平台');
+  const report = fs.readFileSync(path.join(__dirname, '..', 'web', 'assets', 'report.js'), 'utf8');
+  eq(report.includes("window.PerfSelect.mount(document.getElementById('filter-platform')"), true, '历史筛选复用共享动效控件');
+  eq(report.includes('未知系统'), false, '元数据缺失不作为第四种系统展示');
+}
+
 // Preparation controls: protect connection routing and manual process selection.
 {
   const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'index.html'), 'utf8');
+  const selectionFunction = source.slice(source.indexOf('  function canSelectTarget('), source.indexOf('\n', source.indexOf('  function canSelectTarget(')));
+  const allowSelection = new Function('targetCapabilities','phase','targetPending','startPending', selectionFunction + '; return canSelectTarget(phase);');
+  eq(allowSelection(null,'waiting',false,false),false,'缺失目标能力禁止选择');
+  eq(allowSelection({hot_switch:false},'waiting',false,false),true,'等待阶段允许选择应用');
+  eq(allowSelection({hot_switch:false},'running',false,false),false,'未声明热切换则运行中禁止选择');
+  eq(allowSelection({hot_switch:true},'running',false,false),true,'热切换声明允许运行中选择');
+
   function element(tag = 'div') {
     return { tagName: tag.toUpperCase(), children: [], hidden: false, disabled: false,
       attributes: {}, classList: { add() {}, toggle() {} },
@@ -741,15 +776,51 @@ const actionChecks = [];
     const nodes = {};
     return { nodes, getElementById(id) { return nodes[id] ||= element(); }, createElement: element };
   }
-  const wizardCode = source.slice(source.indexOf('  function renderWizard('), source.indexOf('  function loadCandidates('));
+  const sceneCode = source.slice(source.indexOf('  function sceneConfig('), source.indexOf("  wzEl('wz-scene-select').onchange"));
+  const wizardCode = source.slice(source.indexOf('  function candidateIdentity('), source.indexOf('  function loadCandidates('));
   const render = new Function('document', 'selected', 'data', `
     var wzSel = selected, wzData, currentTarget = null, workspacePhase = 'waiting';
     var startPending = false, targetPending = false, candidatePending = false;
+    var targetCapabilities = null, selectedCaptureScene = 'application';
+    function canSelectTarget() { return true; }
+    ${sceneCode}
     function wzEl(id) { return document.getElementById(id); }
     ${wizardCode}
     renderWizard(data);
     return wzSel;
   `);
+  const sceneUI = new Function('document','kind','scene','phase','data', `
+    var currentTarget = {package:'host.app',process_pattern:''}, selectedCaptureScene = scene, workspacePhase = phase;
+    var targetPending = false, wzData = data;
+    var targetCapabilities = {application_scenes:[{package:'host.app',label:'微信',process_pattern:'',kind:kind}]};
+    function wzEl(id) { return document.getElementById(id); }
+    function canSelectTarget(p) { return p === 'waiting'; }
+    ${sceneCode}
+    syncSceneSelector();
+  `);
+  const hostUI = dom(); sceneUI(hostUI,'host_scene','mini_program','waiting');
+  eq(hostUI.nodes['wz-hosted'].hidden, false, '宿主场景只在明确选择小程序时显示备注');
+  const ordinaryUI = dom(); sceneUI(ordinaryUI,'host_scene','application','waiting');
+  eq(ordinaryUI.nodes['wz-hosted'].hidden, true, '应用本体不隐式开启小程序绑定');
+  const iosUI = dom(); sceneUI(iosUI,'host_observation','mini_program','waiting');
+  eq(iosUI.nodes['wz-hosted'].hidden, true, '仅宿主观测后端不暴露未实现的场景绑定');
+  eq(iosUI.nodes['wz-scene-note'].textContent.includes('独立归属未确认'), true, '宿主观测明确归属边界');
+  const runningUI = dom(); sceneUI(runningUI,'host_scene','mini_program','running');
+  eq(runningUI.nodes['wz-scene-select'].disabled, true, '采集中禁止切换宿主场景');
+  const processUI=dom();sceneUI(processUI,'process_candidates','mini_program','waiting',{capture_rounds:5});
+  eq(processUI.nodes['wz-hosted'].hidden,false,'有限手选进程采集可填写小游戏备注');
+  const presented = dom();
+  render(presented, null, {ok:true,candidates:[{pid:7}],presentation:{title:'Backend target',candidates:{'7':{label:'Worker A',detail:'backend detail'}}}});
+  eq(presented.nodes['wz-title'].textContent, 'Backend target', '候选标题来自后端');
+  eq(presented.nodes['wz-list'].children[0].children[1].textContent, 'Worker A', '候选名称不由页面按Android规则生成');
+  const opaqueDom = dom();
+  eq(render(opaqueDom, null, {ok:true,candidates:[{selection_id:'worker:A',recommended:true,name:'A'}]}), 'worker:A', '不透明标识可被推荐选中');
+  const autoDom=dom();
+  const autoSelected=render(autoDom,null,{ok:true,candidates:[{pid:22,selection_id:'auto:22',recommended:true,detail:'CPU活动度参考',metrics:{cpu_process_pct:{value:0,unit:'%'},mem_pss_kb:{value:1024,unit:'kB'}}}]});
+  eq(autoSelected,'auto:22','自动探测后直接选中推荐候选');
+  eq(autoDom.nodes['wz-list'].children[0].children.length,4,'候选只有选择名称推荐和指标，不再要求逐个点击读取');
+  eq(autoDom.nodes['wz-list'].children[0].children[3].textContent.includes('CPU 0 %'),true,'自动候选直接展示零值观测');
+  eq(render(dom(), 'worker:B', {ok:true,candidates:[{selection_id:'worker:A'},{selection_id:'worker:B'}]}), 'worker:B', '不透明标识保留手选');
   const candidates = [{pid:101, recommended:true}, {pid:202}];
   let d = dom();
   eq(render(d, 202, {ok:true,candidates}), 202, '重新探测保留有效手选进程');
@@ -762,7 +833,10 @@ const actionChecks = [];
   eq(d.nodes['wz-start'].disabled, true, '探测失败时不能开始');
 
   const connectionCode = source.slice(source.indexOf('  function selectedPreparationDevice('), source.indexOf("  wzEl('cp-mode-usb').onclick"));
-  const connect = new Function('document', 'device', 'mode', 'pending', `
+  const connect = new Function('document', 'device', 'mode', 'pending', 'platform', 'caps', `
+    var currentPlatform = platform || 'android';
+    var preparationCapabilities = caps === undefined ? {connection_modes: currentPlatform === 'harmonyos' ? ['existing'] : ['usb','wifi_setup']} : caps;
+    var preparationPrompt = currentPlatform === 'harmonyos' ? '允许HDC调试' : '允许USB调试';
     var preparationDevices = device ? [device] : [], connectionMode = mode;
     var preparationAvailable = true, preparationBusy = false, preparePending = pending;
     function wzEl(id) { return document.getElementById(id); }
@@ -771,9 +845,9 @@ const actionChecks = [];
     ${connectionCode}
     renderConnectionChoices();
   `);
-  function connection(transport, mode, pending = false) {
+  function connection(transport, mode, pending = false, platform = 'android', caps = undefined) {
     const d = dom(); d.getElementById('cp-device').value = 'A';
-    connect(d, transport ? {serial:'A',transport,state:'device'} : null, mode, pending);
+    connect(d, transport ? {serial:'A',transport,state:'device'} : null, mode, pending, platform, caps);
     return d.nodes;
   }
   let nodes = connection('usb','usb');
@@ -790,6 +864,21 @@ const actionChecks = [];
   eq(nodes['cp-mode-wifi'].disabled, true, '未知连接不能执行USB引导无线');
   eq(connection('usb','wifi',true)['cp-wifi'].disabled, true, '无线准备中禁止重复提交');
   eq(connection(null,'')['cp-usb'].disabled, true, '无设备时禁止继续');
+  eq(connection('usb','usb',false,'android',null)['cp-usb'].disabled, true, '缺少声明时禁止继续');
+  eq(connection('usb','usb',false,'android',{connection_modes:['usb']})['cp-mode-wifi'].disabled, true, 'USB-only禁止无线配置');
+  eq(connection('unknown','unknown',false,'android',{connection_modes:['existing']})['cp-connection-modes'].hidden, true, '已有连接展示由能力而非平台名决定');
+
+  nodes = connection('unknown', 'wifi', false, 'harmonyos');
+  eq(nodes['cp-usb'].disabled, false, 'HDC已有连接允许继续');
+  eq(nodes['cp-mode-wifi'].disabled, true, 'Harmony不提供ADB无线准备');
+  eq(nodes['cp-wifi'].hidden, true, 'Harmony隐藏无线准备动作');
+  eq(nodes['cp-guide'].textContent.includes('HDC'), true, 'Harmony连接引导声明HDC');
+  eq(nodes['cp-device-hint'].hidden, true, 'Harmony不显示ADB提示');
+
+  eq(nodes['cp-connection-modes'].hidden, true, 'Harmony不显示不可用的ADB连接方式卡片');
+  eq(nodes['cp-hdc-connection'].textContent.includes('A'), false, '已有连接提示不显示设备标识');
+  eq(connection('usb','usb')['cp-connection-modes'].hidden, false, '切回Android恢复连接方式选择');
+  eq(connection(null,'',false,'harmonyos')['cp-usb'].disabled, true, 'Harmony无在线设备不能继续');
 
   const groupCode = source.slice(source.indexOf('  function groupPreparationDevices('),source.indexOf('  function selectedPreparationGroup('));
   const group = new Function('devices', `${groupCode}; return groupPreparationDevices(devices);`);
@@ -799,6 +888,8 @@ const actionChecks = [];
   eq(group([usb,{...wifi,identity:'physical-B'}]).length,2,'同型号不同身份不合并');
   eq(group([{...usb,identity:''},{...wifi,identity:''}]).length,2,'没有身份依据时不猜测合并');
   eq(group([usb,{...usb,serial:'USB-B'}]).length,2,'重复USB身份歧义时保持独立');
+  eq(group([usb,{...wifi,identity:'physical-B'}]).map(g=>g.label).join('/'),'same（设备 1）/same（设备 2）','同型号只用本次设备编号区分');
+  eq(group([{...usb,model:usb.serial}])[0].label,'手机','型号字段误带序列号时仍隐藏');
   const selectGroupCode = source.slice(source.indexOf('  function selectedPreparationGroup('),source.indexOf('  var workspaceSizeAnimation'));
   const selectDeviceCode = source.slice(source.indexOf('  function selectedPreparationDevice('),source.indexOf('  function renderConnectionChoices('));
   const route = new Function('groups','mode', `
@@ -848,7 +939,7 @@ const actionChecks = [];
   const bar = {classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},appendChild(){},textContent:'',offsetHeight:150};
   const chart = {getBoundingClientRect:()=>({top:250+(classes.has('show')?160:0)-scroll,bottom:470+(classes.has('show')?160:0)-scroll,height:220})};
   let hook;
-  const win = {innerHeight:900,scrollBy:({top})=>{scroll+=top;},PerfCharts:{setPinHook:fn=>{hook=fn;}}};
+  const win = {innerHeight:900,scrollBy:({top})=>{scroll+=top;},PerfCharts:{setPinHook:fn=>{hook=fn;},pinSnapshotHtml:window.PerfCharts.pinSnapshotHtml}};
   const doc = {getElementById:id=>id==='report-body'?{classList:{toggle(){}},style:{setProperty:(_,v)=>{snapH=v;}}}:bar,querySelectorAll:()=>[chart],createElement:()=>({appendChild(){}})};
   new Function('window','document',hookCode)(win,doc);
   hook({t:'1.0',groups:[{name:'FPS',text:'60'}]});
@@ -881,7 +972,7 @@ const actionChecks = [];
 
 // 自绘选择器保留设备字符定位及搜索输入框的原生光标操作。
 {
-  const source = fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
+  const source = fs.readFileSync(path.join(__dirname,'../web/assets/app.js'),'utf8');
   const begin = source.indexOf('    function keydown(e) {');
   const code = source.slice(begin,source.indexOf('    button.onkeydown = keydown;',begin));
   const make = new Function('searchMode', `
@@ -907,6 +998,282 @@ const actionChecks = [];
   prefix.key('b'); prefix.key('r'); eq(prefix.selected(),'Bravo','连续字符匹配设备前缀');
   prefix.key('a',{isComposing:true}); eq(prefix.selected(),'Bravo','输入法组合事件不误切设备');
   prefix.key('a',{ctrlKey:true}); eq(prefix.selected(),'Bravo','控制组合键不误切设备');
+}
+
+eq(window.PerfFormats.live({platform:'ios',capture_format:'perfcollect-platform-v1'}),'perfcollect-platform-v1','iOS复用批次展示');
+eq(window.PerfFormats.live({platform:'android',capture_format:'perfcollect-platform-v1'}),'perfcollect-platform-v1','格式优先于平台名');
+eq(window.PerfFormats.live({platform:'ios'}),null,'不将未声明格式的iOS套入Android');
+eq(window.PerfFormats.live({capture_format:'future'}),null,'拒绝未知实时格式');
+eq(window.PerfFormats.report({platform:'harmonyos',format:'perfcollect-platform-v1'}),'perfcollect-platform-v1','Harmony批次报告');
+eq(window.PerfFormats.report({event:'meta',schema_version:3}),'android-samples-v3','旧Android报告兼容');
+eq(window.PerfFormats.report({platform:'ios'}),null,'iOS缺少格式不按PSS解析');
+eq(window.PerfFormats.report({format:'future'}),null,'未知报告不套用旧统计');
+
+eq(window.PerfFormats.executionLabel('synthetic'),'模拟数据（非真机）','模拟数据显著标识');
+eq(window.PerfFormats.executionLabel(undefined),'数据来源未声明','未知来源不称为真机');
+
+const cardRows = window.PerfPlatformCards.data([{time:1000,values:{fps:60}},{time:2000,values:{fps:null}},{time:3000,values:{fps:30}},{time:10000,values:{fps:50}}], 'fps', 1000, 'ms');
+eq(cardRows[0][0],0,'图卡固定源时间原点');
+eq(cardRows[1][0],1,'图卡毫秒换秒');
+eq(cardRows[1][1],null,'图卡缺数不补零');
+eq(cardRows.length,5,'图卡大间隔插入断线');
+eq(cardRows[3][1],null,'大间隔不连接');
+eq(cardRows[4][1],50,'保留间隙后原始值');
+
+eq(window.PerfProcessObservation.detail(null).includes('未取得'),true,'候选缺失观测不显示成零');
+eq(window.PerfProcessObservation.detail({metrics:{cpu_process_pct:{value:0,unit:'%'},mem_pss_kb:{value:null,reason_code:'denied'}}}).includes('CPU 0 %'),true,'候选CPU零值保留');
+eq(window.PerfProcessObservation.detail({metrics:{mem_pss_kb:{value:null,reason_code:'denied'}}}).includes('denied'),true,'候选缺数保留原因');
+eq(window.PerfProcessObservation.state({platform_capture_route:'finite_stream_probe',running:true,platform_samples:2}).includes('2/5'),true,'五轮验证显示当前进度');
+eq(window.PerfProcessObservation.state({platform_capture_route:'finite_stream_probe',platform_terminal_status:'complete',platform_samples:5}).includes('自动结束'),true,'五轮完成显示自动结束');
+eq(window.PerfProcessObservation.state({platform_capture_route:'finite_stream_probe',platform_terminal_status:'cancelled',platform_samples:2}).includes('已取消'),true,'取消不显示成功');
+eq(window.PerfProcessObservation.state({platform_capture_route:'finite_stream_probe',platform_failure_reason:'bad PID'}).includes('bad PID'),true,'失败显示真实原因');
+eq(window.PerfProcessObservation.state({platform:'android'}),null,'不影响普通Android状态文案');
+eq(window.PerfProcessObservation.state({platform_capture_route:'ios_continuous',running:true,platform_samples:20,platform_capture_window:{mode:'duration',duration_s:60,rounds:30000}}).includes('多指标连续采集中'),true,'持续多源不是应用三轮短测');
+eq(window.PerfProcessObservation.state({platform_capture_route:'ios_continuous',platform_terminal_status:'complete',platform_samples:20,platform_capture_window:{mode:'duration',duration_s:60,rounds:30000}}).includes('已结束'),true,'多源自然结束明确显示');
+eq(window.PerfProcessObservation.state({platform_capture_route:'ios_continuous',platform_terminal_status:'failed',platform_failure_reason:'停止未确认',platform_capture_window:{mode:'duration',duration_s:60,rounds:30000}}).includes('失败'),true,'多源失败不显示完成');
+eq(window.PerfProcessObservation.state({platform_capture_route:'ios_stream',platform_capture_window:{rounds:3,timeout_s:15},running:true,platform_samples:1}).includes('1/3'),true,'iOS持续模式显示逐点进度');
+eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_window',platform_capture_window:{rounds:30,timeout_s:45},running:true,platform_samples:2}).includes('2/30'),true,'普通应用窗口按三十点显示实时进度');
+eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_window',platform_capture_window:{rounds:30,timeout_s:45},platform_terminal_status:'complete',platform_samples:30}).includes('自动结束'),true,'普通应用完成明确显示自动结束');
+
+// Exercise the actual generic card adapter through the same renderer used by Android.
+{
+  const oldDocument=globalThis.document, oldEcharts=globalThis.echarts, charts=[], nodes=[];
+  const api=window.PerfCharts;
+  const original={makeChart:api.makeChart,initSortable:api.initSortable,enableLink:api.enableLink};
+  function element(tag) {
+    const e={tag,style:{},children:[],textContent:'',setAttribute(){},appendChild(child){this.children.push(child);child.parentNode=this;return child;}};
+    nodes.push(e);return e;
+  }
+  globalThis.document={createElement:element};
+  globalThis.echarts={disconnect(){}};
+  api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},resize(){},dispose(){},getZr(){return {on(){}};},on(){}};charts.push(c);return c;};
+  api.initSortable=()=>{};api.enableLink=()=>{};
+  const root=element('main');
+  const descriptors={
+    cpu_process_pct:{unit:'%',scope:'process'},
+    'cpu.process_percent_of_core':{unit:'%',scope:'process',scale:'percent_of_one_core'},
+    sys_mem_available_kb:{unit:'kB',scope:'device'},
+    mem_gpu_kb:{unit:'kB',scope:'process'},
+    therm_shell_front_c:{unit:'C',scope:'device'},
+    'memory.virtual_bytes':{unit:'bytes',scope:'process'},
+    'io.process_disk_read_bytes':{unit:'bytes',scope:'process',statistic:'source_counter'},
+    'memory.phys_footprint_bytes':{unit:'bytes',scope:'process'}
+  };
+  const points=[{time:1000,values:{cpu_process_pct:0,'cpu.process_percent_of_core':null,'memory.phys_footprint_bytes':104857600,sys_mem_available_kb:3000000,mem_gpu_kb:120000,therm_shell_front_c:34.3}},
+    {time:2000,values:{cpu_process_pct:155,'cpu.process_percent_of_core':175.25,'memory.phys_footprint_bytes':null}},
+    {time:3000,values:{cpu_process_pct:25,'cpu.process_percent_of_core':55.7,'memory.phys_footprint_bytes':209715200}}];
+  points[0].values['memory.virtual_bytes']=420997201920;
+  points[0].values['io.process_disk_read_bytes']=104857600;
+  points[1].values['io.process_disk_read_bytes']=94371840;
+  const beforeDrawing=JSON.stringify({points,descriptors});
+  try {
+    window.PerfPlatformCards.render(root,descriptors,points,1000,'ms',[],false,'shared-render-test');
+    eq(charts.length,3,'主区域只初始化CPU内存温度，细分图默认收起');
+    const extra=nodes.find(n=>n.className==='platform-extra-metrics');
+    eq(extra.children[0].textContent,'详细指标与口径 · 4张图','细分入口显示可用图数');
+    extra.open=true;extra.ontoggle();
+    eq(charts.length,7,'展开后初始化全部细分图');
+    const option=key=>charts.find(c=>c.id.endsWith(key+'-plot')).options.find(o=>o.tooltip);
+    const cpu=charts[0].options.find(o=>o.tooltip),mem=charts[1].options.find(o=>o.tooltip);
+    eq(cpu.series[0].data[1][1],155,'实际图卡不钳制CPU超过100');
+    eq(cpu.series[1].data[0][1],null,'iOS首点CPU预热不补零');
+    eq(cpu.series[1].data[1][1],175.25,'iOS CPU使用单核百分比原值');
+    eq(cpu.series[1].name,'进程 CPU（单核100%）','iOS CPU显示单核口径');
+    eq(option('memory_virtual_bytes').series[0].data[0][1],420997201920/1048576,'虚拟内存不按物理内存裁剪');
+    eq(option('io_process_disk_read_bytes').series[0].data[1][1],90,'磁盘计数下降保留原值而非生成负速率');
+    eq(option('io_process_disk_read_bytes').series[0].name,'磁盘读原生字节计数','磁盘计数不冒称网络速率');
+    eq(option('sys_mem_available_kb').series[0].name,'系统可用内存','系统内存不冒充进程内存');
+    eq(option('mem_gpu_kb').series[0].name,'进程 GPU 内存','GPU内存不冒充GPU负载');
+    eq(option('therm_shell_front_c').series[0].data[0][1],34.3,'设备正面温度已接公共图表');
+    eq(mem.series[0].data[0][1],100,'实际图卡bytes转换MiB后交给公共绘图');
+    eq(mem.series[0].data[1][1],null,'实际图卡缺数仍断线');
+    eq(mem.yAxis.name,'MiB','实际图卡保持footprint显示单位');
+    eq(mem.series[0].name,'进程物理占用','实际图卡不冒称PSS');
+    eq(mem.series[0].sampling,'lttb','实际图卡使用共同系列默认值');
+    eq(cpu.tooltip.formatter([{dataIndex:0,value:[0,0],axisValue:0}]).includes('0.00'),true,'实际图卡使用共同悬停函数');
+    eq(nodes.some(n=>n.className==='stat-line'&&n.textContent.includes('平均 150.0 MiB')),true,'实际图卡使用共同统计栏并排除缺数');
+    eq(JSON.stringify({points,descriptors}),beforeDrawing,'绘图不修改原始样本和口径描述');
+    extra.open=false;extra.ontoggle();
+    const diskChart=charts.find(c=>c.id.endsWith('io_process_disk_read_bytes-plot'));
+    const latest=points.concat([{time:4000,values:{'io.process_disk_read_bytes':209715200}}]);
+    window.PerfPlatformCards.render(root,descriptors,latest,1000,'ms',[],false,'shared-render-test');
+    eq(charts.length,7,'新数据不会重复创建主图或细分图');
+    eq(diskChart.options.filter(o=>o.tooltip).length,1,'细分收起期间不更新其曲线');
+    extra.open=true;extra.ontoggle();
+    const disk=diskChart.options.filter(o=>o.tooltip).at(-1);
+    eq(disk.series[0].data.at(-1)[1],200,'重新展开细分图使用最新观测');
+    eq(nodes.find(n=>n.className==='summary').innerHTML.includes('峰值内存'),true,'实际图卡挂载公共概览');
+
+    window.PerfPlatformCards.dispose(root);
+    window.PerfPlatformCards.render(root,{'network.process_rx_bytes':{unit:'bytes',scope:'process',statistic:'cumulative_counter'}},
+      [{time:0,values:{'network.process_rx_bytes':512},observation_mode:'metric_update'}],0,'s',[],false,'network-counter');
+    const network=option('network_process_rx_bytes');
+    eq(network.yAxis.name,'bytes','小额网络累计量不缩为看似零的MiB');
+    eq(network.series[0].data[0][1],512,'网络累计字节原值绘图不生成速率');
+
+    window.PerfPlatformCards.dispose(root);
+    const objects={'fps.object_aaaaaaaaaaaa':{unit:'fps',scope:'process',label:'对象A'},
+      'fps.object_bbbbbbbbbbbb':{unit:'fps',scope:'process',label:'对象B'}};
+    const objectPoints=[{time:1,values:{'fps.object_aaaaaaaaaaaa':60},observation_mode:'metric_update'},
+      {time:1.1,values:{'fps.object_bbbbbbbbbbbb':30},observation_mode:'metric_update'},
+      {time:2,values:{'fps.object_aaaaaaaaaaaa':59},observation_mode:'metric_update'}];
+    const countBeforeObjects=charts.length;
+    window.PerfPlatformCards.render(root,objects,objectPoints,1,'s',[],false,'app-objects');
+    eq(charts.length-countBeforeObjects,2,'进程FPS多个对象分别创建公共主图');
+    eq(option('fps_object_aaaaaaaaaaaa').series[0].data.length,2,'另一对象的观测不制造本对象缺数');
+    eq(option('fps_object_bbbbbbbbbbbb').series[0].data[0][1],30,'独立对象原值不相加');
+    eq(option('fps_object_aaaaaaaaaaaa').series[0].name,'对象A','对象标签进入共同图表');
+    const objectSummary=window.PerfPlatformCards.summaryItems(objects,objectPoints);
+    eq(objectSummary.length,6,'各对象分别生成三张统计卡而非混合');
+    eq(objectSummary[0].value,'59.5','对象A平均值不混入对象B');
+    eq(objectSummary[3].value,'30','对象B独立平均值');
+    const mixedSummary=window.PerfPlatformCards.summaryItems({...objects,fps:{unit:'fps',scope:'display'}},
+      objectPoints.concat([{time:2.1,values:{fps:58}}]));
+    eq(mixedSummary[0].label,'对象A · 平均','混合来源概览优先进程对象FPS');
+    eq(mixedSummary[6].label,'平均帧率（全屏）','整屏FPS继续单独明确标注');
+    const requested=window.PerfPlatformCards.requestKeys(objects,'fps');
+    eq(requested.includes('fps.object_aaaaaaaaaaaa')&&requested.includes('fps.object_bbbbbbbbbbbb'),true,'实时请求包含全部动态对象');
+    const manyObjects=Object.fromEntries(Array.from({length:64},(_,i)=>['fps.object_'+i.toString(16).padStart(12,'0'),{}]));
+    const bounded=window.PerfPlatformCards.requestKeys(manyObjects,'fps.object_00000000003f');
+    eq(bounded.length,64,'实时动态请求遵守64项上限');
+    eq(bounded.filter(k=>k.startsWith('fps.object_')).length,64,'动态对象优先于未激活的固定指标');
+
+  } finally {
+    window.PerfPlatformCards.dispose(root);
+    Object.assign(api,original);globalThis.document=oldDocument;globalThis.echarts=oldEcharts;
+  }
+}
+
+// Shared renderer: platform parameters must preserve timing, units and gaps.
+{
+  const make = window.PerfCharts.metricOption;
+  const ios = make({zoom:true,
+    xAxis:{type:'value',name:'秒',min:0,max:2},
+    yAxis:{type:'value',name:'MiB',min:0},
+    series:[{id:'footprint',name:'进程物理占用',color:'#ffca28',data:[[0,657.61],[1,null],[2,657.63]]}]
+  });
+  eq(ios.xAxis.type,'value','统一绘图保留源时间数值轴');
+  eq(ios.yAxis.name,'MiB','统一绘图不把footprint改名为PSS或MB');
+  eq(ios.series[0].data[1][1],null,'统一绘图不插值补齐缺数');
+  eq(ios.series[0].lineStyle.color,ios.series[0].color,'统一曲线与图例颜色');
+  eq(ios.series[0].lineStyle.width,1.6,'共享成熟曲线默认宽度');
+  eq(ios.series[0].sampling,'lttb','各平台共享显示降采样策略');
+  eq(ios.series[0].emphasis.disabled,true,'各平台悬停不重画强调曲线');
+  eq(ios.dataZoom[0].moveOnMouseWheel,false,'各平台不抢占页面滚轮');
+  eq(ios.tooltip.formatter([{dataIndex:2,value:[2,657.63],axisValue:2}]).includes('657.63'),true,'数值轴使用公共悬停格式');
+  const cpu=make({series:[{name:'单核CPU%',data:[null,0,155.7]}]});
+  eq(cpu.series[0].data[2],155.7,'单核CPU超过100不被绘图钳制');
+  eq(cpu.series[0].data[1],0,'绘图保留合法零值');
+  eq(cpu.xAxis.type,'category','Android类目轴默认保持');
+  eq(cpu.dataZoom,undefined,'实时绘图不额外开启历史缩放');
+  const shifted=[
+    {name:'CPU',data:[[0,10],[1,null],[1,20],[2,30]]},
+    {name:'整机',data:[[0,0],[1,8],[2,9]]}
+  ];
+  const text=window.PerfCharts.axisTooltipHtml(shifted,[{dataIndex:3,value:[2,30],axisValue:2}]);
+  eq(text.includes('30.00')&&text.includes('9.00'),true,'不同断线行数量按时间匹配跨图悬停');
+  const zero=window.PerfCharts.axisTooltipHtml(shifted,[{dataIndex:0,value:[0,10],axisValue:0}]);
+  eq(zero.includes('0.00'),true,'数值轴零值出现在悬停中');
+  eq(window.PerfCharts.metricStatsText([0,null,10],' %',1),'平均 5.0 % · 最高 10.0 % · 最低 0.0 % · P95 10.0 %','共享逐点统计保留零值并排除缺数');
+  let rendered;
+  window.PerfCharts.renderMetric({setOption:(option,options)=>rendered={option,options}},
+    {series:[{name:'PSS',data:[100,101],color:'#ba68c8',lineStyle:{width:2.2}}]}, {replaceMerge:['series']});
+  eq(rendered.option.series[0].lineStyle.width,2.2,'参数可保留成熟曲线的特定线宽');
+  eq(rendered.options.replaceMerge[0],'series','共享入口支持删除失效序列');
+}
+
+{
+  const source=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
+  const start=source.indexOf('  function optText(a) {');
+  const fn=source.slice(start,source.indexOf('  function ensureInstalledGroup',start));
+  const label=new Function('a',fn+'return optText(a);');
+  eq(label({pkg:'com.app',label:'应用',running:false}),'应用 (com.app) · 未运行','目录明确标记未运行应用');
+  eq(label({pkg:'com.app',label:'应用',running:true}),'应用 (com.app)','运行中应用原名称保持');
+  eq(label({pkg:'com.atomic.123',label:'服务',capture_identity_supported:false}).includes('暂不支持采集'),true,'不把目录记录冒充可采集目标');
+  eq(label({pkg:'com.app',label:'应用'}),'应用 (com.app)','Android等未声明状态的旧列表保持');
+}
+
+// Public presentation models: observations, source semantics and shared range bounds.
+{
+  const cards=window.PerfPlatformCards,api=window.PerfCharts;
+  const d={fps:{unit:'fps'},cpu_process_pct:{unit:'%'},mem_pss_kb:{unit:'kB'}};
+  const p=[{time:0,values:{fps:0,cpu_process_pct:10,mem_pss_kb:300}},
+    {time:1,values:{fps:60,cpu_process_pct:null,mem_pss_kb:100}}];
+  const items=cards.summaryItems(d,p,[]);
+  eq(items.find(i=>i.label==='平均帧率').value,'30','概览使用平均而非最新FPS');
+  eq(items.find(i=>i.label==='最低帧率（观测）').value,'0','零帧率保留在概览');
+  eq(items.find(i=>i.label==='平均进程CPU').value,'10','概览不把缺数补零');
+  eq(items.find(i=>i.label==='峰值内存（PSS）').value,'300','峰值内存不显示为最后一点');
+  eq(items.find(i=>i.label==='平均内存（PSS）').unit,'kB','kB未确认换算前保留原单位');
+  eq(cards.summaryItems(d,p,['fps']).some(i=>i.unit==='fps'),false,'会话内口径变化不生成概览');
+  eq(cards.summaryItems({fps:{unit:'unknown'}},p,[]).length,0,'未知单位不生成统计卡');
+  const ios=cards.summaryItems({'cpu.process_percent_of_core':{unit:'%'},'memory.phys_footprint_bytes':{unit:'bytes'}},
+    [{values:{'cpu.process_percent_of_core':160,'memory.phys_footprint_bytes':104857600}}],[]);
+  eq(ios[0].label,'平均进程CPU（单核100%）','iOS CPU概览明确单核口径');
+  eq(ios[0].value,'160','iOS CPU概览保留超过100');
+  eq(ios[1].label,'峰值内存（物理占用）','物理占用不冒充PSS');
+  eq(ios[1].value,'100','字节按明确单位显示MiB');
+  eq(api.summaryCardHtml({label:'<script>',value:'<1',unit:'%'}).includes('&lt;script&gt;'),true,'公共概览转义标题');
+  eq(api.pinSnapshotHtml({t:'1',groups:[{name:'<b>',text:'x&y'}]}).includes('x&amp;y'),true,'公共锁定快照转义数值文本');
+  eq(api.pinSnapshotHtml(null),'','公共快照支持解锁');
+  eq(JSON.stringify(api.moveTimeRange(20,40,'resizeL',100)),JSON.stringify({start:35,end:40}),'左柄保留5%最小范围');
+  eq(JSON.stringify(api.moveTimeRange(20,40,'resizeR',-100)),JSON.stringify({start:20,end:25}),'右柄保留5%最小范围');
+  eq(JSON.stringify(api.moveTimeRange(20,40,'move',90)),JSON.stringify({start:80,end:100}),'平移到右边界保持范围宽度');
+  eq(JSON.stringify(api.centerTimeRange(20,40,0)),JSON.stringify({start:0,end:20}),'点击左边界保持范围宽度');
+}
+
+{
+ const state=window.PerfProcessObservation.state;
+ const timed={platform_capture_route:'ios_stream',platform_capture_window:{mode:'duration',duration_s:60,rounds:120},platform_samples:60,platform_terminal_status:'complete'};
+ eq(state(timed).includes('已结束'),true,'60秒窗口到时结束不要求120点满额');
+ eq(state(timed).includes('60/120'),false,'时间模式不冒充固定点数完成比例');
+ eq(state({...timed,running:true}).includes('60秒采集窗口'),true,'运行期间显示时间窗口');
+ eq(state({platform_capture_route:'controlled_app_owned_n60',running:true,platform_samples:35,platform_capture_window:{rounds:60,timeout_s:90}}).includes('35/60'),true,'鸿蒙受控N60显示逐点进度');
+}
+
+// Sparse metrics are independent observations, never artificial nulls or held values.
+{
+ const cards=window.PerfPlatformCards;
+ const rows=[];
+ for(let t=0;t<=2000;t+=100){
+   rows.push({time:t,observation_mode:'metric_update',values:{cpu_process_pct:10}});
+   if(t%1000===0)rows.push({time:t,observation_mode:'metric_update',values:{fps:t===1000?null:60}});
+ }
+ const fps=cards.data(rows,'fps',0,'ms');
+ eq(fps.length,3,'快CPU事件不增加低频FPS采样点或缺数点');
+ eq(fps[1][1],null,'显式FPS缺数仍断线');
+ eq(fps[2][0],2,'稀疏曲线保留真实时间差');
+ eq(cards.data([{time:0,values:{fps:60}},{time:1000,values:{}}],'fps',0,'ms')[1][1],null,'旧完整快照缺字段仍按缺数展示');
+ const stats=window.PerfPlatformSummary.statistics([
+   {observation_mode:'metric_update',metrics:{fps:{value:60,unit:'fps',scope:'display'}}},
+   {observation_mode:'metric_update',metrics:{cpu:{value:10,unit:'%',scope:'process'}}},
+   {observation_mode:'metric_update',metrics:{fps:{value:null,unit:'fps',scope:'display'}}}
+ ]).find(r=>r.key==='fps');
+ eq(stats.total,2,'原始审计按本指标实际观测事件作分母');
+ eq(stats.missing,1,'其它来源事件不冒充本指标缺失');
+ eq(cards.metricName('fps',{scope:'display'}),'FPS（全屏）','Graphics FPS标签明确全屏');
+ eq(cards.summaryItems({fps:{unit:'fps',scope:'display'}},[{values:{fps:60}}],[])[0].label,'平均帧率（全屏）','概览不冒称App帧率');
+ eq(cards.metricName('fps',{scope:'unknown'}),'FPS（范围未确认）','未知归属明确标注');
+ eq(cards.keys.includes('gpu.renderer_utilization'),true,'登记独立GPU候选字段，不合并成通用gpu_load');
+ eq(cards.metricName('gpu.device_utilization',{unit:'%',statistic:'source_utilization_percent'}),'GPU设备利用率（整机）','GPU百分比保留整机归属');
+ eq(cards.metricName('gpu.renderer_utilization',{unit:'%',statistic:'source_utilization_percent'}),'GPU Renderer（整机引擎）','Renderer不冒称App负载');
+ eq(cards.metricName('gpu.device_utilization',{unit:'unknown'}),'GPU设备利用率候选','单位不明仍为候选');
+}
+
+{
+ const signature=window.PerfCharts.metricSignature;
+ const base={unit:'fps',scope:'display',window:{value:null,unit:'s',reason:'warming up'}};
+ eq(signature(base),signature({...base,window:{reason:'unknown exact interval',unit:'s',value:null}}),'预热说明变化不禁用全屏FPS曲线');
+ eq(signature(base)===signature({...base,scale:'different'}),false,'比例定义变化仍阻止混合统计');
+}
+
+{
+ const cards=window.PerfPlatformCards;
+ eq(cards.keys.includes('network.process_rx_bytes'),true,'公共登记进程累计接收字段');
+ eq(cards.keys.includes('network.process_tx_bytes'),true,'公共登记进程累计发送字段');
+ eq(cards.metricName('network.process_rx_bytes',{}),'进程网络累计接收','网络累计量不标为速率');
+ eq(JSON.stringify(cards.data([{time:0,values:{'network.process_rx_bytes':0},observation_mode:'metric_update'},
+   {time:1,values:{fps:60},observation_mode:'metric_update'}],'network.process_rx_bytes',0,'s')),JSON.stringify([[0,0]]),'网络有效0保留且不被FPS事件插入缺失');
 }
 
 Promise.all(actionChecks).then(() => {

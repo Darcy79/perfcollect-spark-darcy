@@ -3,6 +3,7 @@
 
 import os
 import re
+from capture_storage import PLATFORMS
 
 
 _RUN_ID = re.compile(r"^\d{8}_\d{6}$")
@@ -28,17 +29,22 @@ def _unlock(stream):
         fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def _path(output_dir, run_id):
+def _path(output_dir, run_id, platform=None):
     if not _RUN_ID.fullmatch(run_id or ""):
         raise ValueError("run_id 无效")
-    return os.path.join(os.path.realpath(output_dir), ".capture-locks", run_id + ".lock")
+    root = os.path.join(os.path.realpath(output_dir), ".capture-locks")
+    if platform is not None:
+        if platform not in PLATFORMS:
+            raise ValueError("未知平台标识")
+        root = os.path.join(root, platform)
+    return os.path.join(root, run_id + ".lock")
 
 
 class CaptureRunLock:
     """采集开始即持有独占锁，直到报告产物全部收尾。"""
 
-    def __init__(self, output_dir, run_id):
-        self.path = _path(output_dir, run_id)
+    def __init__(self, output_dir, run_id, platform=None):
+        self.path = _path(output_dir, run_id, platform)
         self._stream = None
 
     def acquire(self):
@@ -64,9 +70,9 @@ class CaptureRunLock:
                 self._stream = None
 
 
-def is_run_active(output_dir, run_id):
+def is_run_active(output_dir, run_id, platform=None):
     """无锁文件或锁已释放即为非采集中；无法检查时保守拒绝改名。"""
-    path = _path(output_dir, run_id)
+    path = _path(output_dir, run_id, platform)
     if not os.path.exists(path):
         return False
     try:

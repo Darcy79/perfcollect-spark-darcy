@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "collector"))
 from android_backend import create_resolver, create_target_collectors
@@ -104,3 +104,41 @@ class TestAndroidBackend(unittest.TestCase):
         self.assertIs(context.capture_sampler("therm")[0], therm)
         context.seal_publication()
         self.assertFalse(context.publish_if_current(mailbox, "cpu", {}, 15, new_generation))
+
+
+class TestAndroidSamplingConfiguration(unittest.TestCase):
+    def configure(self, cpu_path, fps_mode="probe"):
+        from android_backend import configure_sampling
+        from sampling_config import DEFAULT_INTERVALS
+        adb = Mock()
+        cpu = {"path": cpu_path, "mode": "auto", "implementation": "native_c",
+               "reason": "fixture"}
+        fps = {"path": "fps.elf", "reason": "fixture"}
+        with patch("cpu_probe.select_cpu_probe", return_value=cpu), \
+             patch("fps_probe.select_fps_probe", return_value=fps) as select_fps:
+            result = configure_sampling(adb, cpu_probe="auto", fps_probe="auto",
+                fps_query_mode=fps_mode, probe_interval=.25,
+                sampler_intervals=DEFAULT_INTERVALS, report_interval=.5,
+                connection={"type": "usb"})
+        return adb, result, select_fps
+
+    def test_probe_policy_preserves_intervals_and_initial_fallback_status(self):
+        adb, (path, info, status), selector = self.configure("cpu.elf")
+        self.assertEqual(path, "cpu.elf")
+        self.assertTrue(info["streaming"])
+        self.assertEqual(info["backend"], "per_metric")
+        self.assertEqual(info["cpu_probe"]["interval_s"], .25)
+        self.assertEqual(info["cpu_probe"]["fallback_interval_s"], 1)
+        self.assertEqual(adb.fps_probe_interval, .5)
+        self.assertEqual(adb.fps_probe_path, "fps.elf")
+        self.assertEqual(status["active"], "adb_query")
+        selector.assert_called_once_with(adb, "auto")
+
+    def test_cpu_unavailable_and_explicit_fps_query_do_not_claim_streaming(self):
+        adb, (path, info, status), selector = self.configure(None, "oneshot")
+        self.assertIsNone(path)
+        self.assertFalse(info["streaming"])
+        self.assertFalse(info["cpu_probe"]["requested"])
+        self.assertEqual(info["backend"], "adb_query")
+        self.assertNotIn("fps_probe", info)
+        selector.assert_not_called()

@@ -1,0 +1,213 @@
+"""Common workspace lifecycle for event-producing backends."""
+from datetime import datetime
+from pathlib import Path
+import signal
+import threading
+import time
+import uuid
+
+from capture_output_scope import CaptureOutputScope
+from capture_outcome import CaptureOutcome
+from platform_capture import BatchReceiver
+from platform_live import LiveBatchProjection
+from platform_capture_policy import ApplicationCapturePolicy
+from platform_targets import PlatformProcessTargets, PROCESS_SELECTION
+
+
+def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationCapturePolicy):
+    execution = getattr(backend, 'execution', 'unknown')
+    if execution not in ('device_capture', 'synthetic', 'offline_replay', 'unknown'):
+        raise ValueError('Backend execution is unavailable or invalid')
+    stop = threading.Event()
+    live = LiveBatchProjection()
+    def request_stop():
+        stop.set()
+        web.set_status(phase="saving", running=False, message="已请求停止，等待当前设备命令结束并保存…")
+    def shutdown():
+        request_stop()
+        web.preparation.closed.set()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, lambda *_: shutdown())
+    web.set_stop_callback(request_stop)
+    web.set_shutdown_callback(shutdown)
+    applications = lambda force=False: backend.apps(serial)
+    process_selection = getattr(backend, 'supports_process_selection', False) is True
+    if process_selection:
+        configure = getattr(backend, 'set_process_evidence_root', None)
+        if callable(configure):
+            configure(Path(web.output_dir) / '_preparation' / platform)
+        web.attach_device_services(context=serial, targets=PlatformProcessTargets(backend, serial, stop),
+                                   applications=applications, abort=stop.set)
+    else:
+        web.platform_apps = applications
+    web.set_pending_target("", "")
+    def select_target(package, pattern=""):
+        if web.status.get("phase") != "waiting" or stop.is_set():
+            return False, "采集期间不能切换目标，请停止后重新选择。"
+        if pattern and not (process_selection and pattern == PROCESS_SELECTION):
+            return False, "此采集入口仅支持直接应用目标。"
+        error = policy.target_error(package, '')
+        if error:
+            return False, error
+        web.set_pending_target(package, pattern)
+        return True, "已选择 " + package
+    web.set_switch_callback(select_target)
+    get_device_info = getattr(backend, 'device_info', None)
+    default_window = getattr(backend, 'default_capture_window', None)
+    default_window = default_window if isinstance(default_window, dict) else None
+    capture_notice = getattr(backend, 'capture_notice', None)
+    capture_notice = capture_notice if isinstance(capture_notice, str) else None
+    profiles=getattr(backend,'capture_profiles',[])
+    profiles=profiles if isinstance(profiles,list) else []
+    device_info = get_device_info(serial) if callable(get_device_info) else None
+    web.set_status(platform=platform, capture_format="perfcollect-platform-v1", phase="waiting", target="", process_pattern="",
+                   supports_hosted_scene=getattr(backend, 'supports_hosted_scene', False) is True,
+                   supports_stream_probe=getattr(backend, 'supports_stream_probe', False) is True,
+                   execution=execution,
+                   device=serial, device_info=device_info, connection={"label": policy.connection_label}, cores=None, pid=None,
+                   platform_samples=0, platform_latest={}, platform_series=[], platform_batches=0,
+                   platform_backend_exited=False, platform_terminal_durable=False,
+                   platform_output_closed=False,
+                   platform_failure_reason=None,
+                   platform_source_interval_ms=None, platform_arrival_interval_ms=None, platform_metric_interval_ms={}, platform_metric_numeric_counts={},
+                   platform_source_intervals_ms={},platform_source_clocks={},
+                   platform_persist_ms=None, platform_target=None,
+                   platform_process_selection=None,
+                   platform_probe_result=None, platform_capture_route=None,
+                   platform_expected_sources=[],platform_source_states=None,
+                   platform_default_capture_window=default_window, platform_capture_window=None,
+                   platform_capture_profiles=profiles,platform_capture_profiles_platform=platform,platform_capture_profile=getattr(backend,'capture_profile_id',getattr(backend,'event_capacity_profile',None)),
+                   platform_capture_notice=capture_notice,
+                   platform_terminal_status=None,
+                   platform_last_batch_at=None, platform_started_at=None, message=policy.target_prompt)
+    while not stop.wait(.1) and not web.preparation.closed.is_set():
+        request = web.take_start_request()
+        if request:
+            break
+    else:
+        return CaptureOutcome("cancelled", "before_sampling", samples=0)
+    if stop.is_set() or web.preparation.closed.is_set():
+        return CaptureOutcome("cancelled", "before_sampling", samples=0)
+    error = policy.target_error(request.get("name"), "")
+    if error:
+        raise ValueError(error)
+    scene = request.get('hosted_scene')
+    route = request.get('capture_route')
+    if route is not None and (route != 'finite_stream_probe' or getattr(backend, 'supports_stream_probe', False) is not True):
+        raise ValueError('不支持的逐样本验证入口。')
+    if scene is not None and getattr(backend, 'supports_hosted_scene', False) is not True:
+        raise ValueError('此后端不支持宿主场景绑定。')
+    selected_process = request.get('selected_process')
+    if selected_process is not None and not process_selection:
+        raise ValueError('此后端不支持用户选择进程。')
+    profile = request.get('capture_profile')
+    if profile is not None:
+        current_profiles=getattr(backend,'capture_profiles',[])
+        setter=getattr(backend,'set_capture_profile',None)
+        if (not isinstance(current_profiles,list) or not callable(setter) or
+                profile not in {p['id'] for p in current_profiles}):
+            raise ValueError('当前后端不支持此采集方案。')
+        setter(profile)
+        options_setter=getattr(backend,'set_capture_options',None)
+        options=request.get('capture_options',{})
+        advertised=next(p for p in current_profiles if p['id']==profile)
+        if (not isinstance(options,dict) or set(options)-{p['id'] for p in advertised.get('options',[])} or
+                any(type(v) is not bool for v in options.values()) or (options and not callable(options_setter))):
+            raise ValueError('当前后端不支持这些采集选项。')
+        if callable(options_setter):
+            options_setter(options)
+        default_window=getattr(backend,'default_capture_window',None)
+        capture_notice=getattr(backend,'capture_notice',None)
+        web.set_status(platform_capture_profile=profile,platform_default_capture_window=default_window,
+                       platform_capture_notice=capture_notice)
+    elif request.get('capture_options') is not None:
+        raise ValueError('采集选项必须绑定明确的采集方案。')
+    elif callable(getattr(backend,'set_capture_options',None)):
+        backend.set_capture_options({})
+    # Revalidate the selected transport before creating any session files.
+    backend.prepare(serial)
+    validate_target = getattr(backend, 'validate_target', None)
+    if callable(validate_target):
+        validate_target(serial, request['name'], stop)
+    if callable(get_device_info):
+        device_info = get_device_info(serial)
+        web.set_status(device_info=device_info)
+    if stop.is_set() or web.preparation.closed.is_set():
+        return CaptureOutcome("cancelled", "before_sampling", samples=0)
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    try:
+        with CaptureOutputScope(web.output_dir, platform, run_id) as output:
+            paths = output.paths
+            session_id = str(uuid.uuid4())
+            configure_output = getattr(backend, 'configure_capture_output', None)
+            if callable(configure_output):
+                configure_output(paths.jsonl)
+            capacity_profile = getattr(backend, 'event_capacity_profile', None)
+            capacity_profile = capacity_profile if isinstance(capacity_profile, str) else None
+            request_factory=getattr(backend,'capture_request_for_session',None)
+            continuous_request=request_factory(session_id) if callable(request_factory) else None
+            receiver = BatchReceiver(paths.jsonl, session_id, platform, execution=execution,
+                                     device_info=device_info, capacity_profile=capacity_profile,
+                                     continuous_request=continuous_request)
+            def close_receiver():
+                receiver.close()
+                web.set_status(platform_output_closed=True)
+            output.own(close_receiver)
+            web.set_status(phase="running", running=True, platform_started_at=time.time(), report_name=paths.report_name,
+                           run_id=run_id, hosted_scene=scene, platform_capture_route=route, started_at=datetime.now().strftime("%H:%M:%S"))
+            def emit(event):
+                # Windows/Python 3.12 monotonic uses ~15.6ms GetTickCount64;
+                # QPC measures short validation/fsync work without rounding to zero.
+                received_ns = time.perf_counter_ns()
+                ack = receiver.emit(event)
+                persisted_ns = time.perf_counter_ns()
+                if event['event'] == 'session_end' and not ack['duplicate']:
+                    payload = event['payload']
+                    failure = payload.get('failure') or {}
+                    reason = str(failure.get('reason') or payload.get('reason') or '未知原因')[:2048]
+                    web.set_status(platform_terminal_durable=True,
+                                   platform_terminal_status=payload.get('status'),
+                                   platform_failure_reason=reason if payload.get('status') == 'failed' else None)
+                    if capacity_profile=='continuous_metrics_v1':
+                        web.set_status(platform_source_states=((payload.get('source_summary') or {}).get('result') or {}).get('continuous',{}).get('sources'))
+                    if isinstance(payload.get('probe_readiness'), dict):
+                        web.set_status(platform_probe_result=payload['probe_readiness'])
+                if event['event'] == 'session_info' and not ack['duplicate']:
+                    payload = event['payload']
+                    if capacity_profile=='continuous_metrics_v1':
+                        web.set_status(platform_expected_sources=[name for name,policy in (payload.get('continuous_request') or {}).get('continuous',{}).get('sources',{}).items() if policy.get('enabled')])
+                    if payload.get('public_capture_route') in ('ordinary_app_window','ios_stream','controlled_app_owned_n60','ios_graphics','ios_combined','ios_network','ios_app_frames','ios_continuous'):
+                        web.set_status(platform_capture_route=payload['public_capture_route'],
+                                       platform_capture_window=payload.get('public_capture_window'),
+                                       platform_capture_notice=(payload.get('public_notice')[:2048]
+                                           if isinstance(payload.get('public_notice'),str) else capture_notice))
+                if event["event"] == "sample_batch" and not ack["duplicate"]:
+                    latest = event["payload"]["samples"][-1]
+                    web.set_status(platform_samples=receiver.count,
+                                   **live.accept(event["payload"]["samples"], time.time(),
+                                                 received_monotonic_ns=received_ns,
+                                                 persist_ms=(persisted_ns - received_ns) / 1000000))
+                return ack
+            try:
+                if selected_process is not None:
+                    result = backend.collect_selected_process(session_id, serial, request['name'],
+                        selected_process, emit, stop, scene=scene, finite_probe=route == 'finite_stream_probe')
+                    if isinstance(result, dict):
+                        web.set_status(platform_probe_result=result)
+                elif route == 'finite_stream_probe':
+                    result = backend.collect_stream_probe(session_id, serial, request['name'], emit, stop, scene=scene)
+                    if isinstance(result, dict):
+                        web.set_status(platform_probe_result=result)
+                elif scene is not None:
+                    backend.collect_hosted_scene(session_id, serial, request["name"], scene, emit, stop)
+                else:
+                    backend.collect(session_id, serial, request["name"], emit, stop)
+            finally:
+                # Exiting the backend does not imply success or output closure.
+                web.set_status(platform_backend_exited=True)
+            if not receiver.ended or receiver.end_status not in ("complete", "cancelled"):
+                raise RuntimeError("采集未正常完成，原始证据已保留，请查看历史报告状态。")
+    finally:
+        web.set_status(running=False)
+
+    return CaptureOutcome(receiver.end_status, "backend_" + receiver.end_status, samples=receiver.count)

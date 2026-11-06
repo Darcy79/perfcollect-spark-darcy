@@ -1,0 +1,115 @@
+{
+  "provenance": "synthetic",
+  "session_id": "ios-sysmon-offline",
+  "platform": "ios",
+  "real_device_support": false,
+  "native_sdk_evidence": false,
+  "highest_declared_real_hz": null,
+  "cases": [
+    {
+      "file": "default_1hz.events.jsonl",
+      "input": "default_1hz.input.json",
+      "requested_hz": 1,
+      "batch_limit": 1,
+      "expected_status": "complete",
+      "expected_samples": 3,
+      "first_observation_to_delivery_ns": [
+        5000000,
+        5000000,
+        5000000
+      ]
+    },
+    {
+      "file": "1hz_batch10.events.jsonl",
+      "input": "1hz_batch10.input.json",
+      "requested_hz": 1,
+      "batch_limit": 10,
+      "expected_status": "complete",
+      "expected_samples": 10,
+      "first_observation_to_delivery_ns": [
+        9005000000
+      ]
+    },
+    {
+      "file": "4hz_batches.events.jsonl",
+      "input": "4hz_batches.input.json",
+      "requested_hz": 4,
+      "batch_limit": 4,
+      "expected_status": "complete",
+      "expected_samples": 10,
+      "first_observation_to_delivery_ns": [
+        755000000,
+        755000000,
+        255000000
+      ]
+    },
+    {
+      "file": "10hz_burst10.events.jsonl",
+      "input": "10hz_burst10.input.json",
+      "requested_hz": 10,
+      "batch_limit": 10,
+      "expected_status": "complete",
+      "expected_samples": 10,
+      "first_observation_to_delivery_ns": [
+        905000000
+      ]
+    },
+    {
+      "file": "mixed_10hz_1hz.events.jsonl",
+      "input": "mixed_10hz_1hz.input.json",
+      "requested_hz": 10,
+      "batch_limit": 10,
+      "expected_status": "complete",
+      "expected_samples": 20,
+      "first_observation_to_delivery_ns": [
+        905000000,
+        905000000
+      ]
+    },
+    {
+      "file": "host_gap.events.jsonl",
+      "input": "host_gap.input.json",
+      "requested_hz": 4,
+      "batch_limit": 4,
+      "expected_status": "complete",
+      "expected_samples": 8,
+      "first_observation_to_delivery_ns": [
+        755000000,
+        755000000
+      ]
+    },
+    {
+      "file": "disconnected.events.jsonl",
+      "input": "disconnected.input.json",
+      "requested_hz": 4,
+      "batch_limit": 4,
+      "expected_status": "failed",
+      "expected_samples": 4,
+      "first_observation_to_delivery_ns": [
+        755000000
+      ]
+    },
+    {
+      "file": "cancelled.events.jsonl",
+      "input": "cancelled.input.json",
+      "requested_hz": 10,
+      "batch_limit": 10,
+      "expected_status": "cancelled",
+      "expected_samples": 10,
+      "first_observation_to_delivery_ns": [
+        905000000
+      ]
+    },
+    {
+      "file": "out_of_order.events.jsonl",
+      "input": "out_of_order.input.json",
+      "requested_hz": 4,
+      "batch_limit": 4,
+      "expected_status": "failed",
+      "expected_samples": 4,
+      "first_observation_to_delivery_ns": [
+        755000000
+      ]
+    }
+  ]
+}

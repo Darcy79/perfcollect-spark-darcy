@@ -10,9 +10,10 @@ _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "col
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
-from sampling import (MetricMailbox, SampleAggregator, SamplerScheduler,
+from sampling import (MetricMailbox, SamplerScheduler,
                       describe_metric_item, sample_metric_once, sampler_error,
-                      serialize_windows, summarize_fps_windows)  # noqa: E402
+                      serialize_windows)
+from android_aggregation import SampleAggregator, summarize_fps_windows  # noqa: E402
 
 
 class TestMetricMailbox(unittest.TestCase):
@@ -295,3 +296,73 @@ class TestSampleAggregator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWorkerFinalizers(unittest.TestCase):
+    def test_generic_worker_cleanup_runs_after_sampling(self):
+        from capture_session import CaptureSession
+        session = CaptureSession()
+        trace = []
+        def sample(*args):
+            trace.append("sample")
+            session.request_stop()
+            return {"published": True}
+        scheduler = SamplerScheduler(session, object(), object(), {"custom":1}, sample_once=sample,
+                                     worker_finalizers={"custom":lambda:trace.append("close")})
+        scheduler._run_metric("custom",1)
+        self.assertEqual(trace,["sample","close"])
+        scheduler.raise_if_failed()
+
+    def test_no_implicit_android_cleanup(self):
+        from unittest.mock import Mock
+        from capture_session import CaptureSession
+        session = CaptureSession(); session.request_stop()
+        target = Mock()
+        scheduler = SamplerScheduler(session,target,object(),{"fps":1})
+        scheduler._run_metric("fps",1)
+        target.capture_sampler.assert_not_called()
+
+    def test_sampling_and_cleanup_failures_are_both_retained(self):
+        from capture_session import CaptureSession
+        session = CaptureSession()
+        def sample(*args): raise RuntimeError("sample failed")
+        def close(): raise OSError("close failed")
+        scheduler = SamplerScheduler(session,object(),object(),{"custom":1},sample_once=sample,
+                                     worker_finalizers={"custom":close})
+        scheduler._run_metric("custom",1)
+        failures=scheduler.snapshot()["failures"]
+        self.assertIn("sample failed",failures["custom"])
+        self.assertIn("close failed",failures["custom:cleanup"])
+        self.assertTrue(session.is_stopping)
+        with self.assertRaises(RuntimeError): scheduler.raise_if_failed()
+
+    def test_finalizer_failure_on_normal_stop_is_visible(self):
+        from capture_session import CaptureSession
+        session = CaptureSession(); session.request_stop()
+        def close(): raise OSError("close failed")
+        scheduler = SamplerScheduler(session,object(),object(),{"custom":1},worker_finalizers={"custom":close})
+        scheduler._run_metric("custom",1)
+        with self.assertRaisesRegex(RuntimeError,"close failed"): scheduler.raise_if_failed()
+
+
+class TestRecordingProjectionBoundary(unittest.TestCase):
+    def test_generic_sampling_does_not_interpret_android_fields(self):
+        from unittest.mock import Mock
+        context=Mock()
+        context.capture_sampler.return_value=(Mock(sample=Mock(return_value={"_raw_frames":{"frames":[1]},"value":2})),0)
+        sample_metric_once(context,object(),"fps")
+        published=context.publish_if_current.call_args
+        self.assertIn("_raw_frames",published.args[2])
+        self.assertNotIn("frames",published.kwargs["recording"])
+
+    def test_custom_projector_receives_generic_timing(self):
+        from unittest.mock import Mock
+        context=Mock()
+        context.capture_sampler.return_value=(Mock(sample=Mock(return_value={"raw":"evidence"})),0)
+        def project(key,value,recording):
+            self.assertIn("timing",recording)
+            recording["custom"]=value.pop("raw")
+        sample_metric_once(context,object(),"custom",record_projector=project)
+        call=context.publish_if_current.call_args
+        self.assertEqual(call.args[2],{})
+        self.assertEqual(call.kwargs["recording"]["custom"],"evidence")

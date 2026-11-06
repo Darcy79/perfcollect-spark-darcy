@@ -2,10 +2,10 @@
 """启动期轻量探测（probe.py）单元测试（2026-09-11）。
 
 覆盖：appbrand 索引提取、层名解析与挑选（排除输入层/手势层）、ps 候选解析、
-/proc 字段解析（含荣耀真机 comm 形态）、VmRSS 多文件 grep 解析、推荐优先级、
+/proc 字段解析（含设备 comm 形态）、VmRSS 多文件 grep 解析、推荐优先级、
 以及 probe_once 的端到端（假 adb）。
 
-样例数据取自 2026-09-11 荣耀 ADT-AN00 真机实测（appbrand0/1/2 并存那一次）。
+样例数据取自 2026-09-11 参考设备 真机实测（appbrand0/1/2 并存那一次）。
 """
 
 import os
@@ -101,7 +101,7 @@ class TestPickGameLayer(unittest.TestCase):
 
 class TestParseStatAndRss(unittest.TestCase):
     def test_ticks_parsed_from_real_sample(self):
-        # 荣耀真机：comm 为 "nt.mm:appbrand0"（末 15 字符形态）；utime=8108 stime=5273
+        # 设备：comm 为 "nt.mm:appbrand0"（末 15 字符形态）；utime=8108 stime=5273
         self.assertEqual(parse_stat_ticks(STAT_SAMPLE_0), 13381)
         self.assertEqual(parse_stat_ticks(STAT_SAMPLE_1), 61010)
 

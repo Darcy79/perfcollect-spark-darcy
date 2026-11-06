@@ -1,0 +1,171 @@
+"""Pinned SDK calls, executed only inside the isolated worker.
+
+No SDK import or device I/O at module import. Fake SDKs exercise the same call path.
+Only USB discovery, existing pairing validation and read-only app Lookup are used.
+"""
+import importlib.metadata
+import time
+
+from .transport import TransportError
+from .mux_budget import install_mux_budget
+from .projection import device_info
+
+SDK_VERSION = "11.32.0"
+MAX_IPC_BYTES = 1024 * 1024
+APP_ATTRIBUTES = ("CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName", "CFBundleVersion")
+
+
+def classify_error(exc):
+    if isinstance(exc, TransportError):
+        return exc.code
+    if isinstance(exc, (TimeoutError,)):
+        return "timeout"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    # Actual pinned SDK exception names; match hierarchy, never guess from message text.
+    groups = {
+        "unauthorized": {"NotPairedError", "NotTrustedError", "InvalidHostIDError", "PairingError",
+                         "PasscodeRequiredError", "PasswordRequiredError", "UserDeniedPairingError"},
+        "device_unavailable": {"DeviceNotFoundError", "NoDeviceConnectedError", "ConnectionFailedError",
+                               "ConnectionTerminatedError", "NotConnectedError", "MuxException"},
+        "target_disappeared": {"AppNotInstalledError"},
+        "service_unavailable": {"StartServiceError", "InvalidServiceError", "DeviceFeatureNotSupportedError", "NotMountedError", "DeveloperDiskImageNotFoundError", "UserspaceTunnelUnavailableError"},
+        "permission_denied": {"AccessDeniedError", "GetProhibitedError", "MCProtectedError", "DeveloperModeIsNotEnabledError", "DeveloperModeError"},
+        "protocol_error": {"ProtocolError", "BinaryDataError", "AppInstallError", "DTXProtocolError"},
+    }
+    hierarchy = {cls.__name__ for cls in type(exc).__mro__}
+    for code, names in groups.items():
+        if hierarchy & names:
+            return code
+    if isinstance(exc, (ConnectionError, OSError)):
+        return "device_unavailable"
+    return "internal_error"
+
+
+class PmdSDK:
+    execution = "device_capture"
+    source_version = "pymobiledevice3/" + SDK_VERSION
+
+    def __init__(self):
+        try:
+            installed = importlib.metadata.version("pymobiledevice3")
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise TransportError("tool_unavailable", "Optional pymobiledevice3 is not installed") from exc
+        if installed != SDK_VERSION:
+            raise TransportError("unsupported_version", f"Reviewed SDK is {SDK_VERSION}; installed version is {installed}")
+        try:
+            from pymobiledevice3.usbmux import list_devices
+            from pymobiledevice3.usbmux import MuxConnection
+            from pymobiledevice3.lockdown import create_using_usbmux
+            from pymobiledevice3.services.installation_proxy import InstallationProxyService
+            from pymobiledevice3.service_connection import ServiceConnection
+        except ImportError as exc:
+            raise TransportError("tool_unavailable", "Optional SDK or one of its dependencies cannot import") from exc
+        # The worker is a dedicated process. This never mutates a caller's SDK globals.
+        # Covers lockdown/service frames; usbmux's own packets have a separate upstream parser.
+        ServiceConnection.max_frame_size = MAX_IPC_BYTES
+        install_mux_budget(MuxConnection)
+        self.list_devices = list_devices
+        self.connect = create_using_usbmux
+        self.proxy = InstallationProxyService
+
+
+def _identifier(value):
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 1024
+
+
+def _app_map(value):
+    if not isinstance(value, dict):
+        raise TransportError("protocol_error", "LookupResult must be a mapping; missing is not an empty app list")
+    for bundle, info in value.items():
+        if not _identifier(bundle) or not isinstance(info, dict):
+            raise TransportError("protocol_error", "Invalid app identity/object")
+        if info.get("CFBundleIdentifier", bundle) != bundle:
+            raise TransportError("protocol_error", "Bundle key and CFBundleIdentifier disagree")
+        for key in APP_ATTRIBUTES:
+            if key in info and not isinstance(info[key], str) and not (key != "CFBundleIdentifier" and info[key] is None):
+                raise TransportError("protocol_error", "Unexpected type in requested application attribute")
+    return value
+
+
+async def perform_operation(request, sdk):
+    """One SDK context per operation. All open resources close even on Lookup failure."""
+    operation = request.get("operation")
+    connection_type = request.get("connection_type", "USB")
+    if connection_type not in ("USB", "Network"):
+        raise TransportError("protocol_error", "Connection type must be explicit USB or Network")
+    if operation not in ("discover", "trust_status", "preflight", "apps", "sample"):
+        raise TransportError("protocol_error", "Unknown worker operation")
+    if operation == "discover":
+        devices = await sdk.list_devices()
+        rows = []
+        for device in devices:
+            if device.connection_type != connection_type:
+                continue
+            if not _identifier(device.serial):
+                raise TransportError("protocol_error", "Invalid USB serial")
+            rows.append({"device_id": device.serial, "serial": device.serial,
+                         "device_id_source": "usbmux.serial", "device_id_stability": "SDK reported identifier; persistence unverified",
+                         "platform": "ios", "state": "discovered", "transport": connection_type.lower(),
+                         "model": None, "model_missing_reason": "ProductType not queried by usbmux discovery; use preflight",
+                         "os_version": None, "os_version_missing_reason": "ProductVersion not queried by usbmux discovery; use preflight",
+                         "paired": "unknown", "execution": sdk.execution})
+        if len({row["serial"] for row in rows}) != len(rows):
+            raise TransportError("protocol_error", "Ambiguous duplicate USB device identity")
+        return {"devices": rows}
+    serial = request.get("device_id")
+    app_id = request.get("app_id")
+    if not _identifier(serial) or (app_id is not None and not _identifier(app_id)):
+        raise TransportError("protocol_error", "Explicit device ID and valid optional app ID required")
+    if operation == "sample" and app_id is None:
+        raise TransportError("target_disappeared", "Sample requires explicit selected application")
+    client = service = None
+    try:
+        client = await sdk.connect(serial=serial, connection_type=connection_type, autopair=False, pair_timeout=0)
+        if client.udid != serial:
+            raise TransportError("device_unavailable", "Connected identity differs from explicitly selected device")
+        if client.paired is not True:
+            raise TransportError("unauthorized", "Existing pairing is unavailable; pairing will not be initiated",
+                evidence={"gate":"existing_trust","paired":client.paired if type(client.paired) is bool else None,"pairing_attempted":False})
+        mux_device = getattr(getattr(client, "service", None), "mux_device", None)
+        if getattr(mux_device, "connection_type", None) != connection_type:
+            raise TransportError("device_unavailable", "Observed transport differs from explicitly selected USB/Network route")
+        values = client.all_values
+        if not isinstance(values, dict):
+            raise TransportError("protocol_error", "Lockdown device values are not a mapping")
+        device = device_info(serial, values, connection_type)
+        if operation == "trust_status":
+            return {"device":device, "paired":True, "pairing_action":"none",
+                    "developer_mode":"not queried", "performance_ready":False,
+                    "evidence_kind":"existing lockdown identity/trust snapshot, not performance readiness"}
+        service = sdk.proxy(client)
+        # Explicit connect plus finally close handles a partially failed service connection.
+        await service.connect()
+        started = time.monotonic_ns()
+        lookup = _app_map(await service.lookup(options={"ApplicationType": "User",
+                                                       "ReturnAttributes": list(APP_ATTRIBUTES)}))
+        received = time.monotonic_ns()
+        if app_id is not None and app_id not in lookup:
+            raise TransportError("target_disappeared", "Selected app is absent from visible User application LookupResult")
+        return {"device": device, "lookup_result": lookup,
+                "lookup_options": {"ApplicationType": "User", "ReturnAttributes": list(APP_ATTRIBUTES)},
+                "query_host_started_monotonic_ns": started, "query_host_received_monotonic_ns": received,
+                "developer_services_required": False, "developer_mode": "not queried/not required by this route",
+                "evidence_kind": "SDK decoded LookupResult; not original plist wire bytes"}
+    finally:
+        cleanup_errors = []
+        try:
+            if service is not None:
+                try:
+                    await service.close()
+                except Exception as exc:
+                    cleanup_errors.append(type(exc).__name__)
+        finally:
+            if client is not None:
+                try:
+                    await client.close()
+                except Exception as exc:
+                    cleanup_errors.append(type(exc).__name__)
+        if cleanup_errors:
+            raise TransportError("cleanup_failed", "SDK close failed: " + ",".join(cleanup_errors))
+

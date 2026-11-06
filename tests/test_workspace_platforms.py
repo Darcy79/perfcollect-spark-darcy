@@ -1,0 +1,113 @@
+import os
+import sys
+import unittest
+from unittest.mock import Mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'collector'))
+from workspace import Preparation
+from workspace_platforms import WorkspacePlatform, PreparationCapabilities
+
+
+class WorkspacePlatformTests(unittest.TestCase):
+    def test_application_scenes_are_platform_owned_and_snapshots_are_isolated(self):
+        prep = Preparation(Mock())
+        snapshot = prep.snapshot()
+        scenes = snapshot['platforms']['android']['application_scenes']
+        self.assertEqual(scenes[0]['process_pattern'], 'appbrand')
+        self.assertEqual(snapshot['platforms']['harmonyos']['application_scenes'][0]['kind'], 'process_candidates')
+        self.assertIn('process', snapshot['platforms']['harmonyos']['target_modes'])
+        self.assertEqual(snapshot['platforms']['ios']['application_scenes'][0]['kind'], 'process_candidates')
+        self.assertIn('process',snapshot['platforms']['ios']['target_modes'])
+        scenes[0]['package'] = 'changed'
+        self.assertEqual(prep.snapshot()['platforms']['android']['application_scenes'][0]['package'], 'com.tencent.mm')
+        with self.assertRaises(ValueError):
+            PreparationCapabilities(application_scenes=(('com.app', 'App', '', 'guessed'),))
+
+    def test_ios_registration_uses_own_backend_and_common_capture(self):
+        backend = Mock()
+        backend.devices.return_value = [{'serial': 'IOS-FIXTURE', 'state': 'device'}]
+        backend.prepare.return_value = 'IOS-FIXTURE'
+        factory = Mock(return_value=backend)
+        prep = Preparation(Mock(), ios_factory=factory)
+        factory.assert_not_called()
+        self.assertTrue(prep.set_platform('ios')[0])
+        prep.refresh()
+        self.assertEqual(prep.snapshot()['devices'][0]['serial'], 'IOS-FIXTURE')
+        factory.assert_called_once_with()
+        self.assertIsNone(prep.backends.android_instance)
+        self.assertEqual(prep.choose('IOS-FIXTURE', wireless=True), (False, 'iOS当前仅开放USB采集。'))
+        self.assertTrue(prep.choose('IOS-FIXTURE')[0])
+        self.assertTrue(prep.ready.wait(2))
+        from unittest.mock import patch
+        with patch('platform_workspace.run_platform_capture') as capture:
+            prep.platforms['ios'].capture(prep.web, prep.serial, Mock())
+        self.assertEqual(capture.call_args.kwargs['platform'], 'ios')
+        self.assertIs(capture.call_args.args[2], backend)
+
+    def test_platform_switch_wakes_discovery_without_device_io(self):
+        registration = self.registration()
+        prep = Preparation(Mock(), platforms={'demo': registration})
+        self.assertFalse(prep.discovery_wake.is_set())
+        self.assertTrue(prep.set_platform('demo')[0])
+        self.assertTrue(prep.discovery_wake.is_set())
+        registration.devices.assert_not_called()
+
+    def registration(self):
+        return WorkspacePlatform(devices=Mock(return_value=[{'serial': 'FAKE'}]),
+            prepare=Mock(return_value='READY'), reset=Mock(), capture=Mock(),
+            discovery_message=lambda devices: 'registered devices', wireless_error='unsupported transport')
+
+    def test_injected_registry_discovers_and_prepares_without_android(self):
+        registration = self.registration()
+        prep = Preparation(Mock(), platforms={'demo': registration})
+        self.assertTrue(prep.set_platform('demo')[0])
+        prep.refresh()
+        self.assertEqual(prep.snapshot()['devices'], [{'serial': 'FAKE'}])
+        self.assertEqual(prep.snapshot()['message'], 'registered devices')
+        self.assertTrue(prep.choose('FAKE', expected_identity='identity')[0])
+        self.assertTrue(prep.ready.wait(2))
+        registration.prepare.assert_called_once_with('FAKE', False, 'identity')
+        self.assertEqual(prep.serial, 'READY')
+        self.assertIsNone(prep.backends)
+
+    def test_transport_rejected_by_registration_before_preparation(self):
+        registration = self.registration()
+        prep = Preparation(Mock(), platforms={'demo': registration})
+        prep.set_platform('demo')
+        self.assertEqual(prep.choose('FAKE', wireless=True), (False, 'unsupported transport'))
+        registration.prepare.assert_not_called()
+        self.assertFalse(prep.busy)
+
+    def test_registry_controls_available_platforms(self):
+        prep = Preparation(Mock(), platforms={'android': self.registration()})
+        self.assertFalse(prep.set_platform('harmonyos')[0])
+        self.assertIsNone(prep.backends)
+
+    def test_capabilities_describe_builtins_without_loading_devices(self):
+        prep = Preparation(Mock())
+        snapshot = prep.snapshot()
+        self.assertEqual(snapshot['capabilities']['connection_modes'], ['usb', 'wifi_setup'])
+        self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['existing'])
+        self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['existing'])
+        self.assertIsNone(prep.backends.ios)
+        self.assertIsNone(prep.backends.android_instance)
+        self.assertIsNone(prep.backends.harmony)
+        snapshot['capabilities']['connection_modes'].clear()
+        self.assertEqual(prep.snapshot()['capabilities']['connection_modes'], ['usb', 'wifi_setup'])
+
+    def test_wireless_permission_comes_from_capability_not_error_text(self):
+        from dataclasses import replace
+        registration = replace(self.registration(), wireless_error=None)
+        self.assertIsNotNone(registration.prepare_error(True))
+        registration = replace(registration, capabilities=PreparationCapabilities(('usb', 'wifi_setup')))
+        self.assertIsNone(registration.prepare_error(True))
+
+    def test_custom_platform_prompt_and_invalid_capabilities(self):
+        from dataclasses import replace
+        registration = replace(self.registration(), connection_prompt='Connect test device')
+        prep = Preparation(Mock(), platforms={'demo': registration})
+        prep.reset()
+        self.assertEqual(prep.snapshot()['message'], 'Connect test device')
+        for modes in ((), ('invalid',)):
+            with self.subTest(modes=modes), self.assertRaises(ValueError):
+                PreparationCapabilities(connection_modes=modes)

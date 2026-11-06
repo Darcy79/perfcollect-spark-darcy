@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 """采集运行期健康状态：通道缺失、断连连续计数与实时数据自检。"""
 
-from data_health import check_rows_live
-from metric_state import metric_is_paused
 
 
-# 连续失败达到 3 轮才请求主调用方执行 ADB 探活。
+# 连续失败达到 3 轮才请求主调用方执行后端连接探活。
 FAIL_ALERT_STREAK = 3
 BACKOFF_MAX_S = 5.0
 
@@ -17,23 +15,6 @@ def backoff_sleep(base_iv, fail_streak):
     if streak < FAIL_ALERT_STREAK:
         return base
     return min(base * streak, BACKOFF_MAX_S)
-
-
-def row_has_any_value(row):
-    """判断采样行是否已有至少一个有效指标或错误信息。"""
-    for key in ("fps", "cpu", "mem", "net", "therm"):
-        value = row.get(key)
-        if not isinstance(value, dict):
-            continue
-        if value.get("error") or metric_is_paused(key, value):
-            return True
-        for field in (
-            "fps", "cpu_total_pct", "cpu_proc_pct", "pss_kb", "vmrss_kb",
-            "rx_kbps", "tx_kbps", "temp_c", "power_w", "voltage_v",
-        ):
-            if value.get(field) is not None:
-                return True
-    return False
 
 
 class ChannelAlertTracker:
@@ -85,14 +66,16 @@ class ChannelAlertTracker:
 class RuntimeHealthTracker:
     """合并每轮通道事件、断连计数与数据健全性状态。
 
-    本类不执行 ADB、不打印也不更新 Web；返回的 probe_required / recovered
+    本类不访问设备、不打印也不更新 Web；返回的 probe_required / recovered
     是主调用方执行这些副作用的状态沿。
     """
 
-    def __init__(self, metric_keys, health_check=check_rows_live):
+    def __init__(self, metric_keys, health_check=None, is_paused=None):
         self._metric_keys = tuple(metric_keys)
         self._channel_alerts = ChannelAlertTracker()
-        self._health_check = health_check
+        self._health_check = health_check or (lambda row, state: ([], state))
+        self._is_paused = is_paused or (lambda key, value: isinstance(value, dict) and
+                                      value.get("status") == "paused" and not value.get("error"))
         self._health_streak = {}
         self._fail_streak = 0
         self._diagnostic_active = False
@@ -103,7 +86,7 @@ class RuntimeHealthTracker:
 
     def update(self, row):
         paused = [key for key in self._metric_keys
-                  if metric_is_paused(key, row.get(key))]
+                  if self._is_paused(key, row.get(key))]
         active = [key for key in self._metric_keys if key not in paused]
         err_codes = [
             row[key].get("error")

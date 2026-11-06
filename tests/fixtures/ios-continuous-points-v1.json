@@ -1,0 +1,918 @@
+{
+  "fixture_only": true,
+  "references_are_placeholders": true,
+  "points": [
+    {
+      "seq": 0,
+      "point": {
+        "format": "ios-continuous-point-v1",
+        "run_id": "EXAMPLE-NOT-A-RUN",
+        "source": "sysmon",
+        "sample": {
+          "sample_id": "EXAMPLE-NOT-A-RUN:0",
+          "index": 0,
+          "observation_mode": "metric_update",
+          "observation_source": "sysmon",
+          "source_observation_seq": 0,
+          "target": {
+            "device_id": "fixture-device",
+            "app_id": "com.synthetic.metrics",
+            "process_id": 4329,
+            "target_generation": 0,
+            "process_instance": {
+              "source": "sysmon",
+              "field": "uniqueID",
+              "value": 100001,
+              "verified_by": "durable_sysmon_identity_gate"
+            }
+          },
+          "source_timestamp": {
+            "value": 100000000000,
+            "unit": "ns",
+            "clock_domain": "host.perf_counter"
+          },
+          "native_timestamp": {
+            "status": "not_reported",
+            "clock_domain": "unknown",
+            "unit": "unknown",
+            "value": null
+          },
+          "native_window": {
+            "clock_domain": "device.mach_absolute_time",
+            "start": 1000,
+            "end": 2000,
+            "unit": "ticks",
+            "timebase": null
+          },
+          "metrics": {
+            "cpu.process_percent_of_core": {
+              "value": null,
+              "unit": "%",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_interval_average",
+              "availability": "temporarily_unavailable",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "warming_up"
+              },
+              "reason": "First Sysmon CPU window is warming up; other fields remain publishable"
+            },
+            "memory.phys_footprint_bytes": {
+              "value": 300000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.resident_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.virtual_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.compressed_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.anonymous_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.resident_private_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.resident_shared_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.purgeable_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.anonymous_peak_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_peak",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.wired_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "io.process_disk_read_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_counter",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "io.process_disk_written_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_counter",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            }
+          }
+        },
+        "evidence_refs": {
+          "native": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "sysmon",
+              "segment_id": 0,
+              "file": "native-packets.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "derived": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "sysmon",
+              "segment_id": 0,
+              "file": "process-observations.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "projection": {
+            "run_id": "EXAMPLE-NOT-A-RUN",
+            "source": "sysmon",
+            "segment_id": 0,
+            "file": "projections.jsonl",
+            "offset": 0,
+            "length": 128,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "source_seq": 1
+          }
+        }
+      }
+    },
+    {
+      "seq": 1,
+      "point": {
+        "format": "ios-continuous-point-v1",
+        "run_id": "EXAMPLE-NOT-A-RUN",
+        "source": "network",
+        "sample": {
+          "sample_id": "EXAMPLE-NOT-A-RUN:1",
+          "index": 1,
+          "observation_mode": "metric_update",
+          "observation_source": "network",
+          "source_observation_seq": 0,
+          "target": {
+            "device_id": "fixture-device",
+            "app_id": "com.synthetic.metrics",
+            "process_id": 4329,
+            "target_generation": 0,
+            "process_instance": {
+              "source": "sysmon",
+              "field": "uniqueID",
+              "value": 100001,
+              "verified_by": "durable_sysmon_identity_gate"
+            }
+          },
+          "source_timestamp": {
+            "value": 100001000000,
+            "unit": "ns",
+            "clock_domain": "host.perf_counter"
+          },
+          "native_timestamp": {
+            "status": "not_reported",
+            "clock_domain": "unknown",
+            "unit": "unknown",
+            "value": null
+          },
+          "native_window": null,
+          "metrics": {
+            "network.process_rx_bytes": {
+              "value": 123400,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "cumulative_counter",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "network.process_tx_bytes": {
+              "value": 234500,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "cumulative_counter",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            }
+          }
+        },
+        "evidence_refs": {
+          "native": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "network",
+              "segment_id": 0,
+              "file": "native-packets.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "derived": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "network",
+              "segment_id": 0,
+              "file": "network-observations.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "projection": {
+            "run_id": "EXAMPLE-NOT-A-RUN",
+            "source": "network",
+            "segment_id": 0,
+            "file": "projections.jsonl",
+            "offset": 0,
+            "length": 128,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "source_seq": 1
+          },
+          "identity_gate": {
+            "run_id": "EXAMPLE-NOT-A-RUN",
+            "source": "sysmon",
+            "segment_id": 0,
+            "file": "target-liveness.jsonl",
+            "offset": 0,
+            "length": 128,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "source_seq": 1
+          }
+        }
+      }
+    },
+    {
+      "seq": 2,
+      "point": {
+        "format": "ios-continuous-point-v1",
+        "run_id": "EXAMPLE-NOT-A-RUN",
+        "source": "graphics",
+        "sample": {
+          "sample_id": "EXAMPLE-NOT-A-RUN:2",
+          "index": 2,
+          "observation_mode": "metric_update",
+          "observation_source": "graphics",
+          "source_observation_seq": 0,
+          "target": {
+            "device_id": "fixture-device",
+            "app_id": "com.synthetic.metrics",
+            "process_id": null,
+            "target_generation": 0,
+            "process_instance": null,
+            "attribution": {
+              "scope": "device_and_display",
+              "selected_app_context_only": true
+            }
+          },
+          "source_timestamp": {
+            "value": 100002000000,
+            "unit": "ns",
+            "clock_domain": "host.perf_counter"
+          },
+          "native_timestamp": {
+            "status": "not_reported",
+            "clock_domain": "unknown",
+            "unit": "unknown",
+            "value": null
+          },
+          "native_window": null,
+          "metrics": {
+            "fps": {
+              "value": 59.0,
+              "unit": "fps",
+              "scope": "display",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_window_average",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "gpu.device_utilization": {
+              "value": 42,
+              "unit": "%",
+              "scope": "device",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_utilization_percent",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value",
+              "engine": "device"
+            },
+            "gpu.renderer_utilization": {
+              "value": 36,
+              "unit": "%",
+              "scope": "device",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_utilization_percent",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value",
+              "engine": "renderer"
+            },
+            "gpu.tiler_utilization": {
+              "value": 12,
+              "unit": "%",
+              "scope": "device",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_utilization_percent",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value",
+              "engine": "tiler"
+            }
+          }
+        },
+        "evidence_refs": {
+          "native": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "graphics",
+              "segment_id": 0,
+              "file": "native-packets.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "derived": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "graphics",
+              "segment_id": 0,
+              "file": "graphics-observations.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "projection": {
+            "run_id": "EXAMPLE-NOT-A-RUN",
+            "source": "graphics",
+            "segment_id": 0,
+            "file": "projections.jsonl",
+            "offset": 0,
+            "length": 128,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "source_seq": 1
+          }
+        }
+      }
+    },
+    {
+      "seq": 3,
+      "point": {
+        "format": "ios-continuous-point-v1",
+        "run_id": "EXAMPLE-NOT-A-RUN",
+        "source": "app_frames",
+        "sample": {
+          "sample_id": "EXAMPLE-NOT-A-RUN:3",
+          "index": 3,
+          "observation_mode": "metric_update",
+          "observation_source": "app_frames",
+          "source_observation_seq": 0,
+          "target": {
+            "device_id": "fixture-device",
+            "app_id": "com.synthetic.metrics",
+            "process_id": 4329,
+            "target_generation": 0,
+            "process_instance": {
+              "source": "sysmon",
+              "field": "uniqueID",
+              "value": 100001,
+              "verified_by": "durable_sysmon_identity_gate"
+            }
+          },
+          "source_timestamp": {
+            "value": 100003000000,
+            "unit": "ns",
+            "clock_domain": "host.perf_counter"
+          },
+          "native_timestamp": {
+            "status": "not_reported",
+            "clock_domain": "unknown",
+            "unit": "unknown",
+            "value": null
+          },
+          "native_window": {
+            "native_begin": 24000000,
+            "native_end": 48000000,
+            "native_duration": 24000000,
+            "timebase": {
+              "numerator": 125,
+              "denominator": 3
+            },
+            "duration_seconds": 1,
+            "frames_presented": 60,
+            "render_object": [
+              4329,
+              "fixture/path",
+              "a1",
+              "a2",
+              "a3"
+            ]
+          },
+          "metrics": {
+            "fps.object_ea32485a2d08": {
+              "value": 60.0,
+              "unit": "fps",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_window_frame_count_rate",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value",
+              "render_object": [
+                4329,
+                "fixture/path",
+                "a1",
+                "a2",
+                "a3"
+              ]
+            }
+          }
+        },
+        "evidence_refs": {
+          "native": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "app_frames",
+              "segment_id": 0,
+              "file": "payloads.bin",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "derived": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "app_frames",
+              "segment_id": 0,
+              "file": "frame-windows.jsonl",
+              "offset": 0,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 1
+            }
+          ],
+          "projection": {
+            "run_id": "EXAMPLE-NOT-A-RUN",
+            "source": "app_frames",
+            "segment_id": 0,
+            "file": "projections.jsonl",
+            "offset": 0,
+            "length": 128,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "source_seq": 1
+          }
+        }
+      }
+    },
+    {
+      "seq": 4,
+      "point": {
+        "format": "ios-continuous-point-v1",
+        "run_id": "EXAMPLE-NOT-A-RUN",
+        "source": "sysmon",
+        "sample": {
+          "sample_id": "EXAMPLE-NOT-A-RUN:4",
+          "index": 4,
+          "observation_mode": "metric_update",
+          "observation_source": "sysmon",
+          "source_observation_seq": 1,
+          "target": {
+            "device_id": "fixture-device",
+            "app_id": "com.synthetic.metrics",
+            "process_id": 4329,
+            "target_generation": 0,
+            "process_instance": {
+              "source": "sysmon",
+              "field": "uniqueID",
+              "value": 100001,
+              "verified_by": "durable_sysmon_identity_gate"
+            }
+          },
+          "source_timestamp": {
+            "value": 101000000000,
+            "unit": "ns",
+            "clock_domain": "host.perf_counter"
+          },
+          "native_timestamp": {
+            "status": "not_reported",
+            "clock_domain": "unknown",
+            "unit": "unknown",
+            "value": null
+          },
+          "native_window": {
+            "clock_domain": "device.mach_absolute_time",
+            "start": 2000,
+            "end": 3000,
+            "unit": "ticks",
+            "timebase": null
+          },
+          "metrics": {
+            "cpu.process_percent_of_core": {
+              "value": 127.5,
+              "unit": "%",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_interval_average",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.phys_footprint_bytes": {
+              "value": 300000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.resident_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.virtual_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.compressed_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.anonymous_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.resident_private_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.resident_shared_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.purgeable_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.anonymous_peak_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_peak",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "memory.wired_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "gauge",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "io.process_disk_read_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_counter",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            },
+            "io.process_disk_written_bytes": {
+              "value": 1000000,
+              "unit": "bytes",
+              "scope": "process",
+              "source": "synthetic_contract_fixture",
+              "source_version": "example-only",
+              "statistic": "source_counter",
+              "availability": "supported",
+              "semantic_status": "synthetic_only",
+              "quality": {
+                "status": "synthetic"
+              },
+              "reason": "Contract example, not a measured value"
+            }
+          }
+        },
+        "evidence_refs": {
+          "native": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "sysmon",
+              "segment_id": 0,
+              "file": "native-packets.jsonl",
+              "offset": 128,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 2
+            }
+          ],
+          "derived": [
+            {
+              "run_id": "EXAMPLE-NOT-A-RUN",
+              "source": "sysmon",
+              "segment_id": 0,
+              "file": "process-observations.jsonl",
+              "offset": 128,
+              "length": 128,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "source_seq": 2
+            }
+          ],
+          "projection": {
+            "run_id": "EXAMPLE-NOT-A-RUN",
+            "source": "sysmon",
+            "segment_id": 0,
+            "file": "projections.jsonl",
+            "offset": 128,
+            "length": 128,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "source_seq": 2
+          }
+        }
+      }
+    }
+  ],
+  "ack_examples": [
+    {
+      "ack": 0
+    },
+    {
+      "ack": 1
+    },
+    {
+      "ack": 2
+    },
+    {
+      "ack": 3
+    },
+    {
+      "ack": 4
+    }
+  ]
+}

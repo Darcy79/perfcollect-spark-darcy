@@ -12,7 +12,7 @@ def sampler_error(key, error):
     return {"error": f"{key}_exception", "detail": str(error)}
 
 
-def sample_metric_once(target_context, mailbox, key, clock=time.time):
+def sample_metric_once(target_context, mailbox, key, clock=time.time, record_projector=None):
     """执行一次指标采样，并以“完成时刻”发布到当前目标代次。
 
     传给 collector 的时间仍是开始时刻，保持 CPU/网络差值算法语义；mailbox 的
@@ -28,22 +28,14 @@ def sample_metric_once(target_context, mailbox, key, clock=time.time):
     completed_at = clock()
     completed_monotonic_ns = time.monotonic_ns()
     value = dict(value)
-    frames = value.pop("_raw_frames", None)
     recording = {
         "timing": {"host_started_at": started_at, "host_completed_at": completed_at,
                    "host_started_monotonic_ns": str(started_monotonic_ns),
                    "host_completed_monotonic_ns": str(completed_monotonic_ns),
                    "duration_ns": str(completed_monotonic_ns - started_monotonic_ns)},
     }
-    if key == "fps":
-        probe_recording = value.pop("_fps_probe_recording", None)
-        if probe_recording is not None:
-            recording["backend"] = "device_fps_probe"
-            recording["probe"] = probe_recording["probe"]
-            recording["clock_anchor"] = probe_recording["clock_anchor"]
-            recording["timing"].update({k: probe_recording[k] for k in ("device_started_ns", "device_completed_ns")})
-        recording["frames"] = frames or {
-            "available": False, "reason": value.get("error") or "gfxinfo_aggregate_only"}
+    if record_projector is not None:
+        record_projector(key, value, recording)
     published = target_context.publish_if_current(
         mailbox, key, value, completed_at, generation, recording=recording)
     return {
@@ -63,13 +55,16 @@ class SamplerScheduler:
 
     def __init__(self, session, target_context, mailbox, intervals,
                  sample_once=sample_metric_once, clock=time.monotonic,
-                 minimum_delay=0.05):
+                 minimum_delay=0.05, worker_finalizers=None):
         self._session = session
         self._target_context = target_context
         self._mailbox = mailbox
         self._intervals = dict(intervals)
         self._sample_once = sample_once
         self._clock = clock
+        self._worker_finalizers = dict(worker_finalizers or {})
+        if any(not callable(close) for close in self._worker_finalizers.values()):
+            raise ValueError("worker finalizers must be callable")
         self._minimum_delay = float(minimum_delay)
         if not math.isfinite(self._minimum_delay) or self._minimum_delay <= 0:
             raise ValueError("minimum_delay must be finite and positive")
@@ -95,12 +90,15 @@ class SamplerScheduler:
         try:
             self._run_metric_loop(key, interval)
         finally:
-            # The FPS worker is the sole user of the shared, target-independent channel.
-            if key == "fps" and hasattr(self._target_context, "capture_sampler"):
-                sampler, _ = self._target_context.capture_sampler(key)
-                close = getattr(getattr(sampler, "adb", None), "close_fps_shell", None)
-                if close is not None:
+            # Backend-owned cleanup runs on its worker after the last sample.
+            close = self._worker_finalizers.get(key)
+            if close is not None:
+                try:
                     close()
+                except Exception as error:
+                    with self._stats_lock:
+                        self._failures[key + ":cleanup"] = f"{type(error).__name__}: {error}"
+                    self._session.request_stop()
 
     def _run_metric_loop(self, key, interval):
         previous_start = None
@@ -240,84 +238,3 @@ def describe_metric_item(item, captured_at, capture_start, previous_seq=None):
         "age_ms": round(max(0.0, captured_at - sampled_at) * 1000.0, 1),
         "is_reused": previous_seq == seq,
     }
-
-
-def summarize_fps_windows(items):
-    """聚合一次主循环内的 FPS 短窗，不对百分位做无效的简单平均。
-
-    Jank 用采集器提供的 count/total 精确合并；P95/Max 只在 jank_total>0
-    （本窗口确有新增帧间隔）时取窗口峰值，避免把沿用的旧帧时间重复计入。
-    """
-    items = list(items or [])
-    if not items:
-        return None
-    jank_count = 0
-    jank_total = 0
-    p95_values = []
-    max_values = []
-    fresh_windows = 0
-    for item in items:
-        value = item.get("value") or {}
-        count = value.get("jank_count")
-        total = value.get("jank_total")
-        if not isinstance(count, (int, float)) or not isinstance(total, (int, float)) or total <= 0:
-            continue
-        fresh_windows += 1
-        jank_count += max(0, count)
-        jank_total += total
-        p95 = value.get("frame_p95_ms")
-        frame_max = value.get("frame_max_ms")
-        if isinstance(p95, (int, float)):
-            p95_values.append(p95)
-        if isinstance(frame_max, (int, float)):
-            max_values.append(frame_max)
-    out = {
-        "window_count": len(items),
-        "fresh_window_count": fresh_windows,
-        "jank_count": jank_count,
-        "jank_total": jank_total,
-    }
-    if jank_total > 0:
-        out["jank_rate"] = round(jank_count / jank_total, 4)
-    if p95_values:
-        out["frame_p95_peak_ms"] = max(p95_values)
-    if max_values:
-        out["frame_max_peak_ms"] = max(max_values)
-    return out
-
-
-class SampleAggregator:
-    """将同一目标代次的 mailbox 快照转换为稳定 JSONL 采样行。"""
-
-    def __init__(self, capture_start):
-        self._capture_start = float(capture_start)
-        self._last_row_seq = {}
-
-    def build(self, captured_at, target, latest, pending=None, dropped=None):
-        captured_at = float(captured_at)
-        pending = pending or {}
-        dropped = dropped or {}
-        row = {
-            "ts": round(captured_at, 3),
-            "t_ms": round((captured_at - self._capture_start) * 1000, 1),
-            "target": target,
-        }
-        metric_meta = {}
-        for key, item in latest.items():
-            row[key] = item["value"]
-            metric_meta[key] = describe_metric_item(
-                item, captured_at, self._capture_start,
-                self._last_row_seq.get(key),
-            )
-            self._last_row_seq[key] = item["seq"]
-        if metric_meta:
-            row["metric_meta"] = metric_meta
-
-        fps_pending = pending.get("fps")
-        fps_windows = serialize_windows(fps_pending, self._capture_start)
-        if fps_windows:
-            row["fps_windows"] = fps_windows
-            row["fps_window_summary"] = summarize_fps_windows(fps_pending)
-        if dropped.get("fps"):
-            row["fps_windows_dropped"] = dropped["fps"]
-        return row

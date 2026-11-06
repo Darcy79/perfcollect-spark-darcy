@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "collector"))
 from capture_session import CaptureSession
 from metrics.fps import FpsCollector
 from sample_recording import SampleRecording, finish_sample_recording, iter_samples
-from sampling import MetricMailbox, sample_metric_once
+from sampling import MetricMailbox
+from android_sampling import sample_android_metric_once as sample_metric_once
 from target_context import TargetContext
 
 

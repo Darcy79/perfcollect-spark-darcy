@@ -19,7 +19,7 @@ if _COLLECTOR not in sys.path:
 from metrics.mem import parse_meminfo
 from data_health import check_row_health
 
-# 荣耀 ADT-AN00 / Android 14 实测行（App Summary 段）
+# 参考设备 / Android 14 实测行（App Summary 段）
 MEMINFO_WITH_SWAP = (
     "App Summary\n"
     "                       Pss(KB)           Rss(KB)\n"

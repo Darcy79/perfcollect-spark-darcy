@@ -1,0 +1,62 @@
+{
+  "profile": "continuous_metrics_v1",
+  "continuous": {
+    "schema_version": 1,
+    "run_id": "EXAMPLE-NOT-A-RUN",
+    "mode": "capture",
+    "duration_s": 3600,
+    "startup_timeout_s": 20,
+    "stop_grace_s": 5,
+    "derive_grace_s": 10,
+    "finalize_grace_s": 10,
+    "parent_reap_grace_s": 5,
+    "storage": {
+      "max_archive_bytes": 17179869184,
+      "max_data_bytes": 12884901888,
+      "min_free_bytes": 2147483648,
+      "finalization_reserve_bytes": 16777216,
+      "segment_max_data_bytes": 67108864,
+      "segment_max_messages": 4096,
+      "segment_target_duration_s": 60,
+      "max_segments": 512
+    },
+    "limits": {
+      "max_source_messages": 2000000,
+      "max_wire_bytes": 17179869184,
+      "max_wire_fragments": 4000000,
+      "max_selected_rows": 1000000,
+      "max_native_event_rows": 1000000,
+      "max_windows": 100000,
+      "max_points": 120000
+    },
+    "freshness": {
+      "warn_observation_to_ack_s": 2,
+      "max_observation_to_ack_s": 5,
+      "max_oldest_pending_age_s": 5,
+      "max_backlog_data_bytes": 67108864,
+      "violation_grace_s": 1
+    },
+    "sources": {
+      "app_frames": {
+        "enabled": true,
+        "required": true,
+        "interval_ms": null
+      },
+      "sysmon": {
+        "enabled": true,
+        "required": true,
+        "interval_ms": 1000
+      },
+      "network": {
+        "enabled": true,
+        "required": false,
+        "interval_ms": 1000
+      },
+      "graphics": {
+        "enabled": true,
+        "required": false,
+        "interval_ms": 1000
+      }
+    }
+  }
+}

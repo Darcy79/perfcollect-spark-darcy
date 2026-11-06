@@ -27,19 +27,29 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check public inputs
+        run: python tools/check_public_inputs.py
+
       - name: Syntax check (py_compile)
         shell: pwsh
         run: |
           python -m py_compile `
             collector\main.py collector\web.py collector\adb.py `
+            collector\android_capture.py collector\android_aggregation.py collector\capture_timing.py `
+            collector\capture_ui.py collector\android_web_bridge.py collector\capture_output_scope.py `
+            collector\report_outputs.py collector\android_report_outputs.py `
+              collector\android_runtime.py collector\platform_capture.py collector\platform_evidence.py collector\platform_cli.py `
+            collector\android_health.py collector\android_sampling.py collector\platform_live.py `
+            collector\android_preparation.py collector\android_discovery.py collector\harmony_backend.py collector\platform_workspace.py `
             collector\adb_connection.py collector\wireless.py collector\workspace.py `
             collector\pidresolver.py collector\probe.py collector\apk_label.py `
             collector\logcat.py collector\export_report.py `
             collector\data_health.py collector\sampling.py collector\target_context.py `
             collector\target_monitor.py collector\target_switcher.py `
-            collector\android_backend.py collector\android_queries.py `
+            collector\android_backend.py collector\android_queries.py collector\android_targets.py collector\android_applications.py `
+            collector\android_web_services.py collector\workspace_targets.py collector\workspace_platforms.py `
             collector\jsonl_writer.py collector\runtime_health.py `
-            collector\capture_session.py collector\console_output.py `
+            collector\capture_session.py collector\capture_outcome.py collector\console_output.py `
             collector\event_sink.py collector\timeline_annotations.py `
             tools\check_consistency.py tools\browser_smoke_server.py `
             collector\metrics\fps.py collector\metrics\cpu.py `
@@ -59,3 +69,45 @@ jobs:
       - name: JS assertions (web/assets/app.js pure functions)
         shell: pwsh
         run: bun run tests/test_nearest_cat.js
+
+  harmony:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.14"]
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify HarmonyOS in its own project directory
+        working-directory: platforms/harmonyos
+        run: python tools/verify.py --require-js
+
+  ios:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install locked iOS dependencies
+        run: python -m pip install --require-hashes -r platforms/ios/deployment/requirements-windows-ios-py312.lock
+      - name: Verify bundled public worker and iOS offline contracts
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = @("collector","platforms/ios/src","platforms/ios/tests") | ForEach-Object {(Resolve-Path $_).Path} | Join-String -Separator ';'
+          python -B -c "from platform_paths import platform_root; from ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest test_core test_ios_target_preparation test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests

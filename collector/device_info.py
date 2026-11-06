@@ -5,58 +5,23 @@
 失败项静默置 None。写进 status（实时看板）+ jsonl meta 行（历史报告），
 让报告打开即知被测设备，不依赖当前是否连接设备。
 
-实测（荣耀 Magic3 Pro / ADT-AN00）：
-  ro.product.model   = ADT-AN00
-  ro.product.name    = ADT-AN00
-  ro.board.platform  = lahaina          （骁龙 888 平台代号）
-  /proc/cpuinfo Hardware = SM8350
-  wm size            = Physical size: 1080x2388
-  cpu0 cpuinfo_max_freq = 1804800 (kHz)
 """
 
 import re
 
-# 型号代码 → 市场名映射（部分厂商不写 ro.product.marketname，靠内置表兜底）。
-# 便于扩充；未知型号显示"未知"。
-MODEL_MARKET_MAP = {
-    # 荣耀
-    "ADT-AN00": "Magic3 Pro",
-    "ADT-AL00": "Magic3",
-    "MAA-AN00": "Magic7 Pro",
-    "FNE-AN00": "Magic6 Pro",
-    "BVL-AN00": "Magic5 Pro",
-    "PGT-AN00": "Magic5",
-    "LGE-AN00": "Magic4 Pro",
-    # 华为
-    "PLA-AL10": "Mate 70 Pro+",
-    "PLR-AL00": "Mate 70 Pro",
-    "CLS-AL00": "Mate 70",
-    "LNA-AL00": "Mate 50 Pro",
-    "RTE-AL00": "Mate 50",
-    "BLA-AL00": "Mate 10 Pro",
-    "LIO-AL00": "Mate 30 Pro",
-    "TAH-AN00": "Mate 30",
-    "NOH-AN00": "Mate 40 Pro",
-    "OCE-AN00": "Mate 40",
-    "ELS-AN00": "P40 Pro",
-    "ANA-AN00": "P40",
-    "VOG-AL00": "P30 Pro",
-    # OPPO
-    "PFGM00": "Find X8 Pro",
-    "PKC110": "Find X7",
-    "PHZ110": "Find X6 Pro",
-    "PGFM10": "Find X5 Pro",
-    "PEGM10": "Reno10 Pro+",
-    # vivo
-    "V2364A": "X100 Pro",
-    "V2324A": "X100",
-    "V2242A": "X90 Pro+",
-    # 小米
-    "2210132C": "Xiaomi 12",
-    "2201122C": "Xiaomi 11 Ultra",
-    "M2012K11C": "Redmi K40",
-    "24069RA21C": "Redmi Note 13 Pro",
-}
+# Optional per-installation aliases for devices without a market name.
+def _load_model_aliases():
+    import json
+    from pathlib import Path
+    try:
+        aliases = json.loads(Path(__file__).with_name("device_models.local.json").read_text(encoding="utf-8"))
+        if isinstance(aliases, dict):
+            return {key: value for key, value in aliases.items() if isinstance(key, str) and isinstance(value, str)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+MODEL_MARKET_MAP = _load_model_aliases()
 
 
 def _mhz_from_khz(raw):
@@ -71,7 +36,7 @@ def _mhz_from_khz(raw):
 
 
 def _market_name(model, marketname):
-    """市场名：优先厂商写好的 marketname，其次内置映射表，否则 None（前端显示"未知"）。"""
+    """市场名：优先厂商写好的 marketname，其次本机映射表，否则 None（前端显示"未知"）。"""
     if marketname:
         return marketname
     return MODEL_MARKET_MAP.get(model)
@@ -86,7 +51,7 @@ def parse_wm_size(out):
 
 
 def _parse_hardware(raw):
-    """'Hardware\t: SM8350' → 'SM8350'（/proc/cpuinfo Hardware 行）。"""
+    """'Hardware\t: TEST-SOC' → 'TEST-SOC'（/proc/cpuinfo Hardware 行）。"""
     if not raw:
         return None
     m = re.search(r"Hardware\s*[:：]\s*(\S+)", raw)
@@ -117,8 +82,8 @@ def parse_device_info(out):
         "model": model,
         "model_code": name or model,        # ro.product.name 作型号代码兜底
         "market_name": _market_name(model, marketname),
-        "board_platform": board,            # 平台代号（lahaina 等）
-        "cpu_hardware": hardware,           # SM8350 等
+        "board_platform": board,            # 平台代号（test-board 等）
+        "cpu_hardware": hardware,           # TEST-SOC 等
         "cpu_max_freq_mhz": cpu_freq_mhz,
         "screen_resolution": resolution,
         "system_version": "Android " + _s(7) if _s(7) else None,

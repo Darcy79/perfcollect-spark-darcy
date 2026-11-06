@@ -9,6 +9,24 @@ collector/.app_labels.json
 
 # 采集数据（测试记录：jsonl / 自包含 html / 事件标注）——如要上传测试数据，删除这一行即可
 collector/output/
+platforms/*/docs-local/
+platforms/*/.venv*/
+platforms/*/.uv-cache/
+platforms/*/probe-output/
+platforms/*/collector/output*/
+platforms/*/work-pycache/
+platforms/*/dist/
+platforms/*/build/
+platforms/*/AGENTS.md
+platforms/*/.pytest_cache/
+platforms/*/*.egg-info/
+platforms/*/src/*.egg-info/
+# Device recordings used by local iOS regressions require a privacy review
+# before publishing. The original fixtures remain available locally.
+platforms/ios/fixtures/sysmon-stop-tail-20261106.json
+platforms/ios/fixtures/network-stale-pid-*.json
+platforms/ios/fixtures/sysmon-full-633.json
+platforms/ios/fixtures/sysmon-three-snapshot-large-20261106.json
 
 # 一次性验证产物（非代码）
 验证统计卡片.html
@@ -25,3 +43,20 @@ docs-local/
 
 # AGENTS.md：AI 协作者规约（需留在根目录才能被自动发现，但不公开）
 AGENTS.md
+
+# Native compiler scratch and diagnostic builds. Re-include reviewed runtime DLLs only.
+*.obj
+platforms/*/native/**/build*/
+!platforms/ios/native/activity_decoder/build/
+!platforms/ios/native/activity_decoder_continuous/build/
+!platforms/ios/native/activity_decoder_stream/build/
+platforms/ios/native/**/build/*
+!platforms/ios/native/activity_decoder/build/activity_decoder.dll
+!platforms/ios/native/activity_decoder_continuous/build/activity_decoder.dll
+!platforms/ios/native/activity_decoder_stream/build/activity_decoder.dll
+
+# Physical device records stay local on all platforms.
+platforms/harmonyos/tests/fixtures/real_*
+platforms/ios/fixtures/device_observed/
+tests/fixtures/harmony_adapter_real.*
+platforms/ios/fixtures/sysmon-dtx-header-*.json

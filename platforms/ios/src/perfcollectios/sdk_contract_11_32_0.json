@@ -1,0 +1,576 @@
+{
+  "sdk_version": "11.32.0",
+  "commit": "29aadfe30c14e91148fd14f399ccbae1fa937149",
+  "scope": "Exact reviewed private-hook source contract, not package signature attestation",
+  "modules": {
+    "pymobiledevice3.lockdown": {
+      "path": "pymobiledevice3/lockdown.py",
+      "review_filename": "lockdown.py",
+      "sha256": "5ab5fece55be97334d98b344751f44cbaa771896b6bb5eda57329854305c1a75",
+      "bytes": 76797,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 117,
+          "arguments": [
+            "self",
+            "service",
+            "host_id",
+            "identifier",
+            "label",
+            "system_buid",
+            "pair_record",
+            "pairing_records_cache_folder",
+            "port"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 254,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "get_developer_mode_status",
+          "line": 534,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 899,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1156,
+          "arguments": [
+            "self",
+            "service",
+            "host_id",
+            "identifier",
+            "label",
+            "system_buid",
+            "pair_record",
+            "pairing_records_cache_folder",
+            "port",
+            "usbmux_address"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1252,
+          "arguments": [
+            "self",
+            "service",
+            "host_id",
+            "hostname",
+            "identifier",
+            "label",
+            "system_buid",
+            "pair_record",
+            "pairing_records_cache_folder",
+            "port",
+            "keep_alive"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 1341,
+          "arguments": [
+            "self",
+            "service",
+            "host_id",
+            "identifier",
+            "label",
+            "system_buid",
+            "pair_record",
+            "pairing_records_cache_folder",
+            "port"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.usbmux": {
+      "path": "pymobiledevice3/usbmux.py",
+      "review_filename": "usbmux.py",
+      "sha256": "a5adf8ba76c55fb708617dc43e73242ff88785457f6c6ad473b2d782a0f82e78",
+      "bytes": 18925,
+      "methods": [
+        {
+          "name": "_recv_packet",
+          "line": 236,
+          "arguments": [
+            "sock"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 244,
+          "arguments": [
+            "self",
+            "sock"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 267,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 289,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 302,
+          "arguments": [
+            "self",
+            "sock"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 381,
+          "arguments": [
+            "self",
+            "sock"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.service_connection": {
+      "path": "pymobiledevice3/service_connection.py",
+      "review_filename": "service_connection.py",
+      "sha256": "a4f453a27b962738d70ee3b2143c3c346b3e2c856ca68bfb34f163760be78c87",
+      "bytes": 24247,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 108,
+          "arguments": [
+            "self",
+            "sock",
+            "mux_device"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 239,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 550,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "read",
+          "line": 568,
+          "arguments": [
+            "self",
+            "size"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx._reader": {
+      "path": "pymobiledevice3/dtx/_reader.py",
+      "review_filename": "pymobiledevice3_dtx__reader.py",
+      "sha256": "4efe090684d44e57b6d482c93753f3b57e1ebeec6cefb898bca305380a0cbb86",
+      "bytes": 9831,
+      "methods": [
+        {
+          "name": "_process_message",
+          "line": 159,
+          "arguments": [
+            "self",
+            "raw_message",
+            "fragment"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx.fragment": {
+      "path": "pymobiledevice3/dtx/fragment.py",
+      "review_filename": "pymobiledevice3_dtx_fragment.py",
+      "sha256": "2df3c8b977f303081f24d00834f0adfaa264b9fa2d14a9186b08bd928e873fb0",
+      "bytes": 4062,
+      "methods": [
+        {
+          "name": "read",
+          "line": 42,
+          "arguments": [
+            "stream"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx.fragmenter": {
+      "path": "pymobiledevice3/dtx/fragmenter.py",
+      "review_filename": "pymobiledevice3_dtx_fragmenter.py",
+      "sha256": "50d542597dcac85fcbeb09698b9322d5475deeac5eab01838834216d2da4da95",
+      "bytes": 12219,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 44,
+          "arguments": [
+            "self",
+            "first_fragment",
+            "current_buffered",
+            "max_buffered_size"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx.structs": {
+      "path": "pymobiledevice3/dtx/structs.py",
+      "review_filename": "pymobiledevice3_dtx_structs.py",
+      "sha256": "d7cb6e7c70a49d80129ef94d9e5c862840de3d9558f386e88809c41465380043",
+      "bytes": 2846,
+      "methods": []
+    },
+    "pymobiledevice3.dtx.channel": {
+      "path": "pymobiledevice3/dtx/channel.py",
+      "review_filename": "pymobiledevice3_dtx_channel.py",
+      "sha256": "04d6ace2637e4fd8e6a3985fbf23a9ef60bbbab85872d7da564d21f8a55ffbc1",
+      "bytes": 15719,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 60,
+          "arguments": [
+            "self",
+            "code",
+            "identifier",
+            "connection"
+          ]
+        },
+        {
+          "name": "_enqueue_message",
+          "line": 257,
+          "arguments": [
+            "self",
+            "message"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 298,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx.connection": {
+      "path": "pymobiledevice3/dtx/connection.py",
+      "review_filename": "pymobiledevice3_dtx_connection.py",
+      "sha256": "55c950c77f72d80a122244e9c7e17d8dc17f8a7eb115d4b53d0594dd9c5a94a4",
+      "bytes": 24530,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 75,
+          "arguments": [
+            "self",
+            "reader",
+            "writer"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 229,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 233,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx.service": {
+      "path": "pymobiledevice3/dtx/service.py",
+      "review_filename": "pymobiledevice3_dtx_service.py",
+      "sha256": "291e2b63327a6e23d863b4edea9f745c9c7fa5d4f70f93fe284d708e80e35192",
+      "bytes": 27251,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 373,
+          "arguments": [
+            "self",
+            "ctx"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 395,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 586,
+          "arguments": [
+            "self",
+            "ctx"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 65,
+          "arguments": [
+            "self",
+            "maxsize"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx_service": {
+      "path": "pymobiledevice3/dtx_service.py",
+      "review_filename": "SDKroot_dtx_service.py",
+      "sha256": "8f7a50871ccabb1334d6b4b3f040ab14274ef9570c6d37c210a09bf25fbcf22c",
+      "bytes": 6996,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 52,
+          "arguments": [
+            "self",
+            "provider",
+            "service"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 153,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 160,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.dtx_service_provider": {
+      "path": "pymobiledevice3/dtx_service_provider.py",
+      "review_filename": "pymobiledevice3_dtx_service_provider.py",
+      "sha256": "d0f1f14f3632e2715e62073b2e2a39842f26632c80f461ffa89f511eb97e5869",
+      "bytes": 10596,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 117,
+          "arguments": [
+            "self",
+            "lockdown",
+            "strip_ssl",
+            "dtx"
+          ]
+        },
+        {
+          "name": "close",
+          "line": 167,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 173,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.services.dvt.instruments.tap": {
+      "path": "pymobiledevice3/services/dvt/instruments/tap.py",
+      "review_filename": "pymobiledevice3_services_dvt_instruments_tap.py",
+      "sha256": "b4b235cadee367e48db4ce144ed9117d1023c03a1dc4179d7ce6f8cb68dd3b46",
+      "bytes": 4394,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 15,
+          "arguments": [
+            "self",
+            "ctx"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 42,
+          "arguments": [
+            "self",
+            "provider",
+            "channel_identifier"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 57,
+          "arguments": [
+            "self",
+            "service"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 88,
+          "arguments": [
+            "self",
+            "dvt",
+            "channel_name",
+            "config"
+          ]
+        },
+        {
+          "name": "_service_ref",
+          "line": 105,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 114,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aiter__",
+          "line": 126,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.services.dvt.instruments.dvt_provider": {
+      "path": "pymobiledevice3/services/dvt/instruments/dvt_provider.py",
+      "review_filename": "pymobiledevice3_services_dvt_instruments_dvt_provider.py",
+      "sha256": "3c295c576b7101c87b7ddeb3da38d4b535d4c2b91e214d998f1c1289d080ff35",
+      "bytes": 2250,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 37,
+          "arguments": [
+            "self",
+            "lockdown",
+            "strip_ssl",
+            "dtx"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.services.dvt.instruments.device_info": {
+      "path": "pymobiledevice3/services/dvt/instruments/device_info.py",
+      "review_filename": "pymobiledevice3_services_dvt_instruments_device_info.py",
+      "sha256": "dea5aad46e5b190d15411279349736daa68c24e9a02dadb2696f588fcf21eef9",
+      "bytes": 8151,
+      "methods": [
+        {
+          "name": "sysmon_process_attributes",
+          "line": 54,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "sysmon_process_attributes",
+          "line": 205,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.services.dvt.instruments.process_control": {
+      "path": "pymobiledevice3/services/dvt/instruments/process_control.py",
+      "review_filename": "pymobiledevice3_services_dvt_instruments_process_control.py",
+      "sha256": "bb38090535cc9864e1746d72a10bcc21d0e17ff1cb3e03510a21819b50d2ff08",
+      "bytes": 9180,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 45,
+          "arguments": [
+            "self",
+            "ctx"
+          ]
+        },
+        {
+          "name": "is_debuggable",
+          "line": 152,
+          "arguments": [
+            "self",
+            "pid"
+          ]
+        },
+        {
+          "name": "process_identifier_for_bundle_identifier",
+          "line": 179,
+          "arguments": [
+            "self",
+            "app_bundle_identifier"
+          ]
+        },
+        {
+          "name": "__aiter__",
+          "line": 228,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    },
+    "pymobiledevice3.services.dvt.instruments.sysmontap": {
+      "path": "pymobiledevice3/services/dvt/instruments/sysmontap.py",
+      "review_filename": "services_dvt_instruments_sysmontap.py",
+      "sha256": "d2e3d89a2539afb5145ac16f3ebe3910bf7d6bb3661169b490481838a853e922",
+      "bytes": 3819,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 25,
+          "arguments": [
+            "self",
+            "dvt",
+            "process_attributes",
+            "system_attributes",
+            "interval_ms"
+          ]
+        }
+      ]
+    }
+  }
+}

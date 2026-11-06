@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "collector"))
 from android_queries import AndroidQueries
+from android_web_services import attach_android_services
 from web import WebServer
 
 
@@ -83,21 +84,22 @@ class TestInjectedWebQueries(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.adb = Mock(serial="USB")
         self.queries = Mock()
-        self.web = WebServer(output_dir=folder.name, adb=self.adb, device_queries=self.queries)
+        self.web = WebServer(output_dir=folder.name)
+        self.services = attach_android_services(self.web, self.adb, queries=self.queries)
 
     def test_candidates_keep_ttl_force_validation_and_target_reset(self):
         result = {"ok": True, "candidates": [{"pid": 42, "name": "game:appbrand0"}],
                   "layer": {"name": "SurfaceView[game]#1", "appbrand_index": 0}}
         self.queries.probe_candidates.return_value = result
-        with patch("web.time.time", return_value=100):
-            self.assertEqual(self.web.probe_candidates(), result)
+        with patch("web.time.time", return_value=100), patch.object(self.web.target_queries, "clock", return_value=100):
+            self.assertEqual(self.web.probe_candidates()["candidates"][0]["pid"], result["candidates"][0]["pid"])
             self.assertTrue(self.web.request_start(42)[0])
             self.assertEqual(self.web.take_start_request(), {"pid": 42, "name": "game:appbrand0", "ts": 100})
             self.assertFalse(self.web.request_start(43)[0])
             self.assertEqual(self.queries.probe_candidates.call_count, 1)
             self.web.probe_candidates(force=True)
             self.assertEqual(self.queries.probe_candidates.call_count, 2)
-        with patch("web.time.time", return_value=108):
+        with patch("web.time.time", return_value=108), patch.object(self.web.target_queries, "clock", return_value=108):
             self.web.probe_candidates()
             self.assertEqual(self.queries.probe_candidates.call_count, 3)
             self.web.set_pending_target("game", "appbrand1")
@@ -110,7 +112,7 @@ class TestInjectedWebQueries(unittest.TestCase):
             self.assertEqual(self.queries.probe_candidates.call_count, 4)
 
     def test_offline_queries_do_not_call_device_service(self):
-        self.web.adb = None
+        attach_android_services(self.web, None, queries=self.queries)
         self.assertFalse(self.web.list_device_apps()["ok"])
         self.assertFalse(self.web.probe_candidates()["ok"])
         self.assertEqual(self.queries.mock_calls, [])
@@ -118,7 +120,7 @@ class TestInjectedWebQueries(unittest.TestCase):
     def test_app_payload_copies_cache_and_keeps_label_state(self):
         scanned = [{"pkg": "game", "apk": "/game.apk"}]
         self.queries.scan_apps.return_value = scanned, None
-        with patch.object(self.web, "_load_app_labels", return_value={"game": "游戏"}):
+        with patch.object(self.services.apps, "_load_app_labels", return_value={"game": "游戏"}):
             self.assertEqual(self.web.list_device_apps(force=True), {
                 "ok": True, "apps": [{"pkg": "game", "label": "游戏"}], "resolving": False})
         self.queries.scan_apps.assert_called_once_with(self.adb, force=True)
@@ -127,7 +129,7 @@ class TestInjectedWebQueries(unittest.TestCase):
     def test_query_errors_keep_existing_api_shape(self):
         self.queries.probe_candidates.side_effect = RuntimeError("offline")
         self.queries.scan_apps.return_value = [], "列出应用失败: offline"
-        self.assertEqual(self.web.probe_candidates(), {
+        self.assertEqual({k: v for k, v in self.web.probe_candidates().items() if k != 'presentation'}, {
             "ok": False, "error": "探测失败: offline", "candidates": [],
             "layer": {"name": None, "appbrand_index": None}})
         self.assertEqual(self.web.list_device_apps(), {

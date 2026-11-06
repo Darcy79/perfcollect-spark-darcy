@@ -183,7 +183,8 @@ class TestFpsShell(unittest.TestCase):
                     if fails:
                         raise RuntimeError("worker failed")
                     return {"published":True}
-                scheduler = SamplerScheduler(session, target, object(), {"fps": .5}, sample_once=once)
+                scheduler = SamplerScheduler(session, target, object(), {"fps": .5}, sample_once=once,
+                                             worker_finalizers={"fps": sampler.adb.close_fps_shell})
                 scheduler._run_metric("fps", .5)
                 sampler.adb.close_fps_shell.assert_called_once()
                 if fails:

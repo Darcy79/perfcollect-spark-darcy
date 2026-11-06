@@ -4,6 +4,12 @@
 
 > 📖 **指标详解与使用说明**见同目录 `指标说明.md`（FPS/Jank/帧时间/CPU/PSS 与 PerfDog Memory 区别/网络/温度等逐项说明 + 异常排查 + 测试场景建议）。
 
+## 源码目录
+
+公共工作台从根目录的 `start_perfcollect.bat` 启动。`collector/` 提供公共会话、后端桥接和存储，`web/` 提供三端共用的交互和图表。`platforms/android/` 放置 Android 后端与会话实现，原 `collector/android_*.py` 模块名兼容既有调用；底层探针与指标仍可在 `collector/probes/`、`collector/metrics/` 找到。`platforms/harmonyos/src/perfcollectharmony/` 是内置鸿蒙采集库。`platforms/ios/` 提供 iOS 集成源码，显式配置的开发路径优先。历史数据继续由公共工作台从 `collector/output/` 读取。
+
+设备别名可以保存在本机 `collector/device_models.local.json`（JSON 对象，型号代码映射到显示名）；设备返回的市场名优先，缺少别名时显示型号。真机录制用于本地回归。发布前可运行 `python tools/check_public_inputs.py --staged` 检查暂存内容，或用 `--zip` 检查分发包。本机隐私词表位于 `docs-local/privacy-review/private-terms.json`，格式为 JSON 字符串数组。
+
 ## 获取
 
 **方式 A：拿分发包（zip，推荐给不写代码的同事）**
@@ -27,6 +33,26 @@ cd collector && uv run --no-project python main.py --web
 > 该时期的 Release（`PerfDog-CN v1.0.0`，2026-08-21 发布）已清理，仅保留 tag `v1.0.0` 作为历史锚点，
 > 所以本仓库 Releases 页为空——这是**有意为之**，不是漏发。
 
+## iOS公共工作台启动（源码环境）
+
+公共启动器 `start_perfcollect.bat` 支持仓内 `platforms/ios/.venv-ios`和显式的 `PERFCOLLECT_IOS_SOURCE` / `PERFCOLLECT_IOS_PYTHON` 配置时，会使用 iOS 专用环境启动同一公共工作台，并在选择 iOS 后校验环境；没有配置时沿用原uv环境。显式配置错误或专用环境校验失败时停止，不自动安装依赖。启动前关闭旧工作台，避免仍访问旧端口。仅检查环境可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/start_ios_workspace.ps1 -CheckOnly`，不会查询手机。环境通过不代表iOS真机或微信小程序采集已通过。
+
+正式启动器的iOS环境入口默认选择 `sdk_standard_paced_stream`，在公共准备页显示采集方案与范围。CPU/内存/磁盘方案保持同一采集连接，最多120个观测点或60秒，预检另计；每点到达后保存并显示，可提前停止。整屏FPS方案 `sdk_graphics_controlled` 使用独立Graphics连接，窗口约10秒，最多12个观测点；不同时采集CPU/内存，不声明FPS属于选中应用或微信小程序。首窗预热可缺数，有效0保留；未知单位GPU候选只留诊断。
+
+高级诊断可向 `tools/start_ios_workspace.ps1` 显式传入 `-CaptureProfile minimal` 或 `-CaptureProfile sdk_standard_paced_bounded`；直接运行Python不经过该入口时仍应显式选择模式。显式短测配置保留3点/15秒。原始解码证据与清单随会话保存，下载原始ZIP时联合归档；移动报告应保留同目录的 `.evidence.json` 和 `stream-*.native.jsonl` 文件。上述模式的持续真机行为、频率和准确性不由离线回归保证。
+
+公共准备页另提供「CPU、内存、磁盘与全屏FPS（30秒实验）」合并方案：同一个worker及DVT父连接，两来源分别逐点交付，最多96个观测事件。横轴为本机观测时间，不代表设备时钟已对齐；FPS保持整屏范围。GPU仅保留原文，网络不在该方案中。该合并方案的真机状态独立于两条单源方案。
+
+「CPU、内存、FPS与进程网络（15秒实验）」方案显式开启网络源，保留同一父连接，最多72个独立观测事件。网络只展示目标进程累计收发bytes，包含合法0和重置后的原值，不解释为bytes/s；原30秒方案仍不启用网络。网络来源的真实设备权限与返回语义由当次验证确定。
+
+## 鸿蒙小程序专项诊断（源码环境）
+
+执行 `start_perfcollect.bat --harmony-diagnostics`，使用仓内 `platforms/harmonyos` 源码或 `PERFCOLLECT_HARMONY_SOURCE` 配置及HDC。先停止其他性能采集，再按页面保存手机场景快照。此入口仅收集进程/窗口证据及显式PID单轮诊断，输出位于 `docs-local/harmony-scenario-*`，不生成正式小程序性能报告。
+
+鸿蒙普通App默认保持30点CPU/PSS窗口。开发诊断可在启动公共入口前显式设置 `PERFCOLLECT_HARMONY_TEMPERATURE`、`PERFCOLLECT_HARMONY_FPS`、`PERFCOLLECT_HARMONY_NETWORK` 或 `PERFCOLLECT_HARMONY_GPU` 为 `1`，其余为 `0` 或不设置；任一启用时使用5点/25秒有限组合窗口，并保留实际命令与来源说明。配置不代表组合已真机通过：网络与GPU负载的未知单位不强行绘成速率或百分比，源FPS不自动证明目标App的独立渲染归属。温度是设备传感器值，GPU内存和磁盘字节计数分别保留其原始含义。
+
+鸿蒙应用列表合并设备本次返回的名称目录与运行列表，不仅限于当前运行应用。未运行项会明确标记；请先在手机打开应用，再点击「重新探测」，观察到主进程后才能开始。目录不可用时页面说明本次仅返回运行中应用；目录中的身份格式暂不支持采集的条目会标明并禁用选择，目录可见不代表已经具备采集条件。
+
 ## 5 分钟上手
 
 | 步骤 | 操作 | 成功标志 |
@@ -37,7 +63,7 @@ cd collector && uv run --no-project python main.py --web
 | 4. 看板 | 浏览器看实时曲线；顶部下拉可热切换被测应用 | FPS/CPU/内存曲线在动，状态栏"采集中" |
 | 4.1 场景打点 | 采集开始即进入 Label1；需要切换场景时点击一次 `＋ 分段` | 自动进入下一 Label 并换色；点击任意 Label 色块可改名 |
 | 5. 停止 | 看板点「⏹ 停止采集」或控制台 Ctrl+C 一次 | 提示已生成 HTML 报告 |
-| 6. 报告在哪 | 状态栏"数据:"一行有目录：`collector/output/<时间戳>/`（JSONL + HTML + CSV）；历史报告页 `http://localhost:8080/report.html` 随时回看 | 双击 HTML 即看完整报告 |
+| 6. 报告在哪 | 状态栏"数据:"一行有目录：`collector/output/android/<时间戳>/`（JSONL + HTML + CSV）；历史报告页 `http://localhost:8080/report.html` 随时回看 | 双击 HTML 即看完整报告 |
 
 > 报告顶部若出现**告警横幅**（如"疑似采错进程"），先读 `指标说明.md`「十、数据健全性自检」按指引处理，再决定数据是否可用。
 > 换了一台新手机？按 `devices.md` 的「换机验收步骤」先跑 30 秒验证。
@@ -69,7 +95,7 @@ CSV 和 HTML 继续使用原有统计口径。历史看板不会将旁车列成�
 停止记录中的 `unfinished_workers` 非空表示有查询未在停止等待预算内完成。
 分析程序可用 `collector/sample_recording.py` 的 `iter_samples()` 逐条读取。
 
-当前回归基线：Python 493 项、JS 287 断言，前端资源 v104。
+当前回归基线：Python 636 项、JS 320 断言，前端资源 v116。
 
 FPS保持2Hz SurfaceFlinger查询，默认优先使用内置C FPS设备探针；设备不支持、部署失败或流异常时自动回退优化后的专用ADB shell，长连接协议标记使用内置echo；长连接异常再回退逐次查询。`--fps-query-mode persistent`可强制使用长连接，`--fps-query-mode oneshot`可使用原查询方式。CPU默认C探针4Hz，主报告和实时绘图默认约2Hz。
 
@@ -148,24 +174,22 @@ C探针以ADB shell身份执行，Java探针通过app_process运行；不安装A
 
 ## 输出结构（每次采集一个独立文件夹）
 
-**每次采集自动新建按采集时间命名的文件夹**；在历史看板改名后，目录变为
+**新 Android 采集在 `output/android/` 下自动新建按采集时间命名的文件夹**；在历史看板改名后，目录变为
 `<名称>_<采集时间戳>`。目录内部文件名保持不变：
 
 ```
 collector/output/
-├── 20260812_164653/                  ← 按时间命名的采集文件夹
-│   ├── perfcollect_20260812_164653.jsonl ← 原始数据（每行一个采样点）
-│   ├── perfcollect_20260812_164653.csv ← 自动生成的表格（--no-csv 可关闭）
-│   ├── perfcollect_20260812_164653.events.jsonl ← 可选：结构化日志/进程事件
-│   ├── perfcollect_20260812_164653.crash.log ← 可选：崩溃与进程诊断全文
-│   ├── perfcollect_20260812_164653.annotations.json ← 可选：彩色 Label 分段
-│   └── perfcollect_20260812_164653.html  ← 自包含 HTML 报告（双击即看，自动生成）
-├── 20260812_170001/
-│   ├── perfcollect_20260812_170001.jsonl
-│   ├── perfcollect_20260812_170001.csv
-│   └── perfcollect_20260812_170001.html
-└── ...                                ← 每次采集都新增一个文件夹，不覆盖旧数据
+├── android/
+│   └── 20261014_120000/               ← 新 Android 采集目录
+│       ├── perfcollect_20261014_120000.jsonl
+│       ├── perfcollect_20261014_120000.samples.jsonl
+│       ├── perfcollect_20261014_120000.csv
+│       ├── perfcollect_20261014_120000.html
+│       └── ...                      ← 可选日志、诊断、Label 旁车
+└── 20260812_164653/                  ← 旧报告原位保留，历史页兼容读取
 ```
+
+输出目录由公共存储模块按平台分区，当前采集入口使用 `android`；新主 JSONL 的 meta 包含 `platform="android"`。`--output` 指定的是共同根目录，旧报告不搬迁，改名保留所在平台目录。
 
 - **HTML 报告**：采集结束**自动生成**，ECharts 已内联，双击即看，可任意拷贝分享
 - **CSV 表格**：采集结束默认自动生成，复用手工导出的列定义；`--no-csv` 关闭自动生成，仍可事后手工导出
@@ -219,7 +243,7 @@ uv run --no-project python main.py
    
    看到类似下面就是成功了（让它跑 1~2 分钟，游戏里做点操作）：
    ```
-   [+] 已连接设备: A3GD6R2A09011153
+   [+] 已连接设备: [设备序列号已省略]
    [+] 目标进程: com.tencent.mm（匹配 appbrand） pid=xxxx
    [*] 开始采集...
    [12:00:01] FPS=60 Jank%=0 CPU总%=12.3 CPU进程%=8.5 PSS=234567kB
@@ -228,7 +252,7 @@ uv run --no-project python main.py
    `appbrand` 进程；测普通 APK 时直接在“被测应用”下拉选择对应应用，确认应用后即可
    点击“开始采集”，工具会按包名自动解析其主进程。
 4. **停止**：按 **Ctrl + C** 一次（或在看板点「⏹ 停止采集」）。
-5. **结果文件**：`collector\output\<时间戳>\` 文件夹——内含 jsonl 原始数据与自动生成的自包含 HTML 报告；若发生崩溃、ANR、系统回收或进程退出，还会留下 `*.events.jsonl` / `*.crash.log` 诊断旁车；看板历史报告页也可直接打开。
+5. **结果文件**：`collector\output\android\<时间戳>\` 文件夹——内含 jsonl 原始数据与自动生成的自包含 HTML 报告；若发生崩溃、ANR、系统回收或进程退出，还会留下 `*.events.jsonl` / `*.crash.log` 诊断旁车；看板历史报告页也可直接打开。
 
 - 默认每 **0.5 秒**落盘一个报告点；CPU C探针原始采样4Hz，FPS C探针2Hz，回退与独立指标周期见上文。jsonl首行为meta事件（核数/进程名/设备信息），事件行不参与统计。
 
@@ -271,7 +295,7 @@ python main.py --web
 | 地址 | 内容 |
 |---|---|
 | `http://localhost:8080` | **实时看板**：FPS / CPU / 内存 / 帧时间 / 网络 / 温度实时曲线 |
-| `http://localhost:8080/report.html` | **历史报告**：列出 `output/*.jsonl`，点开看完整曲线 + 均值/最高/最低/P95 统计 |
+| `http://localhost:8080/report.html` | **历史报告**：递归列出 `output/` 下的报告，点开看完整曲线 + 均值/最高/最低/P95 统计 |
 
 - **实时性**：实时看板走 **SSE 推送**，服务端每0.5秒合并新报告点，页面收到批次绘制；浏览器断线自动降级为1s轮询。该节奏不等于每类指标都按2Hz取样，也不保证设备到页面的毫秒级延迟
 - 采集过程中：看板实时更新；停止采集（Ctrl+C）后 Web 服务**继续运行**，可继续查看本次与历史报告
@@ -333,7 +357,7 @@ python main.py --package com.example.game --process-pattern "" --web
 
 ## 输出文件
 
-采集数据位于 `output/<时间戳>/perfcollect_<时间戳>.jsonl`，每行一个采样点（JSON）：
+采集数据位于 `output/android/<时间戳>/perfcollect_<时间戳>.jsonl`，每行一个采样点（JSON）：
 
 ```json
 {"ts": 1723412345.678, "t_ms": 1234.5, "fps": {"total_frames": 126, "fps": 59.86, "jank_rate": 0.0, "frame_p50_ms": 16.7, "frame_p95_ms": 16.8, "frame_max_ms": 17.0, "refresh_hz": 60.0}, "cpu": {"pid": 12345, "cpu_total_pct": 12.3, "cpu_proc_pct": 8.5}, "mem": {"pid": 12345, "pss_kb": 234567, "vmrss_kb": 345678}, "net": {"rx_kbps": 7.8, "tx_kbps": 1.7}, "therm": {"temp_c": 36.0, "current_ma": null, "voltage_v": 4.12, "power_w": null}}
@@ -368,7 +392,7 @@ python main.py --package com.example.game --process-pattern "" --web
 - **FPS 一直为 `-`/0**：微信小游戏的 WebGL 渲染走 SurfaceView，`dumpsys gfxinfo` 采不到帧（已实测确认），采集器改用 **SurfaceFlinger 帧统计**（`--latency` 按渲染层读取，PerfDog 同思路）。**静止画面 FPS=0 是正常的**（画面没变化就不提交新帧）；游戏操作/战斗时才有帧率。若一直 0，确认游戏真的在渲染画面。
 - **FPS 上限 / 高刷新率**：采集器支持 90/120/144Hz；为防极少帧样本算出非物理高值，会按“有效刷新率×1.5”做保护性钳制（刷新率异常时兜底 240FPS），并落盘 `fps_clamped=true`。正常游戏上屏帧率上限 = 手机当前屏幕刷新率；看板 FPS 图会自动放缩。
 - **Jank 率口径**：帧间隔超过 **2×实际呈现节奏×1.1** 算卡顿帧（节奏 = 帧间隔中位数吸附标准档 60/90/120/144Hz；游戏锁 60fps → 阈值 36.7ms）。旧版按面板刷新周期判定，高刷面板 + 锁帧游戏会误报 70~100% 假 Jank，已修复（详见 `指标说明.md`「一、2」）。
-- **温度/功耗显示为空**：部分机型电池节点需 root（荣耀 `/sys` 节点即如此），工具已自动降级 `dumpsys battery` 读温度/电压；电流节点多数机型读不到，属正常。看板会隐藏无数据的图表。
+- **温度/功耗显示为空**：部分机型电池节点需 root（部分设备的 `/sys` 节点即如此），工具已自动降级 `dumpsys battery` 读温度/电压；电流节点多数机型读不到，属正常。看板会隐藏无数据的图表。
 - **CPU 进程占用为 0**：首次采样为基准点（差值算法需两个点），下一轮即有值。
 - **命令行 `adb` 报"找不到 adbwinapi.dll"**：多半是 adb 文件被复制进 `C:\Windows\System32` 后无法加载（System32 为 64 位目录，DLL 加载不匹配）。**采集器已自动绕过**（优先用 `C:\platform-tools\adb.exe`），不影响使用；想彻底修好可手动清掉 System32 里的坏文件（以管理员身份开命令提示符）：
   ```bat
@@ -399,3 +423,21 @@ python main.py --package com.example.game --process-pattern "" --web
 同目录的 `.samples.jsonl` 保存独立指标的原始采样，用于离线分析。CPU使用主机接收/查询结束时间；长帧只定位到读取窗口结束，SurfaceFlinger时间尚未与主机对齐，不能据此认定CPU峰值与某帧同时发生。原始采样独立于报告统计，历史看板集中展示主报告曲线及顶部锁定快照。
 
 CPU探针因进程退出而回退查询后，检测到新的PID或进程名会重新启动探针并建立差分基线；同一进程身份的失败保持查询回退。`/api/status` 的 `cpu_backend.active` 表示实际后端：`device_cpu_probe` 为探针，`adb_query` 为回退查询，原因在 `reason` 字段。启用了探针参数不代表设备上已经成功使用探针。
+
+
+### Harmony 实验性公共接入
+
+公共历史页支持系统标签和筛选。公共工作台可选择 Android 或 HarmonyOS，依次连接设备、选择应用、开始、停止并打开历史报告。Harmony 按完整批次更新样本数量、数据等待状态和可选择指标的最近120点趋势；完整指标记录在历史报告查看。适配事件报告保留原始指标口径，不参与 Android KPI 对比；支持证据 ZIP 下载，未提供该格式的自包含 HTML/CSV。
+
+在项目根目录回放随附的真实原文映射事件（不连接设备）：
+
+```powershell
+python collector/platform_cli.py --replay tests/fixtures/harmony_adapter_real.jsonl --output docs-local/harmony-replay
+python collector/main.py --web --output docs-local/harmony-replay
+```
+
+网页 Harmony 入口需要可导入的 `perfcollectharmony` 后端，或通过 `PERFCOLLECT_HARMONY_SOURCE` 指定源码目录；默认使用仓内 `platforms/harmonyos`。HDC 可通过 `PERFCOLLECT_HDC` 指定。仅列出运行中的应用，也允许手动输入包名；当前使用已有 HDC 连接，不提供 ADB 无线准备。缺少后端或枚举失败会显示实际错误。
+
+打开工作台中的历史报告，选择 HarmonyOS 筛选。回放报告明确标记离线回放，不能视为新真机证据。
+
+实验采集可用 `--harmony-source <Harmony源码目录> --device <HDC连接标识> --package <包名> --hdc <hdc程序路径> --duration 30 --output <输出根目录>` 替换回放参数。需要单独的 Harmony 后端源码与 HDC；不存在时不影响 Android。Ctrl+C 请求停止，但同步 HDC 命令可能等待超时；此入口不承诺立即取消或远端资源清理。当前平台接收器遇到源时钟回退或目标改变会拒绝当前批次，应结束后新开会话。

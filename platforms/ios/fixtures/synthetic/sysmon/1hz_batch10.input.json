@@ -1,0 +1,201 @@
+{
+  "format": "perfcollectios-sysmon-replay-v1",
+  "provenance": "synthetic",
+  "device_id": "SYNTHETIC-SYSMON",
+  "app_id": "invalid.synthetic.sysmon",
+  "requested_hz": 1,
+  "batch_size": 10,
+  "packets": [
+    {
+      "format": "perfcollectios-sysmon-envelope-v1",
+      "provenance": "synthetic",
+      "process_attributes": [
+        "pid",
+        "uniqueID",
+        "physFootprint"
+      ],
+      "binding": {
+        "device_id": "SYNTHETIC-SYSMON",
+        "app_id": "invalid.synthetic.sysmon",
+        "pid": 42,
+        "method": "ProcessControl.bundle_to_pid_snapshot",
+        "reason": "Synthetic binding, not actual SDK result"
+      },
+      "observations": [
+        {
+          "host_observed_monotonic_ns": 1000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1048576
+              ]
+            },
+            "Timestamp": {
+              "value": 0,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 2000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1052672
+              ]
+            },
+            "Timestamp": {
+              "value": 1,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 3000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1056768
+              ]
+            },
+            "Timestamp": {
+              "value": 2,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 4000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1060864
+              ]
+            },
+            "Timestamp": {
+              "value": 3,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 5000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1064960
+              ]
+            },
+            "Timestamp": {
+              "value": 4,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 6000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1069056
+              ]
+            },
+            "Timestamp": {
+              "value": 5,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 7000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1073152
+              ]
+            },
+            "Timestamp": {
+              "value": 6,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 8000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1077248
+              ]
+            },
+            "Timestamp": {
+              "value": 7,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 9000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1081344
+              ]
+            },
+            "Timestamp": {
+              "value": 8,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        },
+        {
+          "host_observed_monotonic_ns": 10000000000,
+          "row": {
+            "Processes": {
+              "42": [
+                42,
+                "synthetic-instance",
+                1085440
+              ]
+            },
+            "Timestamp": {
+              "value": 9,
+              "unit": "unknown",
+              "reason": "Invented opaque fixture field; not device evidence"
+            }
+          }
+        }
+      ],
+      "host_received_monotonic_ns": 10005000000,
+      "host_received_utc": "2026-10-17T00:00:00+00:00"
+    }
+  ],
+  "notice": "Hand-authored protocol fixture; no actual SDK/phone data or frequency validation"
+}

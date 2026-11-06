@@ -1,0 +1,19 @@
+{
+  "format": "perfcollectios-synthetic-v1",
+  "provenance": "synthetic",
+  "notice": "Hand-authored fixture. No phone or SDK was used. Footprint values are invented for plumbing tests only.",
+  "metric": {
+    "display_name": "Memory footprint (synthetic)",
+    "unit": "bytes",
+    "scope": "application",
+    "source": "synthetic_fixture",
+    "source_version": "fixture-v1",
+    "statistic": "instantaneous",
+    "window": {"value": null, "unit": "s", "reason": "No measured window in fixture"},
+    "semantic_status": "synthetic_only"
+  },
+  "batches": [
+    {"samples": [{"time": 0, "footprint_bytes": 1048576}, {"time": 1, "footprint_bytes": null, "reason": "synthetic missing measurement"}, {"time": 2, "footprint_bytes": 1064960}]},
+    {"samples": [{"time": 3, "footprint_bytes": 1073152}, {"time": 4, "footprint_bytes": 1081344}]}
+  ]
+}

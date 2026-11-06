@@ -71,13 +71,8 @@ def script_safe_json(obj, ensure_ascii=True):
 
 
 def load_rows(path):
-    rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    return rows
+    from platform_capture import read_report_rows
+    return read_report_rows(path)
 
 
 def extract_cores(rows, default=None):

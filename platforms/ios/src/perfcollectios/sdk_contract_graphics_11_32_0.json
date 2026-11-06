@@ -1,0 +1,93 @@
+{
+  "sdk_version": "11.32.0",
+  "commit": "29aadfe30c14e91148fd14f399ccbae1fa937149",
+  "scope": "Optional Graphics service lifecycle, dispatch queue and FPS first-dictionary warmup; source hash not device permission proof",
+  "modules": {
+    "pymobiledevice3.services.dvt.instruments.graphics": {
+      "path": "pymobiledevice3/services/dvt/instruments/graphics.py",
+      "review_filename": "graphics.py",
+      "sha256": "a71205b6de44bb5d73c2d7fcce082f6ed1463bd69d9f29612c34c821dadc757a",
+      "bytes": 2723,
+      "methods": [
+        {
+          "name": "__init__",
+          "line": 11,
+          "arguments": [
+            "self",
+            "ctx"
+          ]
+        },
+        {
+          "name": "on_closed",
+          "line": 15,
+          "arguments": [
+            "self",
+            "reason"
+          ]
+        },
+        {
+          "name": "start_sampling_at_time_interval_",
+          "line": 20,
+          "arguments": [
+            "self",
+            "interval"
+          ]
+        },
+        {
+          "name": "stop_sampling",
+          "line": 23,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "_on_dispatch",
+          "line": 26,
+          "arguments": [
+            "self",
+            "selector"
+          ]
+        },
+        {
+          "name": "_on_notification",
+          "line": 30,
+          "arguments": [
+            "self",
+            "payload"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 43,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aexit__",
+          "line": 48,
+          "arguments": [
+            "self",
+            "exc_type",
+            "exc_val",
+            "exc_tb"
+          ]
+        },
+        {
+          "name": "__aiter__",
+          "line": 51,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "fps",
+          "line": 60,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    }
+  }
+}

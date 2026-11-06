@@ -1,0 +1,81 @@
+{
+  "sdk_version": "11.32.0",
+  "commit": "29aadfe30c14e91148fd14f399ccbae1fa937149",
+  "scope": "Optional NetworkStatistics request/reply lifecycle, prior-client warmup, NSDate conversion, and cumulative/delta fields; not device availability proof",
+  "modules": {
+    "pymobiledevice3.services.dvt.instruments.network_statistics": {
+      "path": "pymobiledevice3/services/dvt/instruments/network_statistics.py",
+      "review_filename": "network_statistics.py",
+      "sha256": "c552c6be9e9b474e4f7ac9df604abf7bb16618e80e7684c6e3f25ff2dbf4820a",
+      "bytes": 3302,
+      "methods": [
+        {
+          "name": "start_sampling_for_pids_",
+          "line": 15,
+          "arguments": [
+            "self",
+            "pid_list"
+          ]
+        },
+        {
+          "name": "stop_sampling_for_pids_",
+          "line": 18,
+          "arguments": [
+            "self",
+            "pid_list"
+          ]
+        },
+        {
+          "name": "sample_attributes_for_pids_",
+          "line": 21,
+          "arguments": [
+            "self",
+            "attributes",
+            "pid_list"
+          ]
+        },
+        {
+          "name": "__init__",
+          "line": 37,
+          "arguments": [
+            "self",
+            "dvt",
+            "pid_list",
+            "interval_ms"
+          ]
+        },
+        {
+          "name": "__aenter__",
+          "line": 47,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "__aexit__",
+          "line": 55,
+          "arguments": [
+            "self",
+            "exc_type",
+            "exc_val",
+            "exc_tb"
+          ]
+        },
+        {
+          "name": "__aiter__",
+          "line": 58,
+          "arguments": [
+            "self"
+          ]
+        },
+        {
+          "name": "_sample_once",
+          "line": 70,
+          "arguments": [
+            "self"
+          ]
+        }
+      ]
+    }
+  }
+}

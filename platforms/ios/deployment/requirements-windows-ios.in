@@ -1,0 +1,5 @@
+# Resolution input, NOT a resolved lock. Compile hashes with the target Python.
+pymobiledevice3==11.32.0
+pmd-pytcp==0.3.7
+packaging
+openpyxl

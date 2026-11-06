@@ -9,7 +9,8 @@ _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "col
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
-from runtime_health import RuntimeHealthTracker, row_has_any_value, backoff_sleep  # noqa: E402
+from runtime_health import backoff_sleep
+from android_health import AndroidRuntimeHealthTracker as RuntimeHealthTracker, row_has_any_value  # noqa: E402
 
 
 METRICS = ("fps", "cpu", "mem", "net", "therm")
@@ -134,3 +135,29 @@ class TestIntentionalMetricPause(unittest.TestCase):
         self.assertEqual(len(tracker.update(row)["err_codes"]), 5)
         row = {key: {"error": "experiment_other_disabled"} for key in METRICS}
         self.assertEqual(len(tracker.update(row)["err_codes"]), 5)
+
+
+class TestGenericHealthBoundary(unittest.TestCase):
+    def test_custom_metric_needs_no_android_schema(self):
+        from runtime_health import RuntimeHealthTracker as GenericTracker
+        tracker = GenericTracker(["custom"])
+        for _ in range(5):
+            result = tracker.update({"custom":{"value":3}})
+            self.assertEqual(result["health_alerts"],[])
+            self.assertEqual(result["fail_streak"],0)
+
+    def test_legacy_android_pause_error_not_implicitly_ignored(self):
+        from runtime_health import RuntimeHealthTracker as GenericTracker
+        tracker = GenericTracker(["custom"])
+        result = tracker.update({"custom":{"error":"experiment_custom_disabled"}})
+        self.assertEqual(result["paused_metrics"],[])
+        self.assertEqual(result["err_codes"],["experiment_custom_disabled"])
+
+    def test_backend_can_supply_pause_and_health_policies(self):
+        from runtime_health import RuntimeHealthTracker as GenericTracker
+        tracker = GenericTracker(["custom"], is_paused=lambda key,value:value.get("unavailable") is True,
+                                 health_check=lambda row,state:(["backend-warning"],state))
+        result = tracker.update({"custom":{"unavailable":True}})
+        self.assertEqual(result["paused_metrics"],["custom"])
+        self.assertEqual(result["health_alerts"],["backend-warning"])
+        self.assertFalse(result["probe_required"])

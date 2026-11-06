@@ -149,5 +149,15 @@ class TestWirelessOperations(unittest.TestCase):
         self.assertNotIn("start_dashboard.bat", paths)
         self.assertNotIn("collector/dashboard.py", paths)
         self.assertIn("start_perfcollect.bat", paths)
+        self.assertNotIn("start_ios_perfcollect.bat", paths)
+        self.assertNotIn("start_harmony_scenario_probe.bat", paths)
+        self.assertIn("tools/start_ios_workspace.ps1", paths)
         for relative in ("collector/wireless.py", "collector/adb_connection.py"):
             self.assertIn(relative, paths)
+        with tempfile.TemporaryDirectory() as root:
+            android = Path(root) / "platforms/android"
+            (android / "docs-local").mkdir(parents=True)
+            (android / "docs-local/HANDOFF.md").write_text("private", encoding="utf-8")
+            (android / "runtime.py").touch()
+            with patch.multiple(module, ROOT=root, INCLUDE_DIRS=["platforms/android"], INCLUDE_FILES=[], RENAME={}):
+                self.assertEqual([name for _, name in module.collect()], ["platforms/android/runtime.py"])

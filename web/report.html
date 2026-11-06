@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=104">
+<link rel="stylesheet" href="/assets/style.css?v=144">
 </head>
 <body>
 <header>
@@ -20,6 +20,10 @@
     <!-- v48（UI优化 2.4）：轮询发现新记录时的提示胶囊（点击滚回顶部） -->
     <div class="new-runs-pill" id="new-runs-pill"></div>
     <div class="filter-bar">
+      <select id="filter-platform" class="filter-input" aria-label="系统筛选">
+        <option value="">全部系统</option><option value="android">Android</option>
+        <option value="ios">iOS</option><option value="harmonyos">HarmonyOS</option>
+      </select>
       <input id="filter-keyword" class="filter-input" type="text" placeholder="搜索备注 / 文件名…">
       <div class="filter-dates">
         <input id="filter-start" class="filter-input filter-date" type="date" title="开始日期（含当天）">
@@ -34,6 +38,7 @@
     <div id="report-placeholder" class="placeholder">← 左侧选择一条采集记录查看报告</div>
     <!-- v49（需求 C）：双报告对比轻量面板——独立于 report-body，切换单报告时不闪失/不冲突 -->
     <div id="compare-panel" class="compare-panel" style="display:none"></div>
+    <div id="platform-report" style="display:none"></div>
     <div id="report-body" style="display:none">
       <div class="report-meta" id="report-meta"></div>
       <!-- v52（需求 B）：锁定时刻全指标快照条（report-meta 下方、汇总卡上方），解锁/切报告隐藏。
@@ -113,9 +118,9 @@
 <!-- v48（UI优化 3.4）：深色 toast 浮层（替代失败类 alert） -->
 <div class="pd-toast" id="pd-toast"></div>
 
-<script src="/assets/echarts.min.js?v=104"></script>
-<script src="/assets/app.js?v=104"></script>
-<script src="/assets/report_actions.js?v=104"></script>
-<script src="/assets/report.js?v=104"></script>
+<script src="/assets/echarts.min.js?v=144"></script>
+<script src="/assets/app.js?v=144"></script>
+<script src="/assets/report_actions.js?v=144"></script>
+<script src="/assets/report.js?v=144"></script>
 </body>
 </html>

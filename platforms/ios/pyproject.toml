@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perfcollectios"
+version = "0.22.0"
+description = "UI-free iOS backend for the unified public collector; optional metrics gated by recorded evidence"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+real-sdk = ["pymobiledevice3==11.32.0", "pmd-pytcp>=0.3.7,<0.4"]
+
+[project.scripts]
+perfcollect-ios = "perfcollectios.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+perfcollectios = ["sdk_contract_11_32_0.json", "sdk_contract_rsd_11_32_0.json", "sdk_contract_graphics_11_32_0.json", "sdk_contract_network_11_32_0.json"]
+
