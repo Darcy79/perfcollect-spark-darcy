@@ -4,6 +4,73 @@ from .transport import TransportError
 
 CPU_KEY="cpu.process_percent_of_core"
 SCALE="percent_of_one_core"
+COUNTER_DELTA_METHOD="sysmon_process_counter_delta_v1"
+COUNTER_KEYS=("process_age_ns","cpu_total_user_ns","cpu_total_system_ns")
+COUNTER_MAX_INTERVAL_NS=5_000_000_000
+
+
+class CpuCounterContinuity:
+    """One selected process in one owned Sysmon stream."""
+
+    def __init__(self):
+        self.previous=None
+        self.clock_ratio=None
+        self.matches=0
+
+    def observe(self,cpu,entry,instance,cpu_count,*,missing_snapshots):
+        counters=tuple(cpu[key] for key in COUNTER_KEYS)
+        tick=cpu['native_window']['end']
+        stamp=entry['observed_host_perf_ns']
+        usable=(instance and tick is not None and
+                all(value is not None for value in counters) and
+                type(cpu_count) is int and 0<cpu_count<=4096)
+        previous=self.previous
+        self.previous=(dict(instance),counters,tick,stamp,cpu_count,entry['native_ref'],
+                       cpu['status']=='available') if usable else None
+        if not usable or previous is None or previous[0]!=instance or previous[4]!=cpu_count:
+            self.clock_ratio=None
+            self.matches=0
+            return None
+
+        _,old_counters,old_tick,old_stamp,_,old_ref,old_native_available=previous
+        age,user,system=(new-old for new,old in zip(counters,old_counters))
+        ticks=tick-old_tick
+        elapsed=stamp-old_stamp
+        if (not 0<age<=COUNTER_MAX_INTERVAL_NS or not 0<elapsed<=COUNTER_MAX_INTERVAL_NS or
+                ticks<=0 or min(user,system)<0 or user+system>age*cpu_count or
+                not elapsed<=4*age<=16*elapsed):
+            self.clock_ratio=None
+            self.matches=0
+            return None
+
+        if self.clock_ratio is not None:
+            ref_age,ref_ticks=self.clock_ratio
+            if 100*abs(age*ref_ticks-ref_age*ticks)>2*ref_age*ticks:
+                self.clock_ratio=None
+                self.matches=0
+                return None
+
+        value=100*(user+system)/age
+        if not missing_snapshots and cpu['status']=='available':
+            # Calibrate on consecutive reported intervals in this connection.
+            if abs(value-cpu['native_value'])<=1 and (self.matches==2 or min(value,cpu['native_value'])>=5):
+                self.clock_ratio=(age,ticks)
+                self.matches=min(self.matches+1,2)
+            else:
+                self.clock_ratio=None
+                self.matches=0
+            return None
+
+        if (self.matches<2 or not old_native_available or cpu['native_value'] is not None or
+                cpu['native_python_type']!='NoneType' or cpu['status']!='temporarily_unavailable'):
+            return None
+        return {
+            'method':COUNTER_DELTA_METHOD,'percent_of_one_core':value,
+            'begin_ref':old_ref,'end_ref':entry['native_ref'],'process_instance':dict(instance),
+            'process_age_begin_ns':old_counters[0],'process_age_end_ns':counters[0],
+            'window_ns':age,'user_delta_ns':user,'system_delta_ns':system,
+            'device_end_begin_ticks':old_tick,'device_end_end_ticks':tick,
+        }
 
 def valid_cpu(value):
     try: return type(value) in (int,float) and math.isfinite(value) and value>=0

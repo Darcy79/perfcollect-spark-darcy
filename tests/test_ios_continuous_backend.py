@@ -8,10 +8,10 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'collector'))
 from ios_continuous_backend import IOSContinuousBackend,PROFILE,PROFILES,request_for
-from ios_app_frames import PROFILE as OLD_PROFILE
+from ios_backend import run_worker
 from platform_capture import BatchReceiver,read_events,event_capacity
 from platform_live import LiveBatchProjection
 
@@ -21,24 +21,20 @@ class ContinuousBackendTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.points=json.loads((Path(__file__).parent/'fixtures/ios-continuous-points-v1.json').read_bytes())['points']
         self.run='EXAMPLE-NOT-A-RUN';self.stop=threading.Event();self.cancel=False;self.source_override={}
-        now=time.monotonic_ns()
-        self.selection={'pid':4329,'app_id':'com.synthetic.metrics','snapshot_id':'saved','name':'fixture',
-            'path':'/fixture/App','prepared_monotonic_ns':now,'expires_monotonic_ns':now+30_000_000_000,
-            'discovery_instance':{'uniqueID':100001},'preparation_finished':True}
-        self.backend=IOSContinuousBackend(SimpleNamespace(transport=SimpleNamespace(execution='synthetic')),object,
-            worker=self.worker,continuous_worker=self.worker,capture_profile=PROFILE)
+        self.bundle_main={'pid':4329,'app_id':'com.synthetic.metrics','selection_origin':'exact_bundle_main_owned_snapshot'}
+        self.backend=IOSContinuousBackend(SimpleNamespace(transport=SimpleNamespace(execution='synthetic')),
+            continuous_worker=self.worker,capture_profile=PROFILE,recording_mode='diagnostic')
         self.path=self.root/'report.jsonl';self.backend.configure_capture_output(self.path)
-        self.backend.set_process_evidence_root(self.root/'prepare')
         policy=self.backend.capture_request_for_session(self.run)
         self.receiver=BatchReceiver(self.path,self.run,'ios',capacity_profile=PROFILE,continuous_request=policy)
         self.live=LiveBatchProjection();self.visible=[]
 
     def tearDown(self):self.receiver.close();self.temp.cleanup()
 
-    def worker(self,root,mode,serial,app,folder,stop,**kwargs):
-        if mode=='prepare':
-            return {'result':{'ok':True,'snapshot_id':'saved','candidates':[{'pid':4329,
-                'candidate_basis':'bundle_pid_snapshot','selection':self.selection}], 'presentation':{}}}
+    def worker(self,root,serial,app,folder,stop,**kwargs):
+        self.assertTrue(kwargs['on_selected']({'format':'ios-owned-target-v1','app_id':app,
+            'selected_process':{'pid':self.bundle_main['pid'],'selection':self.bundle_main,
+            'instance_status':'matched_discovery_fields'}}))
         self.assertEqual(kwargs['continuous_request']['continuous']['run_id'],self.run)
         counts={s:0 for s in ('app_frames','sysmon','network','graphics')}
         for entry in self.points:
@@ -54,8 +50,8 @@ class ContinuousBackendTests(unittest.TestCase):
                 'tail_integrity':{'status':'confirmed_drained'},
                 'source_messages_fully_derived':n,'read_handoff':{'closed':True,'maximum_read_tasks':1,
                     'unsettled':False,'retained_result':None,'delivery_failure':None}} for s,n in counts.items()},
-            'native_activity':{'metrics':{'error_code':0},'protocol_resets':0,'argument_mismatches':0,
-                'parameter_records_pending':0,'orphan_parameters':0},'outer_owner_audit':{'status':'closed'}}
+            'coreprofile_graphics':{'source':'CoreProfile.KDebug.0x31800318','scope':'system_graphics',
+                'status':'windows_emitted'},'outer_owner_audit':{'status':'closed'}}
         source.update(copy.deepcopy(self.source_override))
         for name,state in source.get('sources',{}).items():
             state['termination']=({'integrity':{'status':'local_cancel_reply_and_queues_drained',
@@ -82,6 +78,41 @@ class ContinuousBackendTests(unittest.TestCase):
         self.assertEqual(rows[-1]['payload']['sample_count'],5)
         self.assertEqual([e['payload']['samples'][0]['index'] for e in rows if e.get('event')=='sample_batch'],list(range(5)))
         self.assertEqual(self.receiver.samples,set());self.assertEqual(self.receiver.batches,set())
+
+    def test_unresolved_bundle_preserves_failure_report_with_no_points(self):
+        self.backend._continuous_worker=lambda *args,**kwargs: {'public_owner_error':'bundle unavailable'}
+        rows=self.collect()
+        self.assertTrue(rows[1]['payload']['target_resolution_failed'])
+        self.assertEqual(rows[-1]['payload']['status'],'failed')
+        self.assertEqual(rows[-1]['payload']['sample_count'],0)
+        self.assertIn('bundle unavailable',rows[-1]['payload']['reason'])
+
+    def test_activity_receipt_cannot_substitute_for_coreprofile(self):
+        self.source_override={'native_activity':{'metrics':{'error_code':0},'protocol_resets':0,
+            'argument_mismatches':0,'parameter_records_pending':0,'orphan_parameters':0},
+            'coreprofile_graphics':None}
+        self.assertEqual(self.collect()[-1]['payload']['status'],'failed')
+
+    def test_direct_start_uses_owned_bundle_binding(self):
+        self.assertFalse(self.backend.supports_process_selection)
+        self.assertFalse(hasattr(self.backend,'process_candidates'))
+        self.assertFalse(hasattr(self.backend,'collect_hosted_scene'))
+        rows=self.collect()
+        info=next(r['payload'] for r in rows if r.get('event')=='session_info')
+        self.assertEqual(info['selected_target']['process_id'],4329)
+        self.assertNotIn('user_selected_process',info)
+
+    def test_coreprofile_unavailable_keeps_resource_report_and_explains_missing_metrics(self):
+        self.source_override={'native_activity':None,'coreprofile_graphics':{
+            'source':'CoreProfile.KDebug.0x31800318','scope':'system_graphics','status':'unavailable','reason':'unsupported_kdebug_v3'}}
+        terminal=self.collect()[-1]['payload']
+        self.assertEqual(terminal['status'],'complete')
+        self.assertIn('unsupported_kdebug_v3',terminal['reason'])
+
+    def test_unsealed_coreprofile_is_not_complete(self):
+        self.source_override={'coreprofile_graphics':{
+            'source':'CoreProfile.KDebug.0x31800318','scope':'system_graphics','status':'unsealed'}}
+        self.assertEqual(self.collect()[-1]['payload']['status'],'failed')
 
     def test_optional_network_unavailable_preserves_completion_and_reason(self):
         worker=self.worker
@@ -118,7 +149,7 @@ class ContinuousBackendTests(unittest.TestCase):
         worker=self.worker
         def pending(*args,**kwargs):
             receipt=worker(*args,**kwargs)
-            if args[1]=='capture':receipt['result']['continuous']['sources']['network']['read_handoff']['retained_result']={'state':'cancelled_consumption_unknown'}
+            receipt['result']['continuous']['sources']['network']['read_handoff']['retained_result']={'state':'cancelled_consumption_unknown'}
             return receipt
         self.backend._continuous_worker=pending
         terminal=self.collect()[-1]['payload']
@@ -128,8 +159,7 @@ class ContinuousBackendTests(unittest.TestCase):
         worker=self.worker
         def missing(*args,**kwargs):
             receipt=worker(*args,**kwargs)
-            if args[1]=='capture':
-                del receipt['result']['continuous']['sources']['sysmon']['termination']['integrity']['source_stop_reply_observed']
+            del receipt['result']['continuous']['sources']['sysmon']['termination']['integrity']['source_stop_reply_observed']
             return receipt
         self.backend._continuous_worker=missing
         terminal=self.collect()[-1]['payload']
@@ -145,24 +175,156 @@ class ContinuousBackendTests(unittest.TestCase):
         worker=self.worker
         def unknown(*args,**kwargs):
             receipt=worker(*args,**kwargs)
-            if args[1]=='capture':
-                receipt['result']['continuous']['sources']['network']['tail_integrity']={'status':'unknown'}
+            receipt['result']['continuous']['sources']['network']['tail_integrity']={'status':'unknown'}
             return receipt
         self.backend._continuous_worker=unknown
         terminal=self.collect()[-1]['payload']
         self.assertEqual(terminal['status'],'failed');self.assertIn('尾部完整性',terminal['reason'])
 
-    def test_switching_to_old_profiles_preserves_their_original_budgets(self):
-        self.assertIn(OLD_PROFILE,[p['id'] for p in self.backend.capture_profiles])
-        self.backend.set_capture_profile(OLD_PROFILE)
-        self.assertFalse(self.backend._continuous);self.assertEqual(self.backend.default_capture_window['duration_s'],180)
+    def test_only_continuous_durations_are_exposed_and_legacy_rejected(self):
+        self.assertEqual(self.backend.capture_profiles,[{'id':name,'label':str(seconds//60)+'分钟'}
+                         for name,seconds in PROFILES.items()])
+        for old in ('ios_app_frames_180s','ios_app_frames_receive_25s','sdk_standard_paced_stream',
+                    'sdk_graphics_controlled','sdk_sysmon_graphics_combined_30s',
+                    'sdk_sysmon_graphics_network_15s','sdk_sysmon_graphics_network_30s'):
+            with self.subTest(old=old):
+                with self.assertRaisesRegex(ValueError,'持续采集方案'):
+                    self.backend.set_capture_profile(old)
+                with self.assertRaisesRegex(ValueError,'持续采集方案'):
+                    IOSContinuousBackend(capture_profile=old)
         for profile,seconds in PROFILES.items():
             self.backend.set_capture_profile(profile)
-            self.assertTrue(self.backend._continuous);self.assertEqual(self.backend.default_capture_window['duration_s'],seconds)
+            self.assertEqual(self.backend.default_capture_window['duration_s'],seconds)
             self.assertEqual(self.backend.capture_profile_id,profile)
 
+    def test_default_backend_exposes_manual_without_duration_options(self):
+        with patch.dict('os.environ', {}, clear=True):
+            backend = IOSContinuousBackend(self.backend.adapter)
+        self.assertEqual(backend.capture_profiles, [])
+        self.assertEqual(backend.default_capture_window['mode'], 'manual')
+        self.assertIsNone(backend.default_capture_window['duration_s'])
+        policy = backend.capture_request_for_session('default-manual')['continuous']
+        self.assertEqual(policy['stop_policy'], 'manual')
+        self.assertIsNone(policy['duration_s'])
+        self.assertEqual(policy['schema_version'], 2)
+        backend.set_capture_profile(PROFILE + '_60s')
+        self.assertEqual(backend.default_capture_window['duration_s'], 60)
+        self.assertTrue(backend.capture_profiles)
+
+    def test_user_stop_remains_cancelled_when_optional_frame_source_is_unavailable(self):
+        self.cancel = True
+        self.source_override = {'coreprofile_graphics': {
+            'source': 'CoreProfile.KDebug.0x31800318', 'scope': 'system_graphics',
+            'status': 'unavailable', 'reason': 'unsupported_kdebug_v3'}}
+        terminal = self.collect()[-1]['payload']
+        self.assertEqual((terminal['status'], terminal['stop_reason']), ('cancelled', 'user_requested'))
+        self.assertIn('unsupported_kdebug_v3', terminal['reason'])
+
+    def test_manual_sidecar_caps_emit_explicit_missing_state_and_keep_session_stoppable(self):
+        from ios_continuous_contract import SIDECAR_POINT_LIMITS
+        from platform_paths import platform_root, use_backend_source
+        use_backend_source(platform_root('ios'), 'perfcollectios')
+        from perfcollectios import network_state_sidecar, temperature_sidecar
+        self.assertEqual(SIDECAR_POINT_LIMITS, {'temperature': temperature_sidecar.FAST_MAX_POINTS,
+                                                'network_state': network_state_sidecar.MAX_POINTS})
+        self.backend.set_capture_profile('manual')
+        self.backend.capture_request_for_session(self.run)
+        self.cancel = True
+        events = []
+        self.receiver.close()
+        self.receiver = SimpleNamespace(count=0, close=lambda: None)
+
+        def emit(event):
+            events.append(event)
+            if event['event'] == 'sample_batch':
+                self.receiver.count += 1
+                self.live.accept(event['payload']['samples'], time.time())
+            return {'durable': True}
+
+        def worker(*args, **kwargs):
+            receipt = self.worker(*args, **kwargs)
+            for name, limit in SIDECAR_POINT_LIMITS.items():
+                point = {'point_seq': limit - 1}
+                if name == 'temperature':
+                    point.update(format='perfcollectios-temperature-observation-v1',
+                                 host_observed_perf_ns=42, metrics={})
+                self.assertTrue(kwargs['on_' + name](point))
+            return receipt
+
+        self.backend._continuous_worker = worker
+        with patch('ios_continuous_evidence.seal_archive', return_value={'format': 'mock-only'}):
+            self.backend.collect(self.run, 'fixture-device', 'com.synthetic.metrics', emit, self.stop)
+        statuses = [e['payload'] for e in events if e['payload'].get('kind') == 'ios_sidecar_status_v1']
+        self.assertEqual({p['source']: p['point_count'] for p in statuses}, SIDECAR_POINT_LIMITS)
+        self.assertTrue(all(p['availability'] == 'unavailable' and p['reason'] == 'point_limit' for p in statuses))
+        terminal = events[-1]['payload']
+        self.assertEqual((terminal['status'], terminal['stop_reason']), ('cancelled', 'user_requested'))
+        self.assertEqual(set(terminal['sidecar_availability']), set(SIDECAR_POINT_LIMITS))
+
+    def test_worker_admits_only_continuous_bundle_main(self):
+        from ios_continuous_worker import validate_capture_request
+        request={'mode':'capture','target_mode':'bundle_main',
+                 'continuous_request':request_for('fixture',60,coreprofile=True)}
+        self.assertEqual(validate_capture_request(request),request['continuous_request'])
+        for changes in ({'mode':'prepare'}, {'target_mode':'selected'}, {'selection':None}, {'pid':4329},
+                        {'receive_audit':False}, {'continuous_request':request_for('fixture',60)}):
+            with self.subTest(changes=changes),self.assertRaises(ValueError):
+                validate_capture_request(request|changes)
+
+    def test_owned_worker_launches_bundle_mode_and_closes_resources_in_order(self):
+        import asyncio
+        from types import ModuleType
+        from unittest.mock import AsyncMock
+        from ios_continuous_worker import execute
+
+        closed=[]
+        def closer(name):
+            async def close():
+                closed.append(name)
+            return close
+
+        device=SimpleNamespace(udid='fixture-device',paired=True,all_values={},
+            service=SimpleNamespace(mux_device=SimpleNamespace(connection_type='USB')),
+            get_developer_mode_status=AsyncMock(return_value=True),close=closer('lockdown'))
+        rsd=SimpleNamespace(aopen=AsyncMock(return_value=object()),aclose=closer('rsd'))
+        dvt=SimpleNamespace(connect=AsyncMock(),close=closer('dvt'))
+        budget=SimpleNamespace(enable_stream=Mock(),guard=lambda coro:coro,snapshot=lambda:{})
+        sdk=SimpleNamespace(budget=budget,connect=AsyncMock(return_value=device),
+                            rsd_owner=Mock(return_value=rsd),dvt=Mock(return_value=dvt))
+
+        async def bounded(coro,*args,**kwargs):
+            return await coro
+
+        async def capture(owner,config,**options):
+            self.assertIs(owner,dvt)
+            self.assertEqual(config['app_id'],'com.synthetic.metrics')
+            self.assertNotIn('pid',config)
+            self.assertTrue(config['coreprofile_graphics_enabled'])
+            self.assertIs(options['diagnostics_lockdown'],device)
+            self.assertTrue(options['on_selected']({'pid':4329}))
+            return {'continuous':{}}
+
+        package=ModuleType('perfcollectios')
+        package.activity_frame_probe=SimpleNamespace(verify_sdk_contract=Mock())
+        bindings={'perfcollectios':package,
+            'perfcollectios.ios_target_preparation':SimpleNamespace(capture_bundle_frames_owned=capture),
+            'perfcollectios.dvt_api':SimpleNamespace(PmdDvtSDK=lambda:sdk),
+            'perfcollectios.frame_trace_source':SimpleNamespace(bounded=bounded),
+            'perfcollectios.rsd_route':SimpleNamespace(
+                version_route=lambda *_:{'route':'windows_usb_rsd_coredevice'},validate_rsd=Mock())}
+        request={'mode':'capture','target_mode':'bundle_main','ios_source':str(self.root),
+            'serial':'fixture-device','app_id':'com.synthetic.metrics','output':str(self.root/'source'),
+            'continuous_request':request_for('fixture',60,coreprofile=True),'network_state_enabled':True}
+        accepted=Mock(return_value=True)
+        with patch.dict(sys.modules,bindings),patch('ios_backend.verify_sources') as verify:
+            result=asyncio.run(execute(request,Mock(),self.stop,accepted))
+        verify.assert_called_once_with(self.root)
+        accepted.assert_called_once_with({'pid':4329})
+        self.assertEqual(result['status'],'returned')
+        self.assertEqual(closed,['dvt','rsd','lockdown'])
+        self.assertEqual(result['result']['continuous']['outer_owner_audit']['status'],'closed')
+
     def test_unintegrated_runtime_is_rejected_before_device_discovery(self):
-        from ios_app_frames import run_worker
         from unittest.mock import Mock
         self.backend._continuous_worker=run_worker
         self.backend.adapter.discover=Mock(side_effect=AssertionError('must not open device discovery'))
@@ -172,11 +334,10 @@ class ContinuousBackendTests(unittest.TestCase):
         self.backend.adapter.discover.assert_not_called()
 
     def test_runtime_preflight_runs_again_before_target_capture(self):
-        from ios_app_frames import run_worker
         self.backend._continuous_worker=run_worker
         with patch('ios_continuous_backend.verify_sources') as verify:
             self.backend.validate_target('fixture-device','com.synthetic.metrics',self.stop)
-        verify.assert_called_once_with(self.backend._fps_source)
+        verify.assert_called_once_with(self.backend._ios_source)
 
     def test_receiver_rejects_missing_or_foreign_policy_before_creating_file(self):
         for policy in (None,request_for('another-session',180)):

@@ -25,6 +25,7 @@ class PublicLauncherTests(unittest.TestCase):
                                       ('diagnostic','--harmony-diagnostics','collector/harmony_scenario_probe.py')]:
                 with self.subTest(mode=mode):
                     env=os.environ.copy()
+                    env['LOCALAPPDATA']=str(root/'local-app-data')
                     for key in ('PERFCOLLECT_IOS_PYTHON','PERFCOLLECT_IOS_SOURCE'):
                         env.pop(key,None)
                     if mode in ('ios','diagnostic'):
@@ -37,3 +38,9 @@ class PublicLauncherTests(unittest.TestCase):
                     self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
                     self.assertTrue(output.exists(),result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace'))
                     self.assertIn(expected,output.read_text(encoding='utf-8-sig').strip())
+            (root/'tools/start_ios_workspace.ps1').write_text("exit 7\n",encoding='ascii')
+            env['PERFCOLLECT_IOS_SOURCE']='synthetic-not-a-device'
+            failed=subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c',str(root/'start_perfcollect.bat')],
+                                  cwd=root,env=env,input=b'\n',
+                                  capture_output=True,timeout=20)
+            self.assertEqual(failed.returncode,7)

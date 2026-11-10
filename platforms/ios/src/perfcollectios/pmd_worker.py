@@ -49,9 +49,36 @@ async def dispatch_with_cancel(request, sdk):
         await asyncio.gather(task, watcher, return_exceptions=True)
 
 
+def _encode_result(result, limit):
+    try:
+        encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise TransportError("protocol_error", "SDK result cannot be represented as strict UTF-8 JSON") from exc
+    if len(encoded) + 1 > limit:
+        raise TransportError("budget_exceeded", "Full SDK result exceeds IPC budget; no entries truncated")
+    return encoded
+
+
+def response_bytes(result, limit, *, workspace=False):
+    try:
+        return _encode_result(result, limit)
+    except TransportError as exc:
+        error = exc
+    if workspace and result.get("ok") is True and "app_catalog" in result["data"]:
+        data = dict(result["data"])
+        del data["app_catalog"]
+        data["apps_error"] = {"code": error.code, "reason": str(error)}
+        try:
+            return _encode_result({**result, "data": data}, limit)
+        except TransportError as exc:
+            error = exc
+    return _encode_result({"ok": False, "code": error.code, "reason": str(error)}, MAX_IPC_BYTES)
+
+
 def main():
     output = sys.stdout
     ipc_limit = MAX_IPC_BYTES
+    workspace = False
     try:
         raw = sys.stdin.buffer.read(65537)
         if len(raw) > 65536:
@@ -59,6 +86,7 @@ def main():
         request = json.loads(raw)
         if not isinstance(request, dict):
             raise TransportError("protocol_error", "Worker request must be an object")
+        workspace = request.get("operation") == "prepare_workspace"
         from .sysmon_profiles import validate_profile
         validate_profile(request.get("sysmon_profile","minimal"),batch_size=request.get("batch_size",1),
                          native_cpu_probe=request.get("native_cpu_probe",False))
@@ -90,12 +118,7 @@ def main():
         result = {"ok": False, "code": classify_error(exc), "reason": str(exc) if isinstance(exc, TransportError)
                   else "SDK operation failed (see error_type)", "error_type": type(exc).__name__,
                   "error_evidence": evidence}
-    try:
-        encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError, UnicodeError):
-        encoded = b'{"ok":false,"code":"protocol_error","reason":"SDK result cannot be represented as strict UTF-8 JSON"}'
-    if len(encoded)+1 > ipc_limit:
-        encoded = b'{"ok":false,"code":"budget_exceeded","reason":"Full SDK result exceeds IPC budget; no entries truncated"}'
+    encoded = response_bytes(result, ipc_limit, workspace=workspace)
     output.buffer.write(encoded + b"\n")
     output.buffer.flush()
     return 0

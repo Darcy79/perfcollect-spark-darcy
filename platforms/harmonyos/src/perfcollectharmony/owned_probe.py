@@ -98,7 +98,8 @@ def execute_owned_probe(client,request,spool_directory,emit,*,apps_response,help
             'local_process_running_at_read':state.get('local_process_running_at_read')})
         count+=1;last_ts=stamp
         if stop_after==count:stop.set()
-        if stop.is_set():frozen=True
+        if stop.is_set() and not (count == request.rounds and decoder.finished):
+            frozen=True
     def observe(stream,data,stamp):
         nonlocal failure,frozen,stdout_pending
         send('raw_segment',{'stream':stream,'received_host_monotonic_ns':stamp,
@@ -114,35 +115,55 @@ def execute_owned_probe(client,request,spool_directory,emit,*,apps_response,help
                 if line.startswith(b'PCH1 '):control.feed(line+b'\n')
                 elif failure is None and not frozen:
                     try:decoder.feed(line+b'\n',on_round=accept)
-                    except ValueError as exc:failure=str(exc);frozen=True;stop.set()
-        if stop.is_set():
-            frozen=True
-            # Wait for initial owner receipt if stdout won the pipe scheduling.
-            if control.owner is not None or control.invalid:intent.set()
+                    except ValueError as exc:failure=str(exc);frozen=True
+        poll()
     origin='local_or_injected_transport' if transport is not None else 'device_probe'
     send('probe_start',{'rounds':60,'nonce':nonce,'automatic_restart':False,'ordinary_recording':False,
         'evidence_origin':origin})
+    if stop.is_set():
+        terminal = {'status':'stopped','sample_count':0,'batch_count':0,'stop_requested':True,
+            'failure':None,'remote_cleanup':'unverified','local_transport_started':False,
+            'ordinary_recording':False,'evidence_origin':origin}
+        send('probe_end',terminal)
+        return terminal
+
     def poll():
         nonlocal frozen
-        if stop.is_set():
+        finite_source_finished = count == request.rounds and decoder.finished
+        if control.exit is not None or finite_source_finished:
+            intent.clear()
+        if failure is not None or (stop.is_set() and not finite_source_finished):
             frozen=True
-            if control.owner is not None or control.invalid:intent.set()
+            # Wait for initial owner receipt if stdout won the pipe scheduling.
+            if (control.exit is None and not finite_source_finished
+                    and (control.owner is not None or control.invalid)):
+                intent.set()
     result=None
     try:
         result=(transport or run_owned_n60)(client,request,nonce,spool_directory,on_chunk=observe,
             on_chunk_state=lambda value:state.update(value),stop_intent_event=intent,on_owner=control.stop_owner,on_poll=poll)
     except (OSError,ValueError) as exc:failure=str(exc)
-    if not frozen and failure is None:
-        try:decoder.finish(on_round=accept)
-        except ValueError as exc:failure=str(exc)
-    proof=(result is not None and control.owner is not None and not control.invalid and control.exit is not None and
-        result.raw_complete and result.local_process_reaped and result.returncode==0 and not control.buffer
-        and not stdout_pending)
+    if not frozen and failure is None and result is not None and result.transport_ok:
+        try:
+            decoder.feed(stdout_pending, on_round=accept)
+            stdout_pending = b''
+            decoder.finish(on_round=accept)
+        except ValueError as exc:
+            failure=str(exc)
+    if result is not None and not result.transport_ok:
+        transport_failure = result.stop_error or (
+            f'HDC exited with status {result.returncode}' if result.raw_complete and result.returncode
+            else result.reason or 'owned transport incomplete')
+        failure = failure or transport_failure
+    proof=(result is not None and result.transport_ok and control.owner is not None and not control.invalid
+        and control.exit is not None and result.local_process_reaped and not control.buffer and not stdout_pending)
+    active_stop = bool(result is not None and result.stop_requested and control.stop_accepted)
+    natural_end = bool(proof and not control.stop_accepted and control.exit['wait_returncode'] == 0)
+    proof = bool(proof and (active_stop or natural_end))
     stopped=stop.is_set()
-    if stopped and not control.stop_accepted:proof=False
-    if not stopped and control.exit is not None and control.exit['wait_returncode']!=0:proof=False
-    terminal={'status':'stopped' if stopped and proof and failure is None else
-        'complete' if not stopped and proof and count==60 and failure is None else 'incomplete',
+    status = ('complete' if natural_end and count == 60 and failure is None else
+              'stopped' if stopped and active_stop and proof and failure is None else 'incomplete')
+    terminal={'status':status,
         'sample_count':count,'batch_count':count,'stop_requested':stopped,'failure':failure,
         'remote_cleanup':'owned_exit_observed' if proof else 'unverified',
         'owner':control.owner,'stop_accepted':control.stop_accepted,'owned_wait':control.exit,

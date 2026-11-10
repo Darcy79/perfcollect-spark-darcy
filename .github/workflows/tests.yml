@@ -107,6 +107,9 @@ jobs:
       - name: Verify bundled public worker and iOS offline contracts
         shell: pwsh
         run: |
+          # Source pins must not depend on the runner's core.autocrlf default.
+          git -c core.autocrlf=false checkout-index --force --all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PYTHONPATH = @("collector","platforms/ios/src","platforms/ios/tests") | ForEach-Object {(Resolve-Path $_).Path} | Join-String -Separator ';'
           python -B -c "from platform_paths import platform_root; from ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

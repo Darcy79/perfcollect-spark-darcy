@@ -18,12 +18,34 @@ from long_activity_fixture import ContinuousData,configuration,binding
 from test_native_activity_realtime import notice
 
 ATTRS=['pid','uniqueID','cpuUsage','physFootprint','memResidentSize','diskBytesRead','diskBytesWritten']
+SYSTEM_ATTRS=['__vmSwapUsage','threadCount','vmInactiveCount','diskReadOps','diskBytesWritten',
+    'physMemSize','vmActiveCount','vmFreeCount','vmPageIns','vmPurgeableCount','vmIntPageCount',
+    'vmDecompressions','vmCompressorPageCount','vmReactivations','vmZeroFillCount','vmCowFaults',
+    'netBytesOut','diskWriteOps','vmLookups','vmSwapOuts','vmSize','vmPageOuts','vmHits','vmSwapIns',
+    'diskBytesRead','vmThrottledCount','vmCompressions','netPacketsOut','vmWireCount','netBytesIn',
+    'vmFaults','vmPurges','vmTotalUncompPagesInComp','vmSpeculativeCount','vmUsedCount','netPacketsIn',
+    'vmExtPageCount']
 
 
 class MultiDvt(DynamicDvt):
     def __init__(self,*,count=4,interval=.2,no_instance=False,exit_at=None,reuse_at=None):
         super().__init__(b'');self.data=ContinuousData();self.count=count;self.interval=interval;self.net_samples=0
         self.no_instance=no_instance;self.exit_at=exit_at;self.reuse_at=reuse_at
+    def wire(self,code,payload=None,*,reply=None,data=False):
+        value=payload
+        # Generated device replies follow the requested process schema.
+        if type(value) is dict and type(value.get('Processes')) is dict and code in self.configs:
+            requested=self.configs[code].get('procAttrs')
+            if requested is not None:
+                processes={}
+                for pid,values in value['Processes'].items():
+                    if isinstance(values,list) and len(values)==len(ATTRS):
+                        raw=dict(zip(ATTRS,values))
+                        values=[raw[name] for name in requested]
+                    processes[pid]=values
+                value={**value,'Processes':processes}
+        return super().wire(code,value,reply=reply,data=data)
+
     async def dispatch(self,channel_code,method,args,expects_reply=True):
         code=channel_code
         from pymobiledevice3.dtx.ns_types import NSMutableArray
@@ -32,7 +54,7 @@ class MultiDvt(DynamicDvt):
             self.counter+=1;identifier=self.counter;self.requests.append((code,method))
             if expects_reply:self.dtx._pending_replies[identifier]=asyncio.get_running_loop().create_future()
             if method=='sysmonProcessAttributes':self.rpc_reply(identifier,NSMutableArray(ATTRS))
-            elif method=='sysmonSystemAttributes':self.rpc_reply(identifier,NSMutableArray([]))
+            elif method=='sysmonSystemAttributes':self.rpc_reply(identifier,NSMutableArray(SYSTEM_ATTRS))
             elif method=='sampleAttributes:forPIDs:':
                 self.net_samples+=1;self.rpc_reply(identifier,{3040:{'pid':3040,'net.rx.bytes':100*self.net_samples,'net.tx.bytes':200*self.net_samples}})
             elif method=='startSamplingAtTimeInterval:':
@@ -46,7 +68,9 @@ class MultiDvt(DynamicDvt):
             await asyncio.sleep(self.interval)
             if code not in self.dtx._channels:return
             instance=None if self.no_instance else 1000 if self.reuse_at is not None and i>=self.reuse_at else 999
-            self.wire(code,{'Processes':{} if self.exit_at is not None and i>=self.exit_at else {3040:[3040,instance,20+i,1000+i,2000+i,3000+i,4000+i]},
+            values=dict(zip(ATTRS,[3040,instance,20+i,1000+i,2000+i,3000+i,4000+i]))
+            requested=self.configs[code]['procAttrs']
+            self.wire(code,{'Processes':{} if self.exit_at is not None and i>=self.exit_at else {3040:[values[key] for key in requested]},
                 'StartMachAbsTime':1000+i*100,'EndMachAbsTime':1100+i*100})
     async def frames_on(self,code):
         self.wire(code,notice({'mach_continuous':1000000000000,'since1970':1793676135.,'numerator':125,'denominator':3}))
@@ -62,11 +86,13 @@ class MultiDvt(DynamicDvt):
 
 
 class MultiSDKTests(unittest.TestCase):
-    def run_case(self,*,slow=0,stop_after=2,no_instance=False,exit_at=None,reuse_at=None,adapters=None,admission=False,freshness=None):
+    def run_case(self,*,slow=0,stop_after=2,no_instance=False,exit_at=None,reuse_at=None,adapters=None,admission=False,freshness=None,count=4,duration_s=3,schema_version=1):
         async def run():
             with guarded_sdk() as (_,budget),tempfile.TemporaryDirectory() as directory:
-                root=Path(directory)/'capture';dvt=MultiDvt(no_instance=no_instance,exit_at=exit_at,reuse_at=reuse_at);points=[];stop=asyncio.Event()
-                params=request();params['continuous']['duration_s']=3
+                root=Path(directory)/'capture';dvt=MultiDvt(count=count,no_instance=no_instance,exit_at=exit_at,reuse_at=reuse_at);points=[];stop=asyncio.Event()
+                params=request();params['continuous']['duration_s']=duration_s
+                if schema_version==2:
+                    params['continuous'].update(schema_version=2,raw_retention_bytes=32*1024**2)
                 if freshness:params['continuous']['freshness'].update(freshness)
                 for source in ('sysmon','network','graphics'):params['continuous']['sources'][source]['interval_ms']=200
                 config={**configuration(root),**params}
@@ -122,9 +148,9 @@ class MultiSDKTests(unittest.TestCase):
         self.assertFalse(any(method=='sampleAttributes:forPIDs:' for _,method in requests))
 
     def test_selected_PID_exit_stops_all_sources_with_confirmed_prefix(self):
-        result,points,_=self.run_case(exit_at=2)
+        result,points,_=self.run_case(exit_at=2,count=6)
         self.assertEqual(result['status'],'failed')
-        self.assertIn('PID exited',result['error']['reason'])
+        self.assertIn('persistently missing',result['error']['reason'])
         self.assertGreater(result['sources']['sysmon']['source_messages_archived'],0)
 
     def test_disk_failure_keeps_first_error_and_does_not_claim_healthy(self):

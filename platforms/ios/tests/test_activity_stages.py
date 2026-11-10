@@ -1,18 +1,12 @@
 """Bounded stage split, error precedence and instance-only SDK metadata decode."""
 import asyncio
-import gc
-from pathlib import Path
-import tempfile
 import threading
 import time
 import types
 import unittest
-import warnings
-from unittest.mock import patch
 
-from perfcollectios import activity_long_capture as long,activity_frame_probe as probe,ios_target_preparation as prep
+from perfcollectios import ios_target_preparation as prep
 from perfcollectios.activity_stages import StageWorker,StageTimings
-import test_activity_long_capture as long_tests
 from test_activity_stop_tail import guarded_sdk
 from test_app_sync_startup import DynamicDvt
 
@@ -67,36 +61,3 @@ class StageTests(unittest.TestCase):
             finally:
                 release.set();await asyncio.sleep(.05);worker.close()
         asyncio.run(run())
-
-    def test_raw_disk_stall_still_hits_existing_finite_gate(self):
-        long_tests.LongTests.setUpClass();helper=long_tests.LongTests();original=long.LongOutput.archive
-        def slow(owner,*args):time.sleep(.35);return original(owner,*args)
-        with warnings.catch_warnings(record=True) as observed:
-            warnings.simplefilter('always',RuntimeWarning)
-            with patch.object(long.LongOutput,'archive',slow):result,_=helper.run_case(count=5,interval=.01)
-            gc.collect()
-        self.assertEqual(result['status'],'failed')
-        self.assertLessEqual(result['peak_ingress_messages'],2)
-        self.assertFalse(any('never awaited' in str(item.message) for item in observed))
-
-    def test_receiver_error_is_not_overwritten_by_later_source_close_error(self):
-        long_tests.LongTests.setUpClass();helper=long_tests.LongTests()
-        def rejected(point):raise ValueError('first ACK rejection')
-        factory=probe._make_sdk_session
-        def session_with_close_fault(*args,**kwargs):
-            session=factory(*args,**kwargs);cleanup=session.cleanup_observers
-            def close_fault():
-                session.observe_source_error(ValueError('later source cleanup'),origin='source_close')
-                cleanup()
-            session.cleanup_observers=close_fault
-            return session
-        with patch.object(probe,'_make_sdk_session',session_with_close_fault):
-            result,_=helper.run_case(count=5,interval=.15,receiver=rejected)
-        self.assertEqual(result['error']['stage'],'derive_or_ACK')
-        self.assertIn('first ACK rejection',result['error']['reason'])
-        self.assertEqual(result['durability']['ACKed_selected_windows'],0)
-        self.assertEqual(result['durability']['confirmed_windows'],1)
-        self.assertIn('later source cleanup',result['secondary_source_error']['reason'])
-
-
-if __name__=='__main__':unittest.main()

@@ -2,6 +2,7 @@
 from collections import deque
 from copy import deepcopy
 import math
+import json
 from statistics import median
 
 
@@ -52,7 +53,8 @@ class LiveBatchProjection:
                 if isinstance(window,dict):
                     window = {k:v for k,v in window.items() if k != 'reason'}
                 signature = tuple(metric.get(k) for k in ('unit','scope','source','source_version')) + (
-                    window,metric.get('semantic_status'),metric.get('statistic'),metric.get('scale'))
+                    window,metric.get('semantic_status'),metric.get('statistic'),metric.get('scale'),
+                    json.dumps(metric.get('view'), sort_keys=True, ensure_ascii=False))
                 if key in self.descriptors and signature != self.descriptors[key]:
                     self.changed.add(key)
                 self.descriptors[key] = signature
@@ -69,6 +71,12 @@ class LiveBatchProjection:
             for key,value in values.items():
                 self.numeric_counts[key]=self.numeric_counts.get(key,0)+(value is not None)
             point={'time':sample['source_timestamp']['value'], 'values':values}
+            weights = {key: metric['aggregation']['weight'] for key, metric in sample['metrics'].items()
+                       if isinstance(metric.get('aggregation'), dict)
+                       and type(metric['aggregation'].get('weight')) in (int, float)
+                       and math.isfinite(metric['aggregation']['weight']) and metric['aggregation']['weight'] > 0}
+            if weights:
+                point['weights'] = weights
             if source:
                 point['observation_source']=source
             if sample.get('observation_mode') == 'metric_update':
@@ -97,3 +105,19 @@ class LiveBatchProjection:
                 'platform_display_omitted':self.total - len(self.points),
                 'platform_time_unit':samples[-1]['source_timestamp']['unit'],
                 'platform_series':sorted(self.points,key=lambda p:p['time']) if self.sources else list(self.points), 'platform_changed_metrics':sorted(self.changed)}
+
+
+def device_cpu_observation(device, samples):
+    """Enrich same-session device metadata from an existing Sysmon CPU metric."""
+    result = deepcopy(device) if isinstance(device, dict) else {}
+    for sample in samples:
+        metric = sample.get('metrics', {}).get('cpu.process_percent_of_device_capacity', {})
+        count = metric.get('cpu_count')
+        if (type(count) is int and 0 < count <= 4096 and
+                metric.get('cpu_count_source') == 'pymobiledevice3.sysmontap.CPUCount'):
+            result['cpu_count'] = count
+            result.setdefault('fields', {})['cpu_count'] = deepcopy(metric.get('cpu_count_observation') or {
+                'value': count, 'source': metric['cpu_count_source'],
+                'availability': 'supported', 'sample_id': sample.get('sample_id')})
+            break
+    return result

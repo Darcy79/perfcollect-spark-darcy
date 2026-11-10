@@ -226,7 +226,7 @@ class NativeDerivation:
  and ACKs that prefix before re-raising pending_error. No Python bytecode VM.
  """
  DLL_SHA='ff3b1fe6b7e38ff81055e101bca28914aa53b7b2ed411fdd29afae42274f7a27'
- C_SHA='747b1715d908ee59768a01e2c6d3421e7673fbd9b938c1bd768ee2bed4348348'
+ C_SHA='96d5277064936ff82f1a4be63470220f1bd39ac19f820e795db638c5b0e89516'
  H_SHA='29e7acd465b6b612f81f8269bf23d1de493ffe0155e71e8432ded8b5e2b98651'
  EVENT_BYTES=8*1024**2-512*1024
  SUMMARY_BYTES=448*1024

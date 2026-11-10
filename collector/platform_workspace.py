@@ -9,12 +9,25 @@ import uuid
 from capture_output_scope import CaptureOutputScope
 from capture_outcome import CaptureOutcome
 from platform_capture import BatchReceiver
-from platform_live import LiveBatchProjection
+from platform_live import LiveBatchProjection, device_cpu_observation
 from platform_capture_policy import ApplicationCapturePolicy
 from platform_targets import PlatformProcessTargets, PROCESS_SELECTION
+from metric_registry import event_samples
 
 
 def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationCapturePolicy):
+    warmup = getattr(backend, 'warmup', None)
+    close_warmup = getattr(backend, 'close_warmup', None)
+    try:
+        if callable(warmup) and callable(close_warmup):
+            warmup(serial)
+        return _run_platform_capture(web, serial, backend, platform=platform, policy=policy)
+    finally:
+        if callable(close_warmup):
+            close_warmup()
+
+
+def _run_platform_capture(web, serial, backend, *, platform, policy: ApplicationCapturePolicy):
     execution = getattr(backend, 'execution', 'unknown')
     if execution not in ('device_capture', 'synthetic', 'offline_replay', 'unknown'):
         raise ValueError('Backend execution is unavailable or invalid')
@@ -30,7 +43,9 @@ def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationC
         signal.signal(signal.SIGINT, lambda *_: shutdown())
     web.set_stop_callback(request_stop)
     web.set_shutdown_callback(shutdown)
-    applications = lambda force=False: backend.apps(serial)
+    def applications(force=False):
+        refresh=getattr(backend,'refresh_apps',None)
+        return refresh(serial) if force and callable(refresh) else backend.apps(serial)
     process_selection = getattr(backend, 'supports_process_selection', False) is True
     if process_selection:
         configure = getattr(backend, 'set_process_evidence_root', None)
@@ -60,11 +75,15 @@ def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationC
     profiles=getattr(backend,'capture_profiles',[])
     profiles=profiles if isinstance(profiles,list) else []
     device_info = get_device_info(serial) if callable(get_device_info) else None
+    connection = device_info.get('connection') if isinstance(device_info, dict) else None
+    if not isinstance(connection, dict) or not isinstance(connection.get('label'), str):
+        connection = {"label": policy.connection_label}
     web.set_status(platform=platform, capture_format="perfcollect-platform-v1", phase="waiting", target="", process_pattern="",
                    supports_hosted_scene=getattr(backend, 'supports_hosted_scene', False) is True,
+                   supports_selected_process_scene=process_selection,
                    supports_stream_probe=getattr(backend, 'supports_stream_probe', False) is True,
                    execution=execution,
-                   device=serial, device_info=device_info, connection={"label": policy.connection_label}, cores=None, pid=None,
+                   device=serial, device_info=device_info, connection=connection, cores=None, pid=None,
                    platform_samples=0, platform_latest={}, platform_series=[], platform_batches=0,
                    platform_backend_exited=False, platform_terminal_durable=False,
                    platform_output_closed=False,
@@ -74,7 +93,7 @@ def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationC
                    platform_persist_ms=None, platform_target=None,
                    platform_process_selection=None,
                    platform_probe_result=None, platform_capture_route=None,
-                   platform_expected_sources=[],platform_source_states=None,
+                   platform_expected_sources=[],platform_source_states=None,platform_sidecar_states={},
                    platform_default_capture_window=default_window, platform_capture_window=None,
                    platform_capture_profiles=profiles,platform_capture_profiles_platform=platform,platform_capture_profile=getattr(backend,'capture_profile_id',getattr(backend,'event_capacity_profile',None)),
                    platform_capture_notice=capture_notice,
@@ -95,7 +114,8 @@ def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationC
     route = request.get('capture_route')
     if route is not None and (route != 'finite_stream_probe' or getattr(backend, 'supports_stream_probe', False) is not True):
         raise ValueError('不支持的逐样本验证入口。')
-    if scene is not None and getattr(backend, 'supports_hosted_scene', False) is not True:
+    if (scene is not None and getattr(backend, 'supports_hosted_scene', False) is not True
+            and not (process_selection and request.get('selected_process') is not None)):
         raise ValueError('此后端不支持宿主场景绑定。')
     selected_process = request.get('selected_process')
     if selected_process is not None and not process_selection:
@@ -125,7 +145,8 @@ def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationC
     elif callable(getattr(backend,'set_capture_options',None)):
         backend.set_capture_options({})
     # Revalidate the selected transport before creating any session files.
-    backend.prepare(serial)
+    revalidate = getattr(backend, 'revalidate_connection', None)
+    (revalidate if callable(revalidate) else backend.prepare)(serial)
     validate_target = getattr(backend, 'validate_target', None)
     if callable(validate_target):
         validate_target(serial, request['name'], stop)
@@ -181,8 +202,24 @@ def run_platform_capture(web, serial, backend, *, platform, policy: ApplicationC
                                        platform_capture_window=payload.get('public_capture_window'),
                                        platform_capture_notice=(payload.get('public_notice')[:2048]
                                            if isinstance(payload.get('public_notice'),str) else capture_notice))
-                if event["event"] == "sample_batch" and not ack["duplicate"]:
+                if event['event']=='diagnostic' and event['payload'].get('kind')=='ios_network_state_v1' and not ack['duplicate']:
+                    from ios_network_state import device_state
+                    info=dict(web.status.get('device_info') or {})
+                    info['network_state']=device_state(event['payload']['observation'])
+                    web.set_status(device_info=info)
+                if event['event']=='diagnostic' and event['payload'].get('kind')=='ios_sidecar_status_v1' and not ack['duplicate']:
+                    payload=event['payload']
+                    states=dict(web.status.get('platform_sidecar_states') or {})
+                    states[payload['source']]={k:payload[k] for k in ('availability','reason','point_count')}
+                    web.set_status(platform_sidecar_states=states)
+                    if payload['source']=='network_state':
+                        info=dict(web.status.get('device_info') or {})
+                        info['network_state']={'state':'unknown','availability':'unavailable','reason':payload['reason']}
+                        web.set_status(device_info=info)
+                if event_samples(event) and not ack["duplicate"]:
                     latest = event["payload"]["samples"][-1]
+                    if platform == "ios":
+                        web.set_status(device_info=device_cpu_observation(web.status.get("device_info"), event["payload"]["samples"]))
                     web.set_status(platform_samples=receiver.count,
                                    **live.accept(event["payload"]["samples"], time.time(),
                                                  received_monotonic_ns=received_ns,

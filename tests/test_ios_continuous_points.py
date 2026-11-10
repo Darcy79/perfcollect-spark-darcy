@@ -32,6 +32,34 @@ class ContinuousPointTests(unittest.TestCase):
         self.assertEqual(self.live.latest['fps']['scope'],'display')
         self.assertEqual(self.live.latest['fps.object_ea32485a2d08']['scope'],'process')
 
+    def test_device_normalized_cpu_reaches_public_live_series(self):
+        key='cpu.process_percent_of_device_capacity'
+        for envelope in self.points:
+            metrics=envelope['point']['sample']['metrics']
+            original=metrics.get('cpu.process_percent_of_core')
+            if original is not None:
+                metrics[key]={**original,'value':None if original['value'] is None else original['value']/6,
+                              'scale':'percent_of_device_capacity','source':'fixture.cpuUsage/CPUCount'}
+            self.admission.admit(envelope,self.persist)
+        self.assertEqual(self.live.latest[key]['value'],127.5/6)
+        self.assertEqual(self.live.latest[key]['scope'],'process')
+
+    def test_compact_points_remain_live_without_rolling_raw_references(self):
+        from ios_continuous_points import DERIVED_FILE
+        self.request['continuous'].update(schema_version=2,raw_retention_bytes=32<<20)
+        admission=PointAdmission(self.request,self.points[0]['point']['sample']['target'])
+        for envelope in self.points:
+            point=envelope['point'];point['format']='ios-continuous-point-v2'
+            refs=point['evidence_refs']
+            refs['observations']=refs.pop('native')
+            for ref in refs['observations']:ref['file']='observations.jsonl'
+            for ref in refs['derived']:ref['file']=DERIVED_FILE[point['source']]
+            bad=copy.deepcopy(envelope)
+            bad['point']['evidence_refs']['observations'][0]['file']='raw-window.bin'
+            with self.assertRaises(ValueError):admission.admit(bad,self.persist)
+            self.assertTrue(admission.admit(envelope,self.persist)['durable'])
+            self.assertEqual(self.live.total,envelope['seq']+1)
+
     def test_network_before_durable_identity_is_rejected_without_advancing(self):
         point=copy.deepcopy(self.points[1]);point['seq']=0
         point['point']['sample'].update(index=0,sample_id='EXAMPLE-NOT-A-RUN:0')

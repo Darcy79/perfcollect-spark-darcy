@@ -1,7 +1,7 @@
 {
-  "native/activity_decoder/activity_decoder.c": "747b1715d908ee59768a01e2c6d3421e7673fbd9b938c1bd768ee2bed4348348",
+  "native/activity_decoder/activity_decoder.c": "96d5277064936ff82f1a4be63470220f1bd39ac19f820e795db638c5b0e89516",
   "native/activity_decoder/activity_decoder.h": "29e7acd465b6b612f81f8269bf23d1de493ffe0155e71e8432ded8b5e2b98651",
   "native/activity_decoder_stream/activity_decoder.c": "8398da1e033d5134de84a203a561fedde78117852685e91f6d4ff14aaa81f64f",
-  "native/activity_decoder_continuous/activity_decoder.c": "88558503c135eb94e692dc25dd14269367038def96ee843188e34247ce704896",
-  "native/activity_decoder_continuous/build/activity_decoder.dll": "c56473626a80c53e596d6416c96d63bd903c9468fa3fc0774a19c41e0a53d796"
+  "native/activity_decoder_continuous/activity_decoder.c": "7c4d20670c86558dd7221f2022824835d3d45ea3a4cff941895d036e80a97de3",
+  "native/activity_decoder_continuous/build/activity_decoder.dll": "8732f020086a7e0c2bd38494c99deb60c511659716d1b85b6ddad5ee85caaab7"
 }

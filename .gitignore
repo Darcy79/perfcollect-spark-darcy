@@ -44,6 +44,9 @@ docs-local/
 # AGENTS.md：AI 协作者规约（需留在根目录才能被自动发现，但不公开）
 AGENTS.md
 
+# go-ios diagnostic pairing identity contains private key material.
+selfIdentity.plist
+
 # Native compiler scratch and diagnostic builds. Re-include reviewed runtime DLLs only.
 *.obj
 platforms/*/native/**/build*/

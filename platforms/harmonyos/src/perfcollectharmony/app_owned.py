@@ -98,18 +98,22 @@ def collect_app_owned(adapter,preparation,emit,stop_event=None,*,spool_directory
         elif kind=='probe_end':
             if payload['sample_count']!=count:raise ValueError('probe terminal differs from public ACK count')
             archive=None;archive_failure=None
-            try:archive=owned_spool_archive(path,request.session_id)
-            except (OSError,ValueError,KeyError) as exc:archive_failure=str(exc)
+            if payload.get('local_transport_started') is not False:
+                try:archive=owned_spool_archive(path,request.session_id)
+                except (OSError,ValueError,KeyError) as exc:archive_failure=str(exc)
             status={'stopped':'cancelled','complete':'complete','incomplete':'failed'}[payload['status']]
             if archive_failure:status='failed'
-            reason=payload['failure'] or archive_failure or ('user_stop_owned_drained' if status=='cancelled' else
+            reason=payload['failure'] or archive_failure or (
+                'stop requested before launch' if payload.get('local_transport_started') is False else
+                'user_stop_owned_drained' if status=='cancelled' else
                 'finite_owned_source_ended' if status=='complete' else 'owned transport/control incomplete')
             terminal_result=CaptureResult(status,reason,count,count)
             evidence=deepcopy(payload)
             if evidence.get('transport'):
                 evidence['transport'].pop('stdout_prefix',None);evidence['transport'].pop('stderr_prefix',None)
             send('session_end',{**asdict(terminal_result),'capture_mode':MODE,'capture_route':MODE,
-                'termination_kind':'source_failure' if status=='failed' else 'user_stop' if payload['stop_requested'] else 'source_ended',
+                'termination_kind':{'failed':'source_failure','cancelled':'user_stop','complete':'source_ended'}[status],
+                **({'local_transport_started':False} if payload.get('local_transport_started') is False else {}),
                 'remote_cleanup':payload['remote_cleanup'],'owned_probe':evidence,'spool_archive':archive,
                 'archive_failure':archive_failure,'device_qualification':'probe_required','ordinary_recording':False})
     # Existing stop-before-launch behavior is a complete, zero-point public

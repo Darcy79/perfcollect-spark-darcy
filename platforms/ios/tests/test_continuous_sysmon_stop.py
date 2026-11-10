@@ -18,7 +18,7 @@ from perfcollectios import continuous_capture as capture
 from perfcollectios.continuous_storage import ConfirmedFile
 from perfcollectios.continuous_verify import verify_archive
 from test_activity_stop_tail import guarded_sdk
-from test_continuous_sdk import MultiDvt
+from test_continuous_sdk import MultiDvt,SYSTEM_ATTRS
 from test_continuous_storage import request
 from long_activity_fixture import configuration
 
@@ -85,7 +85,7 @@ class SysmonStopTests(unittest.TestCase):
                         from pymobiledevice3.dtx.ns_types import NSMutableArray
                         self.counter+=1;identifier=self.counter
                         self.dtx._pending_replies[identifier]=asyncio.get_running_loop().create_future()
-                        self.rpc_reply(identifier,NSMutableArray(FIXTURE['attributes'] if method=='sysmonProcessAttributes' else []));return identifier
+                        self.rpc_reply(identifier,NSMutableArray(FIXTURE['attributes'] if method=='sysmonProcessAttributes' else SYSTEM_ATTRS));return identifier
                     if method=='sampleAttributes:forPIDs:':
                         self.counter+=1;identifier=self.counter
                         self.dtx._pending_replies[identifier]=asyncio.get_running_loop().create_future()
@@ -176,7 +176,9 @@ class SysmonStopTests(unittest.TestCase):
         self.assertEqual([p['kind'] for p in report['sysmon_packets']][-4:],['data','plist','plist','plist'])
         from perfcollectios.continuous_codec import decode
         from bpylist2 import archiver
-        raw=decode(report['sysmon_packets'][-4]['decoded_payload']);self.assertEqual(archiver.unarchive(raw),FIXTURE['events'][0]['payload'])
+        raw=decode(report['sysmon_packets'][-4]['decoded_payload'])
+        expected=archiver.archive(FIXTURE['events'][0]['payload'])
+        self.assertEqual(archiver.unarchive(raw),archiver.unarchive(expected))
         controls=[decode(p['decoded_payload']) for p in report['sysmon_packets'][-3:]]
         self.assertEqual(controls,[item['payload'] for item in FIXTURE['events'][1:]])
 

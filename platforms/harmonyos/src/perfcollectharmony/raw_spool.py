@@ -32,10 +32,12 @@ class SpooledCommandResult:
     stop_requested: bool = False
     reason: str | None = None
     remote_cleanup: str = 'unverified'
+    stop_error: str | None = None
 
     @property
     def transport_ok(self):
-        return self.returncode==0 and self.raw_complete and not self.timed_out and not self.quota_exceeded
+        return (self.returncode == 0 and self.raw_complete and not self.timed_out
+                and not self.quota_exceeded and self.stop_error is None)
 
 
 class RawSpool:

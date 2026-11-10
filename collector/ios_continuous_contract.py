@@ -1,4 +1,4 @@
-"""Public request validation for the versioned, not-yet-enabled iOS long session.
+"""Public request validation for full diagnostic and compact iOS recordings.
 
 No device access, capture registration, or implicit storage/throughput promises.
 The iOS implementation consumes the same frozen request contract.
@@ -8,6 +8,9 @@ import math
 import re
 
 PROFILE = 'continuous_metrics_v1'
+MANUAL_END_CONDITION = 'manual_stop'
+MANUAL_READY_FORMAT = 'ios-continuous-ready-v1'
+SIDECAR_POINT_LIMITS = {'temperature': 2160, 'network_state': 2160}
 SAFE_INTEGER = 2**53 - 1
 SOURCES = ('app_frames', 'sysmon', 'network', 'graphics')
 PHASES = ('startup_timeout_s', 'stop_grace_s', 'derive_grace_s',
@@ -37,23 +40,51 @@ def validate_request(request):
     if request['profile'] != PROFILE:
         raise ValueError('unsupported continuous profile')
     config = request['continuous']
-    _fields(config, ('schema_version', 'run_id', 'mode', 'duration_s', *PHASES,
-                     'storage', 'limits', 'freshness', 'sources'), 'continuous')
-    if type(config['schema_version']) is not int or config['schema_version'] != 1:
+    version = config.get('schema_version') if type(config) is dict else None
+    if type(version) is not int or version not in (1, 2):
         raise ValueError('unsupported continuous schema')
+    extra = ('raw_retention_bytes',) if version == 2 else ()
+    manual = 'stop_policy' in config
+    if manual:
+        extra += ('stop_policy', 'end_condition', 'progress_timeout_s')
+    if 'frame_source' in config:
+        if config['frame_source'] != 'coreprofile_system_graphics' or config.get('mode')!='capture':
+            raise ValueError('unsupported frame source')
+        extra += ('frame_source',)
+    if version == 2 and 'delivery_encoding' in config:
+        extra += ('delivery_encoding',)
+        if config['delivery_encoding'] != 'projection_ref_v1':
+            raise ValueError('unsupported delivery encoding')
+    _fields(config, ('schema_version', 'run_id', 'mode', 'duration_s', *PHASES,
+                     'storage', 'limits', 'freshness', 'sources', *extra), 'continuous')
+    if version == 2:
+        retained = config['raw_retention_bytes']
+        if type(retained) is not int or retained not in (4 << 20, 16 << 20, 32 << 20):
+            raise ValueError('invalid raw retention budget')
+        if config['mode'] != 'capture':
+            raise ValueError('compact recording requires capture mode')
     run_id = config['run_id']
     if (not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}', run_id)
             or '..' in run_id):
         raise ValueError('invalid run_id')
     if config['mode'] not in ('capture', 'receive_diagnostic'):
         raise ValueError('invalid capture mode')
-    for name in ('duration_s', *PHASES):
+    if manual:
+        if (config['stop_policy'] != 'manual' or config['end_condition'] != MANUAL_END_CONDITION
+                or config['duration_s'] is not None or config['mode'] != 'capture'):
+            raise ValueError('Manual capture requires manual_stop and null duration_s')
+        _integer(config['progress_timeout_s'], 'progress_timeout_s')
+    else:
+        _integer(config['duration_s'], 'duration_s')
+    for name in PHASES:
         _integer(config[name], name)
     for section, fields in (('storage', STORAGE), ('limits', LIMITS)):
         _fields(config[section], fields, section)
         for name in fields:
             _integer(config[section][name], section + '.' + name)
     storage, limits = config['storage'], config['limits']
+    if version == 2 and config['raw_retention_bytes'] > storage['max_data_bytes']:
+        raise ValueError('raw retention exceeds DATA budget')
     if storage['max_data_bytes'] + storage['finalization_reserve_bytes'] >= storage['max_archive_bytes']:
         raise ValueError('archive must also budget derived evidence and finalization')
     if storage['segment_max_data_bytes'] > storage['max_data_bytes']:
@@ -90,8 +121,11 @@ def validate_request(request):
             raise ValueError(source + ': enabled/required must be boolean')
         if policy['required'] and not policy['enabled']:
             raise ValueError(source + ': required source is disabled')
-        if source in ('app_frames', 'sysmon') and not (policy['enabled'] and policy['required']):
+        required_source = source == 'sysmon' or (source == 'app_frames' and config.get('frame_source') != 'coreprofile_system_graphics')
+        if required_source and not (policy['enabled'] and policy['required']):
             raise ValueError(source + ': required for the multi-metric long session')
+        if source == 'app_frames' and not policy['enabled']:
+            raise ValueError('frame source must be enabled')
         if source == 'app_frames':
             if policy['interval_ms'] is not None:
                 raise ValueError('app_frames is event-driven')
@@ -99,13 +133,26 @@ def validate_request(request):
             _integer(policy['interval_ms'], source + '.interval_ms')
             if policy['interval_ms'] > 60_000:
                 raise ValueError(source + ': interval exceeds one minute')
-    parent = config['duration_s'] + sum(config[name] for name in PHASES)
+    if manual and not 3 * config['sources']['sysmon']['interval_ms'] <= 1000 * config['progress_timeout_s'] <= 120_000:
+        raise ValueError('Manual progress timeout must cover three Sysmon intervals and be at most 120 seconds')
+    parent = (0 if manual else config['duration_s']) + sum(config[name] for name in PHASES)
     if parent > SAFE_INTEGER:
         raise ValueError('parent deadline exceeds JSON-safe range')
     return deepcopy(request)
 
 
-def parent_deadline_seconds(request):
-    """Whole capture-worker deadline, not the separate target-preparation phase."""
+def public_event_ceiling(request):
+    """Bound the receiver's event sequence, including optional diagnostic sidecars."""
     config = validate_request(request)['continuous']
+    # The formal worker uses 2s temperature sampling (2160 points) and up to
+    # 2160 network-state points. Preserve the timed report's existing envelope.
+    sidecar_events = sum(SIDECAR_POINT_LIMITS.values()) if config.get('stop_policy') == 'manual' else 0
+    return config['limits']['max_points'] + 128 + sidecar_events
+
+
+def parent_deadline_seconds(request):
+    """Timed capture deadline, or None for a manual capture with phased watchdogs."""
+    config = validate_request(request)['continuous']
+    if config.get('stop_policy') == 'manual':
+        return None
     return config['duration_s'] + sum(config[name] for name in PHASES)

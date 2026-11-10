@@ -5,12 +5,14 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'));sys.path.insert(0,str(ROOT))
 from perfcollectharmony.hdc import spooled_runner,build_owned_n60_wrapper,build_owned_stop_command
+from perfcollectharmony.hdc import _available_pipe_bytes
 from perfcollectharmony.owned_probe import ControlEvidence,execute_owned_probe,ProbeSinkError
 from perfcollectharmony.raw_spool import RawSpool,SpoolQuotaExceeded
 from tools.probe_owned_n60 import synthetic_inputs,synthetic_transport
@@ -46,7 +48,7 @@ class OwnedN60Tests(unittest.TestCase):
             self.assertEqual([],actions);self.assertFalse((Path(directory)/'stop').exists())
             self.assertEqual(('incomplete',35,'unverified'),(result['status'],result['sample_count'],result['remote_cleanup']))
             self.assertIn('stop refused',result['failure'])
-            manifest=json.loads((Path(directory)/'raw/manifest.json').read_text())
+            manifest=json.loads((Path(directory)/'raw/manifest.json').read_text(encoding='utf-8'))
             self.assertTrue(manifest['local_process_reaped'])
 
     def test_finite_60_natural_end_is_distinct_from_active_stop(self):
@@ -119,6 +121,26 @@ class RawSpoolTests(unittest.TestCase):
             self.assertEqual(observed,result.persisted_output_bytes);self.assertLessEqual(len(result.stdout_prefix),65536)
             self.assertFalse(hasattr(result,'stdout'));self.assertFalse(hasattr(result,'output_complete'))
             self.assertEqual(hashlib.sha256(b'x'*observed).hexdigest(),result.persisted_stdout_sha256)
+
+    def test_slow_ack_does_not_cut_off_readable_pipe_after_child_exits(self):
+        payload = b'a' * 240
+        chunks = []
+        def read_limit(pipe):
+            return min(_available_pipe_bytes(pipe), 16)
+        def slow_ack(stream, data, stamp):
+            chunks.append(data)
+            time.sleep(.06)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'raw'
+            with patch('perfcollectharmony.hdc._available_pipe_bytes', side_effect=read_limit):
+                result = spooled_runner(
+                    (sys.executable, '-c', 'import os; os.write(1,b"a"*240)'),
+                    5, path, on_chunk=slow_ack)
+            self.assertTrue(result.transport_ok)
+            self.assertTrue(result.local_process_reaped)
+            self.assertEqual(payload, b''.join(chunks))
+            self.assertEqual(payload, (path / 'raw.bin').read_bytes())
 
     def test_quota_marks_incomplete_and_never_offers_unpersisted_chunk(self):
         with tempfile.TemporaryDirectory() as directory:

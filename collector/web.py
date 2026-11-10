@@ -135,15 +135,17 @@ class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
 
 def open_browser_when_ready(port, path="/", timeout=5.0, opener=None):
     """后台等待本地 HTTP 服务实际响应后，再打开对应页面。"""
-    page_url = f"http://localhost:{port}{path}"
+    page_url = f"http://127.0.0.1:{port}{path}"
     health_url = f"http://127.0.0.1:{port}/api/status"
     opener = opener or webbrowser.open
 
     def _wait_and_open():
+        print("[+] 正在检查本地看板连接…", flush=True)
+        local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.monotonic() + max(0.1, float(timeout))
         while time.monotonic() < deadline:
             try:
-                with urllib.request.urlopen(health_url, timeout=0.25) as response:
+                with local_http.open(health_url, timeout=0.25) as response:
                     if response.status == 200:
                         break
             except (OSError, urllib.error.URLError):
@@ -151,9 +153,11 @@ def open_browser_when_ready(port, path="/", timeout=5.0, opener=None):
         else:
             print(f"[!] 看板服务就绪检查超时，仍尝试打开: {page_url}", flush=True)
         try:
-            opener(page_url)
+            print(f"[+] 请求默认浏览器打开：{page_url}", flush=True)
+            if opener(page_url) is False:
+                print(f"[!] 浏览器未确认打开看板，请手动访问：{page_url}", flush=True)
         except Exception as exc:
-            print(f"[!] 无法自动打开浏览器: {exc}", flush=True)
+            print(f"[!] 无法自动打开浏览器: {exc}；请手动访问：{page_url}", flush=True)
 
     thread = threading.Thread(
         target=_wait_and_open, daemon=True, name="open-browser")
@@ -229,6 +233,7 @@ class WebServer:
                        "outdir": os.path.abspath(output_dir)}
         self.platform_apps = None
         self.preparation = None     # persistent pre-capture workspace (optional)
+        self._preparation_page_seen = False
         self.device_context = None
         self._abort_device_tasks = lambda: None
         self.switch_cb = switch_cb  # 采集器注入的热切换回调 apply_target(package, pattern)
@@ -378,7 +383,9 @@ class WebServer:
             if capture_route is not None and (capture_route != 'finite_stream_probe' or self.status.get('supports_stream_probe') is not True):
                 return False, '当前后端不支持此逐样本验证入口。'
             if hosted_scene is not None:
-                if self.status.get('supports_hosted_scene') is not True or self.status.get('capture_format') != 'perfcollect-platform-v1':
+                if (self.status.get('capture_format') != 'perfcollect-platform-v1' or
+                        (self.status.get('supports_hosted_scene') is not True and not
+                         (selection_id is not None and self.status.get('supports_selected_process_scene') is True))):
                     return False, '当前采集入口不支持宿主场景绑定。'
                 if not isinstance(hosted_scene, str) or not hosted_scene.strip() or len(hosted_scene.encode('utf-8')) > 256 or any(ord(c) < 32 for c in hosted_scene):
                     return False, '请填写小程序场景备注（最多256字节，不含控制字符）。'
@@ -395,6 +402,9 @@ class WebServer:
             selected, error = strategy.select(context, pid)
         if error:
             return False, error
+        if (hosted_scene is not None and self.status.get('supports_hosted_scene') is not True
+                and selected.get('selected_process') is None):
+            return False, '场景备注需要有效的候选进程选择。'
         with self._lock:
             current_generation, current_context = self._target_snapshot()
             if current_generation != generation or current_context != context:
@@ -581,7 +591,8 @@ class WebServer:
                         status['platform_series'] = [
                             {'time': p['time'], 'values': {k: p['values'].get(k) for k in selected
                                 if p.get('observation_mode') != 'metric_update' or k in p['values']},
-                             **{k:p[k] for k in ('observation_mode','observation_source') if k in p}}
+                             **{k:p[k] for k in ('observation_mode','observation_source') if k in p},
+                             **({'weights':{k:v for k,v in p['weights'].items() if k in selected}} if 'weights' in p else {})}
                             for p in status.get('platform_series', [])]
                         status['platform_series_metric'] = key
                         status['platform_series_metrics'] = selected
@@ -598,6 +609,11 @@ class WebServer:
                 elif path == "/api/preparation":
                     payload = server.preparation.snapshot() if server.preparation else {"available": False}
                     self._send(200, json.dumps(payload, ensure_ascii=False))
+                    with server._lock:
+                        first_request = not server._preparation_page_seen
+                        server._preparation_page_seen = True
+                    if first_request:
+                        print("[+] 准备页已连接工作台。", flush=True)
                 elif path == "/api/device-apps":
                     # 列出手机已装第三方应用（测 APK 时下拉直接点选，无需敲命令）
                     # ?force=1 绕过 60s 包列表缓存强制重新扫描（刷新按钮用）
@@ -628,20 +644,25 @@ class WebServer:
                 elif path == "/api/report":
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
-                    self._send_json_api(lambda: self._load_report(name))
-                elif path == "/api/platform-html":
+                    self._send_json_api(lambda: self._load_report(name, chart_view=(qs.get('view') or [''])[0]=='charts'))
+                elif path == "/api/report-evidence":
+                    qs = parse_qs(parsed.query)
+                    rows = self._load_report((qs.get('name') or [''])[0])
+                    result = rows[0].get('evidence_status', {}) if isinstance(rows, list) and rows else rows
+                    self._send(200, json.dumps(result, ensure_ascii=False))
+                elif path in ("/api/platform-html", "/api/platform-csv"):
                     qs = parse_qs(parsed.query)
                     rows = self._load_report((qs.get('name') or [''])[0])
                     if not isinstance(rows, list):
                         self._send(400, json.dumps(rows, ensure_ascii=False))
                     else:
-                        from platform_export import render_platform_html
+                        from platform_export import render_platform_html, render_platform_csv
                         try:
-                            html = render_platform_html(rows)
+                            html = render_platform_csv(rows) if path.endswith('-csv') else render_platform_html(rows)
                         except ValueError as error:
                             self._send(400, json.dumps({'error': str(error)}, ensure_ascii=False))
                         else:
-                            self._send(200, html, 'text/html; charset=utf-8')
+                            self._send(200, html, 'text/csv; charset=utf-8' if path.endswith('-csv') else 'text/html; charset=utf-8')
                 elif path == "/api/sample-detail":
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
@@ -987,6 +1008,13 @@ class WebServer:
                 # 清理已不存在文件的缓存 + 重算行数：全程持 _runs_lock（2026-08-24），
                 # 并发 /api/runs 请求不再交叉修改 _runs_lines（此前读改写交叉可能触发
                 # "dictionary changed size during iteration" → 线程崩溃 → 连接重置）
+                with server._lock:
+                    live = server.status
+                    active_name = live.get("report_name") if live.get("running") or live.get("phase") == "saving" else None
+                    live_name = live.get("report_name") if (live.get("running") and
+                        live.get("capture_format") == "perfcollect-platform-v1") else None
+                    live_points = live.get("platform_samples", 0)
+                    live_platform = live.get("platform")
                 with server._runs_lock:
                     alive = {rel for rel, _, _ in files}
                     for rel in [r for r in server._runs_lines if r not in alive]:
@@ -994,6 +1022,8 @@ class WebServer:
                     # 只对 (mtime,size) 变化的文件重算行数；顺带读首行判断是否 meta 行
                     # （v41 起 jsonl 首行是 {"event":"meta","cores":N}，不参与采样点计数）
                     for rel, mtime_ns, size in files:
+                        if rel == live_name:
+                            continue
                         entry = server._runs_lines.get(rel)
                         if entry and len(entry) >= 4 and entry[0] == mtime_ns and entry[1] == size:
                             continue
@@ -1020,24 +1050,17 @@ class WebServer:
                                     except Exception:
                                         pass
                                 if report_format == "perfcollect-platform-v1":
-                                    n = 1
-                                    from platform_capture import read_events
-                                    try:
-                                        for record in read_events(fp):
-                                            if record.get("event") == "sample_batch":
-                                                n += len(record.get("payload", {}).get("samples", []))
-                                    except (ValueError, TypeError):
-                                        pass  # 保留损坏报告入口；详情读取明确报错。
+                                    from platform_capture import history_sample_count
+                                    n = 1 + history_sample_count(fp, head.get("session_id"))
                                 else:
                                     n += sum(1 for _ in f)
                         except Exception:
                             continue
-                        try:
-                            st = os.stat(fp)
-                            server._runs_lines[rel] = (st.st_mtime_ns, st.st_size, n, has_meta, platform, report_format)
-                        except Exception:
-                            server._runs_lines[rel] = (mtime_ns, size, n, has_meta, platform, report_format)
+                        server._runs_lines[rel] = (mtime_ns, size, n, has_meta, platform, report_format)
                     counts = {rel: server._runs_lines.get(rel) for rel, _, _ in files}
+                    if live_name:
+                        # An in-flight count can lag the latest fsync. Never reuse it as the final count.
+                        counts[live_name] = (None, None, live_points, False, live_platform, "perfcollect-platform-v1")
                 # 组响应（用锁外快照，remark 读取等文件 IO 不持锁）
                 out = []
                 for rel, mtime_ns, size in files:
@@ -1063,6 +1086,7 @@ class WebServer:
                         remark = directory[:-(len(run_id) + 1)]
                     out.append({
                         "name": rel,
+                        "is_recording": rel == active_name,
                         "platform": entry[4] if len(entry) > 4 else "unknown",
                         "format": entry[5] if len(entry) > 5 else None,
                         "size_kb": round(size / 1024, 1),
@@ -1249,7 +1273,7 @@ class WebServer:
                     return
                 self._send(200, html_text, "text/html; charset=utf-8")
 
-            def _load_report(self, name):
+            def _load_report(self, name, chart_view=False):
                 # 允许子目录路径，但做防穿越校验：规范化后必须仍在 output 目录内
                 if (not name or not name.endswith(".jsonl")
                         or _is_report_sidecar(name)):
@@ -1266,6 +1290,13 @@ class WebServer:
                     st = os.stat(fp)
                 except Exception:
                     return {"error": "no such file"}
+                if chart_view:
+                    # Plotting does not wait for multi-file physical evidence verification.
+                    try:
+                        from platform_capture import read_report_rows
+                        return read_report_rows(fp, verify_evidence=False)
+                    except Exception as error:
+                        return {"error": str(error)}
                 # 按 (mtime_ns, size) 缓存解析结果（2026-08-21）：历史 jsonl 不可变，
                 # 反复点开同一报告不再全文读 + JSON 解析（1MB jsonl ~50ms → 0）。
                 # 缓存读写在 _report_lock 内（2026-08-24）：ThreadingHTTPServer 并发时

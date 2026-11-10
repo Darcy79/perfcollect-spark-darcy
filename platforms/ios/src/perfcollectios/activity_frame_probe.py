@@ -417,7 +417,10 @@ class _Parser:
         return rows
 
 
-def _make_sdk_session(dvt, limits, *, python_parser=True):
+def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None, backpressure_snapshot=None):
+    gate_wait_s=limits.queue_wait_s if read_gate_wait_s is None else read_gate_wait_s
+    if type(gate_wait_s) not in (int,float) or not 0<gate_wait_s<=5:
+        raise ValueError("Read gate wait must be finite and within five seconds")
     from pymobiledevice3.dtx import DTXQueue
     from pymobiledevice3.services.dvt.instruments.activity_trace_tap import ActivityTraceTap
 
@@ -497,6 +500,7 @@ def _make_sdk_session(dvt, limits, *, python_parser=True):
             self.source_error = None
             self.connection = None
             self.source_waits = 0
+            self.read_gate_wait_s=gate_wait_s
             self.closed = False
             self.closing = False
             self.supports_stop_tail = True
@@ -578,13 +582,22 @@ def _make_sdk_session(dvt, limits, *, python_parser=True):
                 channel = self.service._channel
                 if code == channel.code:
                     if channel._closed and fragment.conversation_index==0:
-                        self.observe_source_error(ProbeError('source_post_cancel_message','Owned-channel message after local cancellation',stage='source_close'))
-                    deadline = time.monotonic() + limits.queue_wait_s
+                        exc=ProbeError('source_post_cancel_message','Owned-channel message after local cancellation',stage='source_close')
+                        self.observe_source_error(exc)
+                        raise exc
+                    gate_started=time.perf_counter_ns()
+                    deadline = gate_started+int(gate_wait_s*1_000_000_000)
                     if channel._queue.full():self.source_waits += 1
                     while channel._queue.full() and not channel._closed:
-                        if time.monotonic() >= deadline:
+                        if time.perf_counter_ns() >= deadline:
                             exc = ProbeError('source_backpressure_timeout', 'Tap channel stayed full at bounded read gate', stage='dtx_read_pump')
                             self.observe_source_error(exc)
+                            detail={'wait_limit_s':gate_wait_s,'wait_elapsed_ns':time.perf_counter_ns()-gate_started,
+                                'gate_started_host_perf_ns':gate_started}
+                            if backpressure_snapshot is not None:
+                                try:detail['pipeline']=backpressure_snapshot()
+                                except Exception as diagnostic_error:detail['diagnostic_error']=type(diagnostic_error).__name__
+                            self.source_error['backpressure_diagnostic']=detail
                             raise exc
                         await asyncio.sleep(.001)
                 try:

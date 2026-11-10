@@ -34,6 +34,16 @@ class TestAnnotationStore(unittest.TestCase):
         self.assertTrue(self.store.delete(self.name, item["id"]))
         self.assertEqual(self.store.load(self.name), [])
 
+    def test_platform_labels_start_at_plot_origin_and_preserve_old_boundaries(self):
+        with open(self.report, "w", encoding="utf-8") as stream:
+            stream.write('{"format":"perfcollect-platform-v1"}\n')
+        _, first = self.store.pin(self.name, 101000)
+        _, later = self.store.pin(self.name, 120000)
+        self.assertEqual((later[0]["start_ms"], later[0]["end_ms"]), (0, 101000))
+        self.assertEqual(later[0], first[0])
+        self.assertEqual((later[1]["start_ms"], later[1]["end_ms"]), (101000, 120000))
+        self.assertEqual(self.store.load(self.name), later)
+
     def test_one_click_pin_rotates_color_closes_previous_and_renames(self):
         first, items = self.store.pin(self.name, 1000)
         self.assertEqual(items[0]["text"], "Label1")

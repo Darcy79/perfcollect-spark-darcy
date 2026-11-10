@@ -64,6 +64,15 @@ class OwnedArchiveTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_chart_read_skips_expensive_verification_without_claiming_verified(self):
+        from unittest.mock import patch
+        from platform_capture import read_report_rows
+        with patch('platform_evidence.evidence_status', side_effect=AssertionError('must not verify')):
+            rows=read_report_rows(self.report, verify_evidence=False)
+        self.assertTrue(rows[0]['evidence_status']['verification_pending'])
+        self.assertFalse(rows[0]['evidence_status']['complete'])
+        self.assertEqual(rows[1:],self.rows[1:])
+
     def test_portable_three_files_and_changed_reference(self):
         import shutil
         self.assertEqual(len(archive_files(self.report,self.rows)),3)

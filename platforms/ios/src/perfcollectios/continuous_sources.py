@@ -6,20 +6,24 @@ from .app_sync_diagnostic import BorrowedDvt
 
 
 class TapSource:
-    def __init__(self,dvt,source,interval_ms=None):
+    def __init__(self,dvt,source,interval_ms=None,*,read_gate_wait_s=None,backpressure_snapshot=None):
+        self.read_gate_wait_s=read_gate_wait_s;self.backpressure_snapshot=backpressure_snapshot
         self.dvt=dvt;self.source=source;self.interval_ms=interval_ms;self.session=None;self.process_attrs=[];self.schema=None
     async def start(self):
-        self.session=probe._make_sdk_session(BorrowedDvt(self.dvt),probe.Limits(),python_parser=False)
+        self.session=probe._make_sdk_session(BorrowedDvt(self.dvt),probe.Limits(),python_parser=False,
+            read_gate_wait_s=self.read_gate_wait_s,backpressure_snapshot=self.backpressure_snapshot)
         if self.source=='sysmon':
             # Control-channel cancellation does not fence a one-way stop on
             # this source channel. Obtain the source's own correlated reply.
             self.session.require_stop_reply=True
             from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
             self.session.tap=await Sysmontap.create(BorrowedDvt(self.dvt),self.interval_ms)
-            self.session.tap._config={**self.session.tap._config,'ur':self.interval_ms}
+            # Keep the device's discovered schema in wire order for either archive format.
+            self.session.tap._config['ur']=self.interval_ms
             self.process_attrs=list(self.session.tap._config['procAttrs'])
             if not {'pid','physFootprint'}<=set(self.process_attrs):raise ValueError('Required Sysmon fields unavailable')
-        self.schema={'tap_config':self.session.tap._config,'process_attributes':self.process_attrs}
+        self.schema={'tap_config':self.session.tap._config,'process_attributes':self.process_attrs,
+            'read_gate_wait_s':self.session.read_gate_wait_s,'read_gate_clock':'host.perf_counter'}
         await self.session.prepare()
         queue=self.session.service.messages;put=queue.put
         async def stamped_put(item):

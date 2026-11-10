@@ -25,25 +25,23 @@ cd perfcollect-spark-darcy
 cd collector && uv run --no-project python main.py --web
 ```
 
+> 仓库为**私有**：`clone` 需要维护者授权访问；没有授权就直接找维护者要分发包 zip。
+
 > ⚠️ **本项目已取消 exe / 安装包分发（v72 起）**，统一走 zip：源码解压即用、内容可审计、
 > 不会被 SmartScreen 拦、无安装残留与卸载问题，也免去 PyInstaller / Inno Setup 的构建与签名麻烦。
 > 生成分发包：项目根目录双击 `make_zip.bat`（或 `python tools/make_zip.py`），输出在 `share/`。
-> 历史上 GitHub Actions 曾按 `perfdog.spec` 打包 exe 并发 Release，相关的 `packaging/`、`perfdog.spec`、
-> `.github/workflows/build.yml` 已全部移除；CI 现在只跑测试（`.github/workflows/tests.yml`）。
-> 该时期的 Release（`PerfDog-CN v1.0.0`，2026-08-21 发布）已清理，仅保留 tag `v1.0.0` 作为历史锚点，
-> 所以本仓库 Releases 页为空——这是**有意为之**，不是漏发。
+> **分发包不走 GitHub**：仓库为私有，暂不对外发布 Release、也不提供网页下载。
+> 要包就找维护者直接拿 `perfcollect-cn-<版本>-<日期>.zip`。
 
 ## iOS公共工作台启动（源码环境）
 
-公共启动器 `start_perfcollect.bat` 支持仓内 `platforms/ios/.venv-ios`和显式的 `PERFCOLLECT_IOS_SOURCE` / `PERFCOLLECT_IOS_PYTHON` 配置时，会使用 iOS 专用环境启动同一公共工作台，并在选择 iOS 后校验环境；没有配置时沿用原uv环境。显式配置错误或专用环境校验失败时停止，不自动安装依赖。启动前关闭旧工作台，避免仍访问旧端口。仅检查环境可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/start_ios_workspace.ps1 -CheckOnly`，不会查询手机。环境通过不代表iOS真机或微信小程序采集已通过。
+持续多指标采集通过 CoreProfile 系统图形事件计算 FPS、Jank、BigJank、Stutter，普通 App 和微信小游戏共用。选择微信即可直接开始，手机保持小游戏在前台；不需选择进程或小游戏场景。CPU、内存和进程网络归应用主进程。四项帧指标不声明小游戏独占或实际呈现归属，不输出 P95。Sysmon 提供 CPU、物理占用等内存指标，Graphics 提供设备 GPU，Networking 提供进程网络计数；速率按同一进程的字节差除以实际间隔计算，起始点、计数回退和长缺口不计算速率。Jank/BigJank 汇总求和，FPS/Stutter 按设备窗口时长加权，Stutter 图表显示百分比、原始导出保留比值。旧 Activity 进程图形对象报告兼容读取。历史图表先读取报告，完整原始证据可点击“校验原始证据”单独检查，导出仍执行原有校验。设备实际返回的运行内存以 GiB 展示；iOS 未返回容量时可按精确硬件型号匹配公开规格，显示 GB（型号标称），不会写入实测容量字段。规格表仅收录有来源的型号，未知型号不推测；当前容量来源为 [iFixit 拆解](https://www.ifixit.com/News/100693/more-modular-than-ever-before-iphone-16-pro-and-pro-max-teardown)。
 
-正式启动器的iOS环境入口默认选择 `sdk_standard_paced_stream`，在公共准备页显示采集方案与范围。CPU/内存/磁盘方案保持同一采集连接，最多120个观测点或60秒，预检另计；每点到达后保存并显示，可提前停止。整屏FPS方案 `sdk_graphics_controlled` 使用独立Graphics连接，窗口约10秒，最多12个观测点；不同时采集CPU/内存，不声明FPS属于选中应用或微信小程序。首窗预热可缺数，有效0保留；未知单位GPU候选只留诊断。
+公共启动器优先使用显式指定的 `PERFCOLLECT_IOS_PYTHON`。使用默认源码时，也支持已准备的用户级环境 `%LOCALAPPDATA%\PerfCollect\runtimes\ios-py312`，其 `ready.sha256` 保存已安装且验证通过的依赖锁文件 SHA-256。没有该标记时使用仓内 `platforms/ios/.venv-ios`。指定 `PERFCOLLECT_IOS_SOURCE` 可切换后端源码。没有配置或准备 iOS 环境时，公共启动器使用 uv。工作台和采集 worker 使用同一解释器。
 
-高级诊断可向 `tools/start_ios_workspace.ps1` 显式传入 `-CaptureProfile minimal` 或 `-CaptureProfile sdk_standard_paced_bounded`；直接运行Python不经过该入口时仍应显式选择模式。显式短测配置保留3点/15秒。原始解码证据与清单随会话保存，下载原始ZIP时联合归档；移动报告应保留同目录的 `.evidence.json` 和 `stream-*.native.jsonl` 文件。上述模式的持续真机行为、频率和准确性不由离线回归保证。
+正式启动器默认使用手动停止模式，公共准备页选择应用后开始，在采集页点击停止并保存；设备断连、来源超时或达到存储保护上限时会结束并记录原因。指标范围与算法可在图卡“？”中查看。选择 iOS 后校验环境。单独执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/start_ios_workspace.ps1 -CheckOnly` 可核对解释器和静态依赖，无需连接手机。
 
-公共准备页另提供「CPU、内存、磁盘与全屏FPS（30秒实验）」合并方案：同一个worker及DVT父连接，两来源分别逐点交付，最多96个观测事件。横轴为本机观测时间，不代表设备时钟已对齐；FPS保持整屏范围。GPU仅保留原文，网络不在该方案中。该合并方案的真机状态独立于两条单源方案。
-
-「CPU、内存、FPS与进程网络（15秒实验）」方案显式开启网络源，保留同一父连接，最多72个独立观测事件。网络只展示目标进程累计收发bytes，包含合法0和重置后的原值，不解释为bytes/s；原30秒方案仍不启用网络。网络来源的真实设备权限与返回语义由当次验证确定。
+iOS 持续多指标录制默认逐点保存观测摘要、目标身份、指标、原生时间窗及确认记录。四个来源默认共用最多 4 MiB 的原文窗口，正常收尾时写入本机归档；进程被强制终止时可能没有这个窗口。交付记录引用已持久化的指标投影，避免重复保存完整点；历史读取兼容旧版完整点记录。历史曲线不依赖已淘汰的原文。需要完整原文诊断时，在启动公共工作台前将环境变量 `PERFCOLLECT_IOS_RECORDING_MODE` 设为 `diagnostic`；取消该变量即可恢复常规录制。此开关不改变采样频率。
 
 ## 鸿蒙小程序专项诊断（源码环境）
 

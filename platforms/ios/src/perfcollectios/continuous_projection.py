@@ -7,7 +7,8 @@ from .continuous_codec import decode,encode,packed,validate_native
 from .continuous_native import ContinuousDecoder
 from .continuous_storage import DERIVED
 from . import native_activity_decoder as native,frame_presented_stats as stats,activity_frame_probe as probe
-from .stream_cpu import cpu_observation,cpu_metric
+from .stream_cpu import CpuCounterContinuity,cpu_observation,cpu_metric
+from .projection import sysmon_cpu_count_field
 from .stream_process_fields import process_observation,process_metrics
 from .graphics_source import graphics_observation
 from .graphics_gpu import utilization_metrics
@@ -24,7 +25,7 @@ def gauge(value,unit,source,*,scope='process',statistic='gauge',reason=None):
 
 class Binding:
     def __init__(self,target):
-        self.target=dict(target);self.native_instance=None;self.identity_gate=None;self.sysmon_observed=False;self.last_process_observed=None
+        self.target=dict(target);self.native_instance=None;self.identity_gate=None;self.sysmon_observed=False;self.last_process_observed=None;self.sysmon_missing_since=None
     def update(self,decoded,source,seq):
         if type(decoded.get('pid')) is not int or decoded['pid']!=self.target['process_id']:raise ValueError('Sysmon PID changed')
         instance={k:decoded[k] for k in ('uniqueID','startAbsTime') if type(decoded.get(k)) is int and decoded[k]>=0}
@@ -40,12 +41,15 @@ class Binding:
 
 
 class Projector:
-    def __init__(self,source,binding,*,process_attrs=(),overhead=None,meter=None,synthetic=False,on_projection=None):
+    def __init__(self,source,binding,*,process_attrs=(),overhead=None,meter=None,synthetic=False,on_projection=None,activity=True):
         self.source=source;self.binding=binding;self.attrs=list(process_attrs);self.overhead=overhead
         self.on_projection=on_projection;self.meter=meter;self.synthetic=synthetic;self.first=True;self.previous_network={};self.frame=None;self.current=None;self.oldest_pending=None
         self.source_unavailable=None;self.network_replies=0;self.network_empty_replies=0
-        if source.source=='app_frames':self.frame=Frames(self)
-    def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None):
+        self.sysmon_cpu_context=None
+        self.cpu_counter=CpuCounterContinuity() if source.source=='sysmon' else None
+        self.sysmon_missing_count=0;self.sysmon_missing_since=None
+        if source.source=='app_frames' and activity:self.frame=Frames(self)
+    def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None,prior_observation_ref=None):
         source=self.source;seq=entry['source_seq'];target=dict(self.binding.target)
         if source.source=='graphics':target.update(process_id=None,process_instance=None,attribution={'scope':'device_and_display','selected_app_context_only':True})
         sample={'sample_id':'unassigned','index':-1,'target':target,'observation_mode':'metric_update',
@@ -56,9 +60,12 @@ class Projector:
         if self.synthetic:
             sample['metrics']={key:{**value,'native_source':value['source'],'source':'synthetic_fixture',
                 'semantic_status':'synthetic_only'} for key,value in metrics.items()}
-        refs={'native':[entry['native_ref']],'derived':[derived_ref] if derived_ref else [entry['native_ref']]}
+        observation_refs=[entry['native_ref']]
+        if prior_observation_ref is not None:observation_refs.append(prior_observation_ref)
+        observation_key='observations' if source.archive.config.get('schema_version',1)==2 else 'native'
+        refs={observation_key:observation_refs,'derived':[derived_ref] if derived_ref else [entry['native_ref']]}
         if source.source=='network':refs['identity_gate']=self.binding.identity_gate
-        value={'format':'ios-continuous-point-v1','run_id':source.archive.config['run_id'],'source':source.source,
+        value={'format':'ios-continuous-point-v2' if source.archive.config.get('schema_version',1)==2 else 'ios-continuous-point-v1','run_id':source.archive.config['run_id'],'source':source.source,
             'source_seq':seq,'sample':sample,'evidence_refs':refs}
         source.append_derived('projections.jsonl',value,seq);source.observations+=1
         if self.on_projection is not None:self.on_projection()
@@ -67,10 +74,16 @@ class Projector:
         self.current=entry;self.oldest_pending=entry['observed_host_perf_ns']
         if self.source.source=='app_frames':
             if entry['kind']=='data':self.frame.feed(entry['_payload'],entry)
-            else:self.frame.collector.mapping_notice(probe._time_mapping_from_decoded(decode(entry['decoded_payload'])),entry['source_seq'])
+            else:
+                packet=entry['_direct_decoded'] if '_direct_decoded' in entry else decode(entry['decoded_payload'])
+                self.frame.mapping_notice(probe._time_mapping_from_decoded(packet),entry['source_seq'],entry)
             self.frame.flush_events()
         else:
-            stored=json.loads(entry['_payload']);packet=decode(stored['decoded_payload'])
+            if '_direct_packet' in entry:
+                packet=entry['_direct_decoded'] if '_direct_decoded' in entry else entry['_direct_packet']
+                stored={'kind':entry['kind']}
+            else:
+                stored=json.loads(entry['_payload']);packet=decode(stored['decoded_payload'])
             if self.source.source=='sysmon':
                 # New raw evidence preserves original DATA, while historical
                 # tagged decoded snapshots remain readable.
@@ -91,6 +104,9 @@ class Projector:
                     for identity,digest in self.frame.descriptors.items()]}
         else:
             self.source.continuity={'warmup_finished':not self.first,'network_counter_baselines':dict(self.previous_network)}
+            if self.source.source=='sysmon':self.source.continuity.update(
+                consecutive_missing_snapshots=self.sysmon_missing_count,missing_since_host_perf_ns=self.sysmon_missing_since,
+                missing_snapshot_limit=3,missing_duration_limit_ns=5_000_000_000)
             if self.source.source=='network':self.source.continuity.update(network_replies=self.network_replies,
                 consecutive_empty_replies=self.network_empty_replies,source_unavailable=self.source_unavailable,
                 first_reply_quarantine_limit=1,consecutive_empty_reply_limit=3)
@@ -102,23 +118,94 @@ class Projector:
             if self.overhead and ('Processes' in row or 'SystemCPUUsage' in row):
                 diagnostic=self.overhead.extract(row,self.attrs,observed_host_perf_ns=entry['observed_host_perf_ns'],packet_ref=entry['native_ref'])
                 self.source.append_derived(DERIVED['sysmon'],{'kind':'collector_overhead','diagnostic':diagnostic},entry['source_seq'])
+            if 'SystemCPUUsage' in row or 'CPUCount' in row:
+                count=row.get('CPUCount')
+                usage=row.get('SystemCPUUsage')
+                load={}
+                for key in ('CPU_TotalLoad','CPU_UserLoad','CPU_SystemLoad','CPU_NiceLoad'):
+                    value=usage.get(key) if type(usage) is dict else None
+                    valid=(type(value) is int and -(2**63)<=value<2**64) or (type(value) is float and math.isfinite(value))
+                    load[key]=value if valid else None
+                self.sysmon_cpu_context={
+                    'cpu_count':count if type(count) is int and 0<count<=4096 else None,
+                    'enabled_cpus':row.get('EnabledCPUs') if type(row.get('EnabledCPUs')) is int else None,
+                    'system_cpu_usage':load,
+                    'system_cpu_unit':'native_unknown','system_cpu_percent':None,
+                    'source':'pymobiledevice3.sysmontap.SystemCPUUsage',
+                    'core_count_source':'pymobiledevice3.sysmontap.CPUCount',
+                    'observed_host_perf_ns':entry['observed_host_perf_ns'],'native_ref':entry['native_ref'],
+                    'reason':'Raw system load scale is unverified; CPUCount is the device-reported denominator'}
             if 'Processes' not in row:continue
             processes=row['Processes'];pid=self.binding.target['process_id']
             if type(processes) is not dict:raise ValueError('Sysmon Processes schema')
             if pid in processes and str(pid) in processes:raise ValueError('Ambiguous selected PID')
             values=processes.get(pid,processes.get(str(pid)))
-            if values is None:raise ValueError('Selected PID exited or missing in process snapshot')
+            if pid not in processes and str(pid) not in processes:
+                self.sysmon_missing_count+=1
+                if self.sysmon_missing_since is None:self.sysmon_missing_since=entry['observed_host_perf_ns']
+                self.binding.sysmon_missing_since=self.sysmon_missing_since
+                elapsed=entry['observed_host_perf_ns']-self.sysmon_missing_since
+                self.source.append_derived(DERIVED['sysmon'],{
+                    'kind':'selected_process_missing','selected_pid':pid,
+                    'consecutive_missing_snapshots':self.sysmon_missing_count,
+                    'missing_snapshot_limit':3,'missing_duration_limit_ns':5_000_000_000,
+                    'native_ref':entry['native_ref'],'observed_host_perf_ns':entry['observed_host_perf_ns'],
+                    'native_instance':self.binding.native_instance,'published_as_selected_target':False},entry['source_seq'])
+                if self.sysmon_missing_count>=3 or elapsed>=5_000_000_000:
+                    raise ValueError('Selected PID persistently missing in Sysmon snapshots')
+                continue
+            if self.sysmon_missing_count and (self.binding.native_instance is None or
+                entry['observed_host_perf_ns']-self.sysmon_missing_since>=5_000_000_000):
+                raise ValueError('Selected Sysmon instance cannot resume within missing bound')
             if not isinstance(values,list) or len(values)!=len(self.attrs):raise ValueError('Sysmon process field count')
             decoded=dict(zip(self.attrs,values));self.binding.update(decoded,self.source,entry['source_seq'])
+            missing_snapshots=self.sysmon_missing_count
+            self.sysmon_missing_count=0;self.sysmon_missing_since=None
+            self.binding.sysmon_missing_since=None
             self.binding.last_process_observed=entry['observed_host_perf_ns']
             cpu=cpu_observation(decoded,row,first_snapshot=self.first);self.first=False
+            if missing_snapshots:
+                cpu['preceding_missing_selected_process_snapshots']=missing_snapshots
+                if cpu['status']=='temporarily_unavailable':
+                    cpu['reason']='Native CPU value is null on the first snapshot after a selected-process gap'
+            cpu['device_cpu_context']=self.sysmon_cpu_context
+            count=self.sysmon_cpu_context.get('cpu_count') if self.sysmon_cpu_context else None
+            recovery=self.cpu_counter.observe(cpu,entry,self.binding.native_instance,count,missing_snapshots=missing_snapshots)
+            core_value=cpu['native_value'] if cpu['status']=='available' else None
+            if recovery is not None:
+                cpu['counter_delta']=recovery
+                core_value=recovery['percent_of_one_core']
+            capacity_value=core_value/count if count and core_value is not None else None
+            cpu['process_percent_of_device_capacity']=capacity_value if capacity_value is not None and 0<=capacity_value<=100 else None
+            cpu['device_capacity_formula']='process CPU percent of one core / native CPUCount'
+            cpu['device_capacity_semantics']='capacity normalization; device busy-load share remains unverified'
             timing={'requested_interval_ms':self.source.archive.config['sources']['sysmon']['interval_ms'],'actual_sampling':'observed separately'}
             metrics={'cpu.process_percent_of_core':cpu_metric(cpu,synthetic=self.synthetic,source_version='pymobiledevice3/11.32.0',timing=timing),
                 'memory.phys_footprint_bytes':gauge(decoded.get('physFootprint'),'bytes','pymobiledevice3.sysmontap.physFootprint')}
-            metrics.update(process_metrics(process_observation(decoded,cpu['native_window']),include_memory=True,include_io=True,
+            capacity=gauge(cpu['process_percent_of_device_capacity'],'%',
+                'pymobiledevice3.sysmontap.cpuUsage/CPUCount',statistic='derived_capacity_normalization',
+                reason=('Native process percent of one core divided by native CPUCount' if cpu['process_percent_of_device_capacity'] is not None else
+                    cpu['reason'] if cpu['status']!='available' else 'CPUCount is missing or normalization is outside 0..100'))
+            capacity.update(display_name='Process CPU (device capacity = 100%)',
+                scale='percent_of_device_capacity',cpu_count=count,
+                cpu_count_source='pymobiledevice3.sysmontap.CPUCount',
+                cpu_count_observation=sysmon_cpu_count_field(self.sysmon_cpu_context),
+                native_window=cpu['native_window'],normalization_formula=cpu['device_capacity_formula'])
+            metrics['cpu.process_percent_of_device_capacity']=capacity
+            if recovery is not None:
+                window={'value':recovery['window_ns']/1e9,'unit':'s','clock_domain':'device.sysmon.procAge'}
+                reason='CPU derived from cumulative user and system time across the recorded process-age window'
+                metrics['cpu.process_percent_of_core'].update(value=core_value,availability='supported',
+                    quality='synthetic' if self.synthetic else 'unverified',reason=reason,
+                    measurement_method=recovery['method'],measurement_window=window)
+                capacity.update(reason=reason+' divided by native CPUCount',
+                    measurement_method=recovery['method'],measurement_window=window)
+                capacity['counter_delta']=recovery
+            metrics.update(process_metrics(process_observation(decoded,cpu['native_window']),include_memory=True,include_io=False,
                 synthetic=self.synthetic,source_version='pymobiledevice3/11.32.0',timing=timing))
             ref=self.source.append_derived(DERIVED['sysmon'],{'decoded_process':encode(decoded),'CPU':cpu,'native_window':cpu['native_window']},entry['source_seq'])
-            self.publish(metrics,entry,cpu['native_window'],derived_ref=ref)
+            self.publish(metrics,entry,cpu['native_window'],derived_ref=ref,
+                prior_observation_ref=recovery['begin_ref'] if recovery is not None else None)
     def network(self,packet,entry):
         if not self.binding.identity_gate or not self.binding.native_instance:raise ValueError('Network identity gate unavailable')
         pid=self.binding.target['process_id']
@@ -195,9 +282,11 @@ class Frames:
         self.projector=projector;self.source=projector.source;self.pending={};self.expected={};self.orphans={}
         self.descriptors={};self.descriptor_epochs={};self.last_end={};self.argument_matches=self.argument_mismatches=0
         self.event_buffer=[];self.event_buffer_bytes=0
+        self.host_enqueue=None;self.wechat_queue_reference=None
         self.collector=native.FrameAccumulator(self.selected)
         def row(value):
             self.collector.selected(value);self.collector.records.clear();self.collector.arguments.clear();self.collector.metadata.clear()
+        self.consume_primary=row
         config=self.source.archive.config
         self.decoder=ContinuousDecoder(projector.binding.target['process_id'],input_quota=config['storage']['max_data_bytes'],
             selected_quota=config['limits']['max_selected_rows'],on_row=row)
@@ -206,14 +295,87 @@ class Frames:
                 projector.meter.wall.observe('app_frames.callback_with_conversion',wall,start=start)
                 projector.meter.thread_cpu.observe('app_frames.callback_with_conversion',cpu,start=start)
             self.decoder.callback_timing=callback_timing
+    def enable_host_enqueue(self,output,instance):
+        from .host_enqueue_native import HostEnqueueDecoder
+        from .host_enqueue_source import HostEnqueueSource
+        primary=self.decoder
+        pid=self.projector.binding.target['process_id']
+        decoder=HostEnqueueDecoder(pid,input_quota=primary.input_quota,selected_quota=primary.selected_quota,
+            on_row=self.consume_primary,on_enqueue=lambda row:self.host_enqueue.accept(row),
+            enqueue_failed=lambda error:self.host_enqueue.fail(error))
+        try:
+            host_enqueue=HostEnqueueSource(output,pid,instance,run_id=self.source.archive.config['run_id'],
+                synthetic=self.projector.synthetic)
+        except BaseException:
+            decoder.close()
+            raise
+        decoder.callback_timing=primary.callback_timing
+        primary.close()
+        self.host_enqueue=host_enqueue
+        self.decoder=decoder
+    def enable_wechat_queue_reference(self,roles):
+        from .host_enqueue_native import HostEnqueueDecoder
+        from .wechat_queue_reference import QueueSampleReference
+
+        primary=self.decoder
+        decoder=primary
+        reference=QueueSampleReference(roles)
+        if self.host_enqueue is None:
+            decoder=HostEnqueueDecoder(self.projector.binding.target['process_id'],
+                input_quota=primary.input_quota,selected_quota=primary.selected_quota,
+                on_row=self.consume_primary,on_enqueue=lambda row:None,enqueue_failed=lambda error:None)
+            decoder.disable_enqueue()
+        try:
+            decoder.enable_queue_reference(roles['host']['pid'],roles['system']['pid'],reference.accept,reference.fail)
+        except BaseException:
+            if decoder is not primary:decoder.close()
+            raise
+        if decoder is not primary:
+            decoder.callback_timing=primary.callback_timing
+            primary.close()
+        self.decoder=decoder;self.wechat_queue_reference=reference
+
+    def publish_queue_reference(self,points,entry):
+        from .wechat_queue_reference import KEY
+        for metric,window in points:
+            if window is not None:
+                self.source.archive.budget.count('windows',self.source.archive.config['limits']['max_windows'])
+            ref=self.source.append_derived('frame-windows.jsonl',
+                {'format':'perfcollectios-wechat-queue-reference-window-v1','window':window,'metric':metric},
+                entry['source_seq'])
+            self.projector.publish({KEY:metric},entry,native_window=window,derived_ref=ref)
+
+    def mapping_notice(self,mapping,seq,entry=None):
+        self.collector.mapping_notice(mapping,seq)
+        reference=self.wechat_queue_reference
+        if reference is not None:
+            if mapping is not None:reference.mapping_notice(mapping,seq)
+            if entry is not None:
+                reference.begin_packet(b'',entry)
+                self.publish_queue_reference(reference.finish_packet(),entry)
+        if mapping is not None and self.host_enqueue is not None:self.host_enqueue.mapping_notice(mapping,seq)
+    def finish_host_enqueue(self,primary_complete):
+        return self.host_enqueue.finish(omitted=self.decoder.enqueue_omitted(),primary_complete=primary_complete)
     def feed(self,payload,entry):
         if payload.startswith(b'bplist'):
             from pymobiledevice3.services.dvt.instruments.activity_trace_tap import _parse_time_mapping
             values=_parse_time_mapping(payload)
-            if values is not None:self.collector.mapping_notice(dict(zip(('mach_continuous','since1970','numerator','denominator'),values)),entry['source_seq'])
+            mapping=dict(zip(('mach_continuous','since1970','numerator','denominator'),values)) if values is not None else None
+            self.mapping_notice(mapping,entry['source_seq'],entry)
         else:
             self.collector.ref=entry['native_ref'];start=time.perf_counter_ns()
-            self.decoder.feed(payload,entry['source_seq'])
+            reference=self.wechat_queue_reference
+            if self.host_enqueue is not None:self.host_enqueue.begin_packet(payload,entry)
+            if reference is not None:reference.begin_packet(payload,entry)
+            try:self.decoder.feed(payload,entry['source_seq'])
+            finally:
+                if self.host_enqueue is not None:self.host_enqueue.end_packet()
+                if reference is not None:
+                    if self.decoder.queue_reference_overflow(self.decoder.vm):
+                        reference.error=reference.error or 'native_reference_row_budget'
+                    points=reference.finish_packet()
+                    if reference.error:self.decoder.disable_queue_reference()
+            if reference is not None:self.publish_queue_reference(points,entry)
             if self.projector.meter is not None:
                 self.projector.meter.wall.observe('app_frames.native_feed_including_callbacks',time.perf_counter_ns()-start,start=start)
                 self.projector.meter.wall.observe('app_frames.native_feed_excluding_callback_body',max(0,time.perf_counter_ns()-start-self.decoder.feed_callback_ns),start=start)
@@ -230,13 +392,15 @@ class Frames:
     def selected(self,event):
         seq=self.projector.current['source_seq'];limits=self.source.archive.config['limits']
         self.source.archive.budget.count('native_event_rows',limits['max_native_event_rows'])
-        start=time.perf_counter_ns();cpu=time.thread_time_ns();raw=packed(event)
-        if self.projector.meter is not None:
-            self.projector.meter.wall.observe('app_frames.event_serialize',time.perf_counter_ns()-start,start=start)
-            self.projector.meter.thread_cpu.observe('app_frames.event_serialize',time.thread_time_ns()-cpu,start=start)
-        if len(raw)>64*1024:raise ValueError('Continuous selected event byte bound')
-        if self.event_buffer and (len(self.event_buffer)>=32 or self.event_buffer_bytes+len(raw)>64*1024):self.flush_events()
-        self.event_buffer.append(raw);self.event_buffer_bytes+=len(raw);role=event['role'];row=event['native']
+        role=event['role'];row=event['native']
+        if self.source.archive.config.get('schema_version',1)!=2:
+            start=time.perf_counter_ns();cpu=time.thread_time_ns();raw=packed(event)
+            if self.projector.meter is not None:
+                self.projector.meter.wall.observe('app_frames.event_serialize',time.perf_counter_ns()-start,start=start)
+                self.projector.meter.thread_cpu.observe('app_frames.event_serialize',time.thread_time_ns()-cpu,start=start)
+            if len(raw)>64*1024:raise ValueError('Continuous selected event byte bound')
+            if self.event_buffer and (len(self.event_buffer)>=32 or self.event_buffer_bytes+len(raw)>64*1024):self.flush_events()
+            self.event_buffer.append(raw);self.event_buffer_bytes+=len(raw)
         if role=='argument':
             key=stats.join_key(row);index=row['argument_index']
             if key in self.expected:self.check_argument(key,index,row['raw_value'])
@@ -251,7 +415,8 @@ class Frames:
                 if identity in self.descriptors and self.descriptors[identity]!=fingerprint:
                     self.descriptor_epochs[identity]=self.descriptor_epochs.get(identity,0)+1
                     for key in list(self.pending):
-                        if key[:5]==identity:self.pending.pop(key)
+                        # The old End may still arrive after a new Begin.
+                        if key[:5]==identity:self.pending[key]=None
                 if identity not in self.descriptors and len(self.descriptors)>=64:raise ValueError('Continuous descriptor residency')
                 self.descriptors[identity]=fingerprint
             return
@@ -264,10 +429,16 @@ class Frames:
             if token[0]==key:self.check_argument(key,token[1],self.orphans.pop(token))
         group=(*identity,row['format_sha256'])
         if row['event_type']=='Begin':
-            if group not in self.pending and len(self.pending)>=64:raise ValueError('Continuous active-window residency')
-            self.pending[group]=original;return
+            if group in self.pending:
+                # Match the offline pairing rule: discard the next End for this group.
+                self.pending[group]=None
+            else:
+                if len(self.pending)>=64:raise ValueError('Continuous active-window residency')
+                self.pending[group]=original
+            return
         if row['event_type']!='End' or group not in self.pending:return
         begin=self.pending.pop(group)
+        if begin is None:return
         windows=stats.analyze_windows([begin,original],stats.Limits())['windows']
         for window in windows:
             self.source.archive.budget.count('windows',limits['max_windows'])

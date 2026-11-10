@@ -23,15 +23,24 @@ def synthetic_child(nonce,marker,scenario):
     if scenario=='mismatch':print(f'PCH1 {nonce} READY 101 1:500 203 101:601',file=sys.stderr,flush=True)
     for i in range(60):
         if scenario=='source_failure' and i==22:raise SystemExit(7)
+        if scenario=='idle_timeout' and i==22:time.sleep(30)
+        if scenario=='disconnect' and i==22:
+            print('[Fail] synthetic device disconnected',file=sys.stderr,flush=True)
+            raise SystemExit(8)
         if Path(marker).exists():
             print(f'PCH1 {nonce} STOP_ACCEPTED {identity}',file=channel,flush=True)
             print(f'PCH1 {nonce} EXIT {identity} 143',file=channel,flush=True)
             return
         row={'timestamp':str(1000+i*1000),'ProcId':'123','ProcAppName':'org.example.probe',
             'ProcCpuUsage':'12.5','pss':'100000','TotalcpuUsage':'25','memTotal':'8000000','gpuPss':'10000'}
+        if scenario=='missing_values' and i==3:row.update(ProcCpuUsage='NA',pss='NA')
+        if scenario=='target_changed' and i==22:row['ProcId']='456'
+        if scenario=='target_exited' and i==22:
+            row.update(ProcId='NA',ProcAppName='NA',ProcCpuUsage='NA',pss='NA')
         print(''.join(f'order:{n} {k}={v}\n' for n,(k,v) in enumerate(row.items())),end='',flush=True)
         time.sleep(.015)
     print('command exec finished!',flush=True)
+    if scenario=='linger_after_finish':time.sleep(.2)
     print(f'PCH1 {nonce} EXIT {identity} 0',file=channel,flush=True)
 
 
@@ -52,6 +61,7 @@ def synthetic_transport(marker,scenario='normal',actions=None):
             owner=on_owner()
             if owner is None:raise ValueError('stop refused: missing/changed owned identity')
             if actions is not None:actions.append(owner)
+            if scenario=='control_failure':raise OSError('synthetic control channel failed')
             Path(marker).write_text('stop synthetic child',encoding='utf-8')
         return spooled_runner((sys.executable,str(Path(__file__).resolve()),'--synthetic-child',nonce,
             str(marker),scenario),request.timeout_s,path,on_stop=stop,stop_grace_s=2,**kwargs)

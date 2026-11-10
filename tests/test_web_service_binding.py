@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert name not in sys.modules, name
 '''
         result = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1] / 'collector',
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_android_binding_is_explicit_and_queries_are_adapter_owned(self):

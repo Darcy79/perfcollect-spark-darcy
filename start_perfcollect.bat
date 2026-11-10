@@ -6,6 +6,7 @@ rem Use a prepared iOS environment for the same public workspace when present.
 rem The backend launcher validates it before starting; no automatic installation.
 if defined PERFCOLLECT_IOS_PYTHON goto ios_workspace
 if defined PERFCOLLECT_IOS_SOURCE goto ios_workspace
+if exist "%LOCALAPPDATA%\PerfCollect\runtimes\ios-py312\ready.sha256" goto ios_workspace
 if exist "%~dp0platforms\ios\.venv-ios\Scripts\python.exe" goto ios_workspace
 cd /d "%~dp0collector"
 
@@ -28,7 +29,7 @@ echo ==================================================
 echo  PerfCollect-CN  : prepare, collect and view reports
 echo  Workspace   : prefer port 8080; actual address shown below
 echo  History     : open from the page, no phone needed
-echo  Data saved  : output\<timestamp>\  (jsonl + html)
+echo  Data saved  : output directory  (jsonl + html)
 echo  Prepare     : connect phone and choose USB / Wi-Fi in the page
 echo  Stop        : stop in page; Ctrl+C exits when idle
 echo ==================================================
@@ -57,5 +58,6 @@ if errorlevel 1 (
 uv run --no-project python collector/harmony_scenario_probe.py
 
 :finished
+set "LAUNCH_EXIT=%ERRORLEVEL%"
 pause
-endlocal
+endlocal & exit /b %LAUNCH_EXIT%

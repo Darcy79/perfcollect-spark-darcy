@@ -33,6 +33,23 @@ class PlatformExportTests(unittest.TestCase):
         self.assertIn('PerfPlatformSummary.render',html)
         self.assertIn('\\u003c/script',html)
 
+        # Only the admitted auxiliary observations belong in the offline charts;
+        # the diagnostic's raw payload must not leak into the exported page.
+        point={'source_timestamp':{'value':1,'unit':'ns','clock_domain':'host.perf_counter'},
+               'metrics':{'temperature.battery_c':{'value':32.5,'unit':'c'}}}
+        rows.insert(1,{'event':'diagnostic','payload':{'kind':'ios_temperature_point_v1',
+                     'samples':[point],'observation':{'private_raw':'MUST_NOT_EMBED_RAW'}}})
+        self.assertEqual(export_model(rows)['samples'],[point])
+        html=render_platform_html(rows)
+        self.assertIn('temperature.battery_c',html)
+        self.assertNotIn('MUST_NOT_EMBED_RAW',html)
+        network = [dict(state=state, availability='supported', observed_host_perf_ns=stamp)
+                   for stamp,state in ((1,'wifi'),(2,'cellular'),(3,'wifi'))]
+        rows.extend({'event':'diagnostic','payload':{'kind':'ios_network_state_v1','observation':item}}
+                    for item in network)
+        self.assertEqual(export_model(rows)['network_observations'],network)
+        self.assertIn('cellular',render_platform_html(rows))
+
     def test_http_export_is_read_only_and_uses_report_path_validation(self):
         with tempfile.TemporaryDirectory() as root:
             path=Path(root)/'fixture.jsonl';content=''.join(json.dumps(r)+'\n' for r in report())
@@ -45,6 +62,11 @@ class PlatformExportTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as error:
                     urlopen(f'http://127.0.0.1:{port}/api/platform-html?name=../outside.jsonl')
                 self.assertEqual(error.exception.code,400)
+                with urlopen(f'http://127.0.0.1:{port}/api/platform-csv?name=fixture.jsonl') as response:
+                    self.assertIn('text/csv',response.headers['Content-Type'])
+                    self.assertIn('clock_domain',response.read().decode('utf-8-sig'))
+                with self.assertRaises(HTTPError):
+                    urlopen(f'http://127.0.0.1:{port}/api/platform-csv?name=../outside.jsonl')
                 self.assertEqual(path.read_text(encoding='utf-8'),content)
                 self.assertEqual(len(list(Path(root).iterdir())),1)
             finally:server.stop()

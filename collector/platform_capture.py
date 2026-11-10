@@ -54,12 +54,12 @@ class BatchReceiver:
         self.admission = None
         self.public_file_limit = None
         if capacity_profile == IOS_CONTINUOUS_PROFILE:
-            from ios_continuous_contract import validate_request
+            from ios_continuous_contract import validate_request, public_event_ceiling
             self.continuous_request = validate_request(continuous_request)
             policy = self.continuous_request['continuous']
             if policy['run_id'] != session_id:
                 raise ValueError('continuous run/session mismatch')
-            ceiling = policy['limits']['max_points'] + 128
+            ceiling = public_event_ceiling(self.continuous_request)
             self.max_events = ceiling if max_events is None else min(max_events, ceiling)
             # Parent JSONL is budgeted separately from the source-owned archive.
             self.public_file_limit = max(16*1024**2, policy['storage']['max_archive_bytes']//8)
@@ -78,6 +78,10 @@ class BatchReceiver:
         self.source_clocks = {}
         self.source_sequences = {}
         self.process_binding = None
+        self.network_count=0
+        self.network_clock=None
+        self.temperature_count=0
+        self.temperature_clock=None
         self.stream = open(path, "xb")
         try:
             meta = {"event": "meta", "format": FORMAT, "platform": platform,
@@ -134,12 +138,36 @@ class BatchReceiver:
         if (seq == 0) != (kind == "session_info"):
             raise ValueError("session_info must be first and unique")
         pending_admission = None
+        if kind=='diagnostic' and payload.get('kind')=='ios_sidecar_status_v1':
+            from ios_continuous_contract import SIDECAR_POINT_LIMITS
+            source=payload.get('source')
+            observed=self.temperature_count if source=='temperature' else self.network_count
+            if (self.platform!='ios' or self.admission is None or
+                    not self.continuous_request or self.continuous_request['continuous'].get('stop_policy')!='manual' or
+                    not isinstance(source,str) or source not in SIDECAR_POINT_LIMITS or payload.get('availability')!='unavailable' or
+                    payload.get('reason')!='point_limit' or type(payload.get('point_count')) is not int or
+                    payload['point_count']!=SIDECAR_POINT_LIMITS[source] or observed!=payload['point_count']):
+                raise ValueError('Invalid iOS sidecar capacity status')
+        network_clock=None
+        if kind=='diagnostic' and payload.get('kind')=='ios_network_state_v1':
+            from ios_network_state import validate
+            if self.platform!='ios' or self.admission is None:raise ValueError('Network requires a bound iOS session')
+            network_clock=validate(payload.get('observation'),self.network_count,self.network_clock)
+        temperature_clock=None
+        if kind=='diagnostic' and payload.get('kind')=='ios_temperature_point_v1':
+            from ios_temperature import validate_payload
+            if self.platform!='ios' or self.admission is None:raise ValueError('Temperature requires a bound iOS session')
+            temperature_clock=validate_payload(payload,self.session_id,self.admission.target,
+                                               self.temperature_count,self.temperature_clock)
         if kind == 'session_info' and self.continuous_request is not None:
             from ios_continuous_points import PointAdmission
-            pending_admission = PointAdmission(self.continuous_request, payload.get('selected_target') or {})
+            if payload.get('target_resolution_failed') is not True:
+                pending_admission = PointAdmission(self.continuous_request, payload.get('selected_target') or {})
         if kind == "session_end":
             if payload.get("status") not in ("complete", "failed", "cancelled"):
                 raise ValueError("unknown terminal status")
+            if self.continuous_request is not None and self.admission is None and payload.get("status") != "failed":
+                raise ValueError("unresolved continuous target requires failed terminal")
             batch_count = self.count if self.continuous_request is not None else len(self.batches)
             if payload.get("sample_count") != self.count or payload.get("batch_count") != batch_count:
                 raise ValueError("terminal counts do not match durable data")
@@ -270,6 +298,9 @@ class BatchReceiver:
                     if not isinstance(metric, dict) or any(field not in metric for field in
                             ("value", "unit", "scope", "source", "semantic_status", "quality")):
                         raise ValueError("missing metric semantics")
+                    if 'view' in metric:
+                        from metric_registry import validate_view
+                        validate_view(metric['view'])
                 ids.append(sid)
         if self.continuous_request is not None and kind == 'sample_batch':
             if self.admission is None:raise ValueError('continuous session target is not initialized')
@@ -281,6 +312,10 @@ class BatchReceiver:
         else:
             self._write(event)
         if pending_admission is not None:self.admission = pending_admission
+        if network_clock is not None:
+            self.network_count+=1;self.network_clock=network_clock
+        if temperature_clock is not None:
+            self.temperature_count+=1;self.temperature_clock=temperature_clock
         self.adapter_identity = adapter
         self.events[seq] = digest
         if self.continuous_request is not None and len(self.events)>64:
@@ -321,17 +356,52 @@ def read_events(path):
             yield value
 
 
-def read_report_rows(path):
+def history_sample_count(path, session_id):
+    """Use the writer-validated terminal count for the history list when available."""
+    if session_id:
+        with open(path, "rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 256 * 1024))
+            tail = stream.read()
+        if tail.endswith(b"\n"):
+            _, separator, last = tail[:-1].rpartition(b"\n")
+            if separator:
+                try:
+                    event = json.loads(last)
+                except (ValueError, UnicodeError):
+                    event = None
+                if isinstance(event, dict) and event.get("event") == "session_end" and event.get("session_id") == session_id:
+                    payload = event.get("payload")
+                    count = payload.get("sample_count") if isinstance(payload, dict) else None
+                    if type(count) is int and count >= 0:
+                        return count
+    count = 0
+    try:
+        for event in read_events(path):
+            if event.get("event") == "sample_batch":
+                count += len(event.get("payload", {}).get("samples", []))
+    except (TypeError, ValueError):
+        pass  # Keep the readable prefix of an incomplete report in the list.
+    return count
+
+
+def read_report_rows(path, *, verify_evidence=True):
     """Apply persisted event capacity to batch reports; preserve legacy Android parsing."""
     with open(path, encoding='utf-8') as stream:
         first = stream.readline(MAX_BYTES + 2)
         record = json.loads(first) if first.strip() else {}
         if isinstance(record, dict) and record.get('format') == FORMAT:
             rows = list(read_events(path))
+            if rows[0].get("platform") == "ios":
+                from platform_live import device_cpu_observation
+                rows[0]["device_info"] = device_cpu_observation(rows[0].get("device_info"),
+                    (sample for row in rows for sample in row.get("payload", {}).get("samples", [])))
             from platform_evidence import requires_archive
             if requires_archive(rows):
                 from platform_evidence import evidence_status
-                rows[0]['evidence_status'] = evidence_status(path, rows)
+                rows[0]['evidence_status'] = (evidence_status(path, rows) if verify_evidence else {
+                    'complete': False, 'verification_pending': True,
+                    'reason': '图表已读取；完整原始证据可单独校验'})
             return rows
         stream.seek(0)
         return [json.loads(line) for line in stream if line.strip()]

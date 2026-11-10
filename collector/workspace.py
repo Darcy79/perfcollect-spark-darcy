@@ -106,13 +106,15 @@ class Preparation:
         self.discovery_wake = threading.Event()
         self.serial = None
         self.busy = False
-        self.refreshing = False
+        self._probes = set()
+        self._scanned_generation = None
         self.accepting = True
         self.state = {"devices": [], "message": self.platforms[self.platform].connection_prompt, "busy": False}
 
     def snapshot(self):
         with self.lock:
-            return {**self.state, "platform": self.platform, "busy": self.busy, "refreshing": self.refreshing,
+            return {**self.state, "platform": self.platform, "busy": self.busy, "refreshing": self.platform in self._probes,
+                    "discovery_pending": self._scanned_generation != self.generation,
                     "available": self.accepting,
                     "capabilities": self.platforms[self.platform].capabilities.to_dict(),
                     "connection_prompt": self.platforms[self.platform].connection_prompt,
@@ -137,27 +139,31 @@ class Preparation:
 
     def refresh(self):
         with self.lock:
-            if self.busy or self.refreshing or not self.accepting or self.closed.is_set():
+            if self.busy or self.platform in self._probes or not self.accepting or self.closed.is_set():
                 return
-            self.refreshing = True
             platform, generation = self.platform, self.generation
+            self._probes.add(platform)
         try:
             registration = self.platforms[platform]
             devices = registration.devices()
             message = registration.discovery_message(devices)
             with self.lock:
                 if generation == self.generation and self.accepting and not self.busy:
+                    self._scanned_generation = generation
                     self.state["devices"] = devices
                     if message is not None:
                         self.state["message"] = message
         except Exception as exc:
             with self.lock:
                 if generation == self.generation and self.accepting and not self.busy:
+                    self._scanned_generation = generation
                     self.state["devices"] = []
                     self.state["message"] = str(exc)
         finally:
             with self.lock:
-                self.refreshing = False
+                self._probes.discard(platform)
+                if generation != self.generation and self.platform == platform:
+                    self.discovery_wake.set()
 
     def choose(self, serial, wireless=False, expected_identity=None, platform=None):
         with self.lock:
@@ -226,14 +232,14 @@ def run_workspace(args, capture):
     web.set_shutdown_callback(prep.closed.set)
     if preferred and port != preferred:
         print(f"[!] 端口 {preferred} 已被占用，改用 {port}", flush=True)
-    print(f"[+] 看板已启动：http://localhost:{port}；连接手机和选择应用均在页面完成。", flush=True)
+    print(f"[+] 看板已启动：http://127.0.0.1:{port}/；连接手机和选择应用均在页面完成。", flush=True)
     if not args.no_browser:
         open_browser_when_ready(port)
 
     def discover():
         while not prep.closed.is_set():
             prep.discovery_wake.clear()
-            prep.refresh()
+            threading.Thread(target=prep.refresh,daemon=True,name="platform-device-probe").start()
             prep.discovery_wake.wait(3)
     threading.Thread(target=discover, daemon=True, name="device-discovery").start()
     signal.signal(signal.SIGINT, lambda *_: prep.closed.set())

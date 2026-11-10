@@ -20,7 +20,12 @@ IO_FIELDS=(
 )
 ALL_FIELDS=MEMORY_FIELDS+IO_FIELDS
 
+MEMORY_NATIVE_FIELDS=frozenset(field for field,_,_,_ in MEMORY_FIELDS)
+
 def valid_bytes(value): return type(value) is int and 0<=value<2**64
+
+def invalid_memory_sentinel(field,value):
+    return field in MEMORY_NATIVE_FIELDS and type(value) is int and 2**63<=value<2**64
 
 def process_observation(decoded,native_window):
     fields={}
@@ -28,6 +33,7 @@ def process_observation(decoded,native_window):
         value=decoded.get(field)
         if field not in decoded: status,reason="unsupported","Native process schema has no "+field
         elif value is None: status,reason="temporarily_unavailable","Native process field is null: "+field
+        elif invalid_memory_sentinel(field,value): status,reason="invalid_native_value","Native memory high bit is set; signed-wrap/sentinel value unavailable: "+field
         elif not valid_bytes(value): status,reason="invalid_native_value","Native byte field is not an unsigned integer: "+field
         else: status,reason="available","SDK-defined bytes; native semantics and accuracy unverified"
         scalar=value if value is None or type(value) in (int,float,bool,str) else None
@@ -52,6 +58,9 @@ def process_metrics(observation,*,include_memory,include_io,synthetic,source_ver
             item={"status":"unknown","native_value":None,"reason":"Worker has no optional field observation: "+field}
         if not isinstance(item,dict): raise TransportError("protocol_error","Invalid process field description")
         status=item.get("status"); value=item.get("native_value")
+        if status=="available" and invalid_memory_sentinel(field,value):
+            item={**item,"status":"invalid_native_value","reason":"Native memory high bit is set; signed-wrap/sentinel value unavailable: "+field}
+            status=item["status"]
         availability={"available":"supported","unsupported":"unsupported","temporarily_unavailable":"temporarily_unavailable",
                       "invalid_native_value":"unknown","unknown":"unknown"}.get(status)
         if availability is None or not isinstance(item.get("reason"),str) or not item["reason"]:

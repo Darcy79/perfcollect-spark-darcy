@@ -485,7 +485,7 @@ class FrameTraceSource:
 
 class SDKRawTap:
     """Pinned private hooks preserve first message; no SDK dump/parser/stackshot consumption."""
-    def __init__(self, dvt, time_config, *, filters, sample_callstacks):
+    def __init__(self, dvt, time_config, *, filters, sample_callstacks, fault=None):
         verify_sdk_contract()
         from pymobiledevice3.services.dvt.instruments.core_profile_session_tap import CoreProfileSessionTap
         if sample_callstacks is not False:
@@ -498,9 +498,9 @@ class SDKRawTap:
         self.service = None
         self.provider=dvt
         from .frame_trace_runtime import frame_fault_for
-        self.fault=frame_fault_for(dvt)
+        self.fault=frame_fault_for(dvt) if fault is None else fault
 
-    async def start(self):
+    async def start(self, *, confirm_commands=False):
         from .frame_trace_runtime import serial_frame_dispatch
         with serial_frame_dispatch(self.provider,self.fault):
             self.service = await self.tap._service_ref()
@@ -527,9 +527,15 @@ class SDKRawTap:
                 return await super().get()
 
         self.service.messages = RawQueue(maxsize=2)
-        await self.service.set_config_(self.tap._config)
-        await self.service.start()
-        # Deliberately do not consume the ACK. All received data including bplist,
+        if confirm_commands:
+            channel = self.service._channel
+            await channel.invoke('setConfig:', self.tap._config, expects_reply=True)
+            await channel.invoke('start', expects_reply=True)
+        else:
+            await self.service.set_config_(self.tap._config)
+            await self.service.start()
+        # Keep asynchronous source notices separate from the correlated replies.
+        # All received data including bplist,
         # headers, stackshot and empty blocks is persisted without interpretation.
 
     async def read(self):

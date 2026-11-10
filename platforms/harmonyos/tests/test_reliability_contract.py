@@ -24,7 +24,7 @@ class ReliabilityContractTests(unittest.TestCase):
         self.assertEqual('com.example.app', data['apps']['apps'][0]['package'])
         self.assertFalse(data['apps']['apps'][0]['label_metadata']['device_language_verified'])
         self.assertEqual((20, 'complete'), (data['expected']['sample_count'], data['expected']['terminal_status']))
-        for phase, count in (('discover', 1), ('preflight', 3), ('apps', 4), ('collect', 11)):
+        for phase, count in (('discover', 1), ('preflight', 4), ('apps', 4), ('collect', 11)):
             self.assertEqual(count, sum(c['phase'] == phase for c in data['commands']), phase)
         self.assertTrue(all(c['output_budget_bytes'] == 2097152 for c in data['commands']))
         samples = [s for e in data['collect_events'] if e['event'] == 'sample_batch' for s in e['payload']['samples']]

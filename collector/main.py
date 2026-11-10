@@ -1,11 +1,13 @@
 """PerfCollect CLI and public workspace bootstrap."""
 import argparse
+from pathlib import Path
 from capture_timing import resolve_capture_timing
 
 
 def main(_prepared_web=None, _prepared_serial=None):
     ap = argparse.ArgumentParser(description="自研 PerfCollect 采集器（第一阶段：FPS/CPU/内存）")
-    ap.add_argument("--config", default="config.json", help="配置文件路径")
+    collector_dir = Path(__file__).resolve().parent
+    ap.add_argument("--config", default=str(collector_dir / "config.json"), help="配置文件路径")
     ap.add_argument("--package", default=None, help="覆盖目标包名（测其他 App，如 --package com.example.game）")
     ap.add_argument("--process-pattern", default=None,
                     help="覆盖进程匹配模式；测原生 App 时传空字符串 --process-pattern \"\"")
@@ -24,7 +26,7 @@ def main(_prepared_web=None, _prepared_serial=None):
     probe_options.add_argument("--no-cpu-probe", dest="cpu_probe", action="store_const", const=None, help="关闭CPU探针，使用ADB查询")
     ap.add_argument("--probe-interval", type=float, default=0.25, help="设备探针采样周期（秒，默认0.25）")
     ap.add_argument("--sampling-config", default=None, help="独立指标周期 JSON（秒），不改变报告汇总周期")
-    ap.add_argument("--output", default="output", help="输出目录")
+    ap.add_argument("--output", default=str(collector_dir / "output"), help="输出目录")
     ap.add_argument("--web", action="store_true", help="启动实时 Web 看板")
     ap.add_argument("--port", type=int, default=None,
                     help="Web端口；不传时优先8080，占用则递增；显式指定时不换端口")
@@ -46,4 +48,6 @@ def main(_prepared_web=None, _prepared_serial=None):
 
 
 if __name__ == "__main__":
-    main()
+    result = main()
+    if isinstance(result, int):
+        raise SystemExit(result)

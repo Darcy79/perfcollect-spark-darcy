@@ -101,6 +101,65 @@ class AppOwnedTests(unittest.TestCase):
             self.assertEqual(('cancelled',0),(result.status,result.sample_count));transport.assert_not_called()
             self.assertFalse(path.exists());self.assertEqual(['session_info','session_end'],[e['event'] for e in events])
 
+    def test_stop_while_acknowledging_session_info_does_not_launch_or_require_spool(self):
+        adapter,prepared,apps,help_response=self.setup_prepared()
+        stop=threading.Event();events=[];transport=Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'raw'
+            def emit(event):
+                events.append(event)
+                if event['event']=='session_info':stop.set()
+            result=adapter.collect_app_owned(prepared,emit,stop,spool_directory=path,
+                apps_response=apps,help_response=help_response,authorized=True,
+                allow_unverified_remote_stop=True,transport=transport)
+            self.assertEqual(('cancelled',0),(result.status,result.sample_count))
+            self.assertEqual(['session_info','session_end'],[e['event'] for e in events])
+            terminal=events[-1]['payload']
+            self.assertFalse(terminal['local_transport_started'])
+            self.assertIsNone(terminal['spool_archive'])
+            transport.assert_not_called()
+            self.assertFalse(path.exists())
+
+    def test_failed_stop_control_drains_raw_without_adding_points(self):
+        adapter,prepared,apps,help_response=self.setup_prepared()
+        stop=threading.Event();events=[];actions=[]
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'raw'
+            def emit(event):
+                events.append(event)
+                if event['event']=='sample_batch' and event['payload']['samples'][0]['seq']==34:
+                    stop.set()
+            result=adapter.collect_app_owned(prepared,emit,stop,spool_directory=path,
+                apps_response=apps,help_response=help_response,authorized=True,
+                allow_unverified_remote_stop=True,
+                transport=synthetic_transport(Path(directory)/'stop','control_failure',actions))
+            self.assertEqual(('failed',35),(result.status,result.sample_count))
+            self.assertIn('control channel failed',result.reason)
+            self.assertEqual(1,len(actions))
+            terminal=events[-1]['payload']
+            self.assertEqual('unverified',terminal['remote_cleanup'])
+            self.assertTrue(terminal['spool_archive']['raw_complete'])
+            self.assertIn(b'command exec finished!',(path/'raw.bin').read_bytes())
+            self.assertFalse(terminal['owned_probe']['stop_accepted'])
+            self.assertTrue(terminal['owned_probe']['transport']['local_process_reaped'])
+            verify_owned_spool_archive(path,terminal['spool_archive'],'owned-app-test')
+
+    def test_stop_on_final_ack_preserves_natural_complete(self):
+        adapter,prepared,apps,help_response=self.setup_prepared()
+        stop=threading.Event();events=[];actions=[]
+        with tempfile.TemporaryDirectory() as directory:
+            def emit(event):
+                events.append(event)
+                if event['event']=='sample_batch' and event['payload']['samples'][0]['seq']==59:
+                    stop.set()
+            result=adapter.collect_app_owned(prepared,emit,stop,spool_directory=Path(directory)/'raw',
+                apps_response=apps,help_response=help_response,authorized=True,
+                allow_unverified_remote_stop=True,
+                transport=synthetic_transport(Path(directory)/'stop','linger_after_finish',actions))
+            self.assertEqual(('complete',60),(result.status,result.sample_count))
+            self.assertEqual([],actions)
+            self.assertEqual('source_ended',events[-1]['payload']['termination_kind'])
+
     def test_archive_tampering_is_rejected_without_loading_device_code(self):
         adapter,prepared,apps,help_response=self.setup_prepared();stop=threading.Event();events=[]
         with tempfile.TemporaryDirectory() as directory:

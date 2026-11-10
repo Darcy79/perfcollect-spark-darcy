@@ -43,7 +43,7 @@ INCLUDE_FILES = [
     "start_perfcollect.bat",
     "tools/start_ios_workspace.ps1",
     "platforms/__init__.py", "platforms/ios/run_ios.py", "platforms/ios/pyproject.toml",
-    "platforms/harmonyos/pyproject.toml",
+    "platforms/harmonyos/pyproject.toml", "platforms/harmonyos/README.md",
     "README.md", "使用教程-保姆级.md", "指标说明.md", "devices.md",
 ]
 # 进包时改名（源文件 → 包内路径）
@@ -75,7 +75,7 @@ EXCLUDE_PATTERNS = [
 
 IOS_DECODERS = {
     "activity_decoder": "ff3b1fe6b7e38ff81055e101bca28914aa53b7b2ed411fdd29afae42274f7a27",
-    "activity_decoder_continuous": "c56473626a80c53e596d6416c96d63bd903c9468fa3fc0774a19c41e0a53d796",
+    "activity_decoder_continuous": "8732f020086a7e0c2bd38494c99deb60c511659716d1b85b6ddad5ee85caaab7",
     "activity_decoder_stream": "0f0937853274eafa71ede86d9d9f8646dd1f0aeb3f84248f68e875c7fcebdf3a",
 }
 
@@ -107,8 +107,7 @@ def collect():
     for d in INCLUDE_DIRS:
         base = os.path.join(ROOT, d)
         if not os.path.isdir(base):
-            print("  [warn] 缺少目录，跳过:", d)
-            continue
+            raise FileNotFoundError(f"分发包缺少必需目录：{d}")
         for cur, dirs, files in os.walk(base):
             dirs[:] = [x for x in dirs if not _excluded(x, True) and not x.startswith("build-")]
             for fn in files:
@@ -131,7 +130,7 @@ def collect():
         if os.path.isfile(full):
             items.append((full, f))
         else:
-            print("  [warn] 缺少文件，跳过:", f)
+            raise FileNotFoundError(f"分发包缺少必需文件：{f}")
     for src, dst in RENAME.items():
         full = os.path.join(ROOT, src)
         if os.path.isfile(full):

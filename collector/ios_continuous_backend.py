@@ -1,32 +1,29 @@
 """Public bridge for the owned, segmented iOS multi-source worker."""
 import copy
-import hashlib
-import json
 import os
-from pathlib import Path
+import threading
 
-from ios_app_frames import IOSAppFramesBackend, PROFILE as FPS_PROFILE, run_worker
-from ios_continuous_contract import PROFILE, parent_deadline_seconds, validate_request
-from ios_continuous_pins import PINS
+from ios_backend import IOSBackend, run_worker, verify_sources
+from ios_continuous_contract import (
+    MANUAL_END_CONDITION, PROFILE, SIDECAR_POINT_LIMITS, parent_deadline_seconds, validate_request,
+)
 from platform_capture import CONTRACT
+from ios_warmup import IOSWarmupLease
 
+MANUAL_PROFILE = 'manual'
+MANUAL_CAPACITY_SCALE = 6  # Existing highest archive/count budget, independent of elapsed time.
 PROFILES = {PROFILE:180, PROFILE+'_60s':60, PROFILE+'_10m':600, PROFILE+'_30m':1800, PROFILE+'_60m':3600}
-NOTICE = ('持续多指标：进程/对象FPS、CPU、物理内存及细分、磁盘字节、进程累计网络；'
-          '另列整屏FPS及设备GPU。有效观测逐点交付，缺数说明原因，不补零。'
+NOTICE = ('持续多指标：CoreProfile FPS、Jank、BigJank、Stutter、CPU、进程内存、进程上下行速率；'
+          '另列设备GPU。有效观测逐点交付，缺数说明原因，不补零。'
+          '四项帧指标采用系统图形事件口径，普通App与微信小游戏共用；不声明小游戏独占或实际呈现归属。CPU/内存归所选进程。'
           '手机开销和30/60分钟真机稳定性尚未验收。')
 
 
-def verify_sources(root):
-    from ios_app_frames import verify_sources as verify_legacy
-    verify_legacy(root)
-    for name,digest in PINS.items():
-        if hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest:
-            raise ValueError('iOS continuous source version mismatch: '+name)
-
-
-def request_for(session_id,duration):
-    # Explicit finite planning envelope, not an assurance about all devices/apps.
-    scale=max(1,(duration+599)//600)
+def request_for(session_id,duration=None,*,raw_retention_bytes=None,delivery_encoding=None,coreprofile=False):
+    manual = duration is None
+    if not manual and (type(duration) is not int or duration <= 0):
+        raise ValueError('duration_s must be a positive integer')
+    scale = MANUAL_CAPACITY_SCALE if manual else max(1, (duration + 599) // 600)
     request={'profile':PROFILE,'continuous':{
         'schema_version':1,'run_id':session_id,'mode':'capture','duration_s':duration,
         'startup_timeout_s':60,'stop_grace_s':5,'derive_grace_s':10,
@@ -43,69 +40,165 @@ def request_for(session_id,duration):
             'max_native_event_rows':200000*scale,'max_windows':20000*scale,'max_points':30000*scale},
         'freshness':{'warn_observation_to_ack_s':2,'max_observation_to_ack_s':5,
             'max_oldest_pending_age_s':5,'max_backlog_data_bytes':64*1024**2,'violation_grace_s':1}}}
+    if manual:
+        request['continuous'].update(stop_policy='manual',end_condition=MANUAL_END_CONDITION,progress_timeout_s=15)
+    if raw_retention_bytes is not None:
+        request['continuous'].update(schema_version=2,raw_retention_bytes=raw_retention_bytes)
+    if delivery_encoding is not None:
+        request['continuous']['delivery_encoding']=delivery_encoding
+    if coreprofile:
+        request['continuous']['frame_source']='coreprofile_system_graphics'
+        request['continuous']['sources']['app_frames']['required']=False
     return validate_request(request)
 
 
-class IOSContinuousBackend(IOSAppFramesBackend):
-    def __init__(self,*args,continuous_worker=None,**kwargs):
-        requested=kwargs.pop('capture_profile',None) or os.environ.get('PERFCOLLECT_IOS_CAPTURE_PROFILE') or PROFILE
-        kwargs['capture_profile']=FPS_PROFILE if requested in PROFILES else requested
-        super().__init__(*args,**kwargs)
+class IOSContinuousBackend(IOSBackend):
+    event_capacity_profile = PROFILE
+    supports_process_selection = False
+
+    def __init__(self, adapter=None, *, continuous_worker=None, capture_profile=None,
+                 recording_mode=None, production=False, environment_checker=None):
+        self._recording_mode=recording_mode or os.environ.get('PERFCOLLECT_IOS_RECORDING_MODE','compact')
+        if self._recording_mode not in ('compact','diagnostic'):
+            raise ValueError('invalid iOS recording mode')
+        requested=capture_profile if capture_profile is not None else os.environ.get('PERFCOLLECT_IOS_CAPTURE_PROFILE',MANUAL_PROFILE)
         self._continuous_worker=continuous_worker or run_worker
-        self._continuous_request=None
-        if requested in PROFILES:self.set_capture_profile(requested)
+        self._warmup_lock = threading.Lock()
+        self._warmup = None
+        self._capture_active = False
+        self.set_capture_profile(requested)
+        super().__init__(adapter,production=production,environment_checker=environment_checker)
+
+    def warmup(self, serial, connection_type=None):
+        """Begin preparing an owned USB service in the background."""
+        if not isinstance(serial, str) or not serial or len(serial) > 1024 or any(c.isspace() for c in serial):
+            raise ValueError('Explicit USB device ID required')
+        selected = getattr(self.adapter.transport, 'connection_type', None)
+        requested = selected if connection_type is None else connection_type
+        with self._warmup_lock:
+            previous = self._warmup
+            if self._capture_active:
+                return {'status': 'busy', 'reason': 'capture_active'}
+            if (self._continuous_worker is not run_worker or self.execution != 'device_capture'
+                    or requested != 'USB' or selected != 'USB'):
+                if previous is not None:
+                    previous.cancel()
+                return {'status': 'unavailable', 'serial': serial, 'connection_type': requested, 'reason': 'usb_only'}
+            if previous is not None:
+                status = previous.status()
+                if previous.serial == serial and previous.reusable(status):
+                    return status
+                previous.cancel()
+            self._warmup = IOSWarmupLease(self._ios_source, serial, self._check_environment, previous)
+            return self._warmup.status()
+
+    def warmup_status(self):
+        with self._warmup_lock:
+            if self._warmup is not None:
+                return self._warmup.status()
+            return {'status': 'busy' if self._capture_active else 'idle'}
+
+    def close_warmup(self):
+        with self._warmup_lock:
+            lease = self._warmup
+            if lease is None:
+                return {'status': 'idle'}
+            lease.cancel()
+        lease.close()
+        with self._warmup_lock:
+            if self._warmup is lease:
+                self._warmup = None
+        return lease.status()
+
+    def reset(self):
+        self.close_warmup()
+        super().reset()
+
+    def prepare(self, serial):
+        with self._warmup_lock:
+            lease = self._warmup
+            if lease is not None and (lease.serial != serial or
+                    getattr(self.adapter.transport, 'connection_type', None) != 'USB'):
+                lease.cancel()
+            else:
+                lease = None
+        if lease is not None:
+            lease.close()
+        return super().prepare(serial)
+
+    def _revalidate_owned_connection(self, serial, connection_type):
+        with self._warmup_lock:
+            lease = self._warmup
+        return bool(connection_type == 'USB' and lease is not None and lease.serial == serial and lease.probe())
+
+    def _run_continuous(self, serial, package, folder, stop, **callbacks):
+        with self._warmup_lock:
+            if self._capture_active:
+                raise RuntimeError('iOS continuous worker already owns a capture')
+            self._capture_active = True
+            lease, self._warmup = self._warmup, None
+        try:
+            connection_type = getattr(self.adapter.transport, 'connection_type', None)
+            if lease is not None:
+                if lease.serial != serial or connection_type != 'USB':
+                    lease.close()
+                elif self._continuous_worker is run_worker:
+                    callbacks['warmup'] = lease
+            if self._continuous_worker is run_worker and connection_type not in (None, 'USB'):
+                raise ValueError('正式 iOS 采集当前需要显式 USB 连接')
+            return self._continuous_worker(self._ios_source, serial, package, folder, stop, **callbacks)
+        finally:
+            try:
+                if lease is not None:
+                    lease.close()
+            finally:
+                with self._warmup_lock:
+                    self._capture_active = False
 
     @property
     def capture_profile_id(self):
-        return self._continuous_profile if self._continuous else self.event_capacity_profile
+        return self._continuous_profile
 
     def _check_environment(self,refresh=False):
         super()._check_environment(refresh=refresh)
-        # Reject an unintegrated runtime during preparation, before discovery,
-        # target probing or creating a formal report. The worker repeats this
-        # check to catch changes between preparation and process launch.
-        if getattr(self,'_continuous',False) and getattr(self,'_continuous_worker',None) is run_worker:
-            try:verify_sources(self._fps_source)
+        if self._continuous_worker is run_worker:
+            try:verify_sources(self._ios_source)
             except (OSError,ValueError) as exc:
                 raise ValueError('iOS采集组件版本尚未完成公共接线，请更新接线并重启公共启动器：'+str(exc)) from exc
 
     @property
     def capture_profiles(self):
-        return [{'id':name,'label':'持续多指标（'+str(seconds//60)+'分钟）',
-                 'start_label':'▶ 开始多指标采集','notice':NOTICE,'process_selection':True}
-                for name,seconds in PROFILES.items()]+super().capture_profiles
+        if self._continuous_profile == MANUAL_PROFILE:
+            return []
+        return [{'id':name,'label':str(seconds//60)+'分钟'} for name,seconds in PROFILES.items()]
 
     def set_capture_profile(self,profile):
-        self._continuous=profile in PROFILES
+        if not isinstance(profile,str) or (profile != MANUAL_PROFILE and profile not in PROFILES):
+            raise ValueError('不支持的 iOS 持续采集方案')
+        seconds=PROFILES.get(profile)
         self._continuous_request=None
-        if not self._continuous:return super().set_capture_profile(profile)
-        super().set_capture_profile(FPS_PROFILE)
-        self._continuous=True;self._continuous_profile=profile
-        self.event_capacity_profile=PROFILE
-        self.default_capture_window={'rounds':request_for('planning',PROFILES[profile])['continuous']['limits']['max_points'],
-            'duration_s':PROFILES[profile],'timeout_s':PROFILES[profile],'mode':'duration',
-            'metrics':['进程/对象FPS','进程CPU','物理内存及细分','磁盘字节','进程累计网络','整屏FPS/设备GPU'],
-            'start_label':'▶ 开始多指标采集'}
+        self._continuous_profile=profile
+        self.default_capture_window={'rounds':request_for('planning',seconds)['continuous']['limits']['max_points'],
+            'duration_s':seconds,'timeout_s':seconds,'mode':'manual' if seconds is None else 'duration',
+            'metrics':['CoreProfile FPS','Jank','BigJank','Stutter','进程CPU','进程内存','进程上下行 KB/s','设备GPU'],
+            'start_label':'▶ 开始采集'}
+        if seconds is None:
+            self.default_capture_window['stop_policy']='manual'
         self.capture_notice=NOTICE
 
     def capture_request_for_session(self,session_id):
-        if not self._continuous:return None
-        self._continuous_request=request_for(session_id,PROFILES[self._continuous_profile])
+        self._continuous_request=request_for(session_id,PROFILES.get(self._continuous_profile),
+            raw_retention_bytes=4<<20 if self._recording_mode=='compact' else None,
+            delivery_encoding='projection_ref_v1' if self._recording_mode=='compact' else None,coreprofile=True)
         return copy.deepcopy(self._continuous_request)
 
-    def process_candidates(self,*args,**kwargs):
-        result=super().process_candidates(*args,**kwargs)
-        if self._continuous:result['capture_rounds']=self.default_capture_window['rounds']
-        return result
-
-    def _collect_fps(self,session_id,serial,package,selection,emit,stop):
-        if not self._continuous:return super()._collect_fps(session_id,serial,package,selection,emit,stop)
-        from ios_continuous_evidence import seal_archive
+    def collect(self, session_id, serial, package, emit, stop):
+        from ios_continuous_evidence import archive_format,seal_archive
         request=self._continuous_request
         if request is None:request=self.capture_request_for_session(session_id)
         if request['continuous']['run_id']!=session_id:raise ValueError('continuous session request changed')
         folder=self._capture_path.parent/'ios-continuous'
-        sequence=count=0;receipt={};failure=None
+        sequence=count=0;receipt={};failure=None;bound_target={}
         def send(kind,payload):
             nonlocal sequence
             ack=emit({'contract_version':CONTRACT,'session_id':session_id,'platform':'ios',
@@ -113,24 +206,63 @@ class IOSContinuousBackend(IOSAppFramesBackend):
                 'event_seq':sequence,'event':kind,'payload':payload})
             if ack.get('durable') is not True:raise ValueError('Public continuous event not durable')
             sequence+=1
-        target={'device_id':serial,'app_id':package,'process_id':selection['pid'],
-                'target_generation':0,'process_instance':None}
-        send('session_info',{'public_capture_route':'ios_continuous','public_capture_window':self.default_capture_window,
-            'public_notice':NOTICE,'selected_target':target,'user_selected_process':selection,
-            'continuous_request':request,'parent_deadline_s':parent_deadline_seconds(request),
-            'public_report_byte_limit':max(16*1024**2,request['continuous']['storage']['max_archive_bytes']//8)})
+        def announce(pid):
+            target={'device_id':serial,'app_id':package,'process_id':pid,
+                    'target_generation':0,'process_instance':None}
+            bound_target.update(target)
+            send('session_info',{'public_capture_route':'ios_continuous','public_capture_window':self.default_capture_window,
+                'public_notice':NOTICE,'selected_target':target,
+                'continuous_request':request,'parent_deadline_s':parent_deadline_seconds(request),
+                'public_report_byte_limit':max(16*1024**2,request['continuous']['storage']['max_archive_bytes']//8)})
+        def accept_target(event):
+            selected=event.get('selected_process') or {}
+            pid=selected.get('pid')
+            proof=selected.get('selection') or {}
+            if (sequence or event.get('format')!='ios-owned-target-v1' or event.get('app_id')!=package or
+                    type(pid) is not int or pid<=0 or proof.get('pid')!=pid or proof.get('app_id')!=package or
+                    selected.get('instance_status')!='matched_discovery_fields' or
+                    proof.get('selection_origin')!='exact_bundle_main_owned_snapshot'):
+                raise ValueError('Resolved iOS application identity mismatch')
+            announce(pid)
+            return True
         def point(value):
             nonlocal count
             if value.get('run_id')!=session_id:raise ValueError('continuous point belongs to another session')
+            if not sequence:raise ValueError('continuous point before target acceptance')
             sample=copy.deepcopy(value['sample'])
             send('sample_batch',{'batch_id':str(count),'validation':'passed','samples':[sample],
                 'continuous_point':{k:copy.deepcopy(v) for k,v in value.items() if k!='sample'} | {'seq':count}})
             count+=1;return True
         source={}
+        owner_stop_reason=None
+        sidecar_availability={}
+        manual=request['continuous'].get('stop_policy') == 'manual'
+        def sidecar_point(name, observation):
+            count=SIDECAR_POINT_LIMITS[name]
+            if manual and observation['point_seq']+1 == count:
+                status={'source':name,'availability':'unavailable','reason':'point_limit','point_count':count}
+                send('diagnostic',{'kind':'ios_sidecar_status_v1',**status})
+                sidecar_availability[name]=status
+        def network_state(observation):
+            from ios_network_state import KIND
+            if not bound_target:raise ValueError('Network state before target binding')
+            send('diagnostic',{'kind':KIND,'observation':copy.deepcopy(observation)})
+            sidecar_point('network_state',observation)
+            return True
+        def temperature(observation):
+            from ios_temperature import project, KIND
+            if not bound_target:raise ValueError('Temperature before target binding')
+            sample=project(observation,session_id,bound_target)
+            send('diagnostic',{'kind':KIND,'observation':observation,'samples':[sample]})
+            sidecar_point('temperature',observation)
+            return True
         try:
-            receipt=self._continuous_worker(self._fps_source,'capture',serial,package,folder,stop,
-                selection=selection,on_point=point,continuous_request=request)
+            receipt=self._run_continuous(serial,package,folder,stop,
+                on_point=point,continuous_request=request,on_selected=accept_target,
+                on_temperature=temperature,on_network_state=network_state)
             source=receipt.get('result',{}).get('continuous') or {}
+            if manual and source.get('stop_reason') == 'duration_elapsed':
+                failure='手动停止采集意外以时长到期结束'
             error=source.get('error')
             if error:
                 failure=' · '.join(str(error[k]) for k in ('code','stage','reason') if error.get(k))
@@ -177,24 +309,40 @@ class IOSContinuousBackend(IOSAppFramesBackend):
                                 queues.get('serial_handler_active') is not False):
                             failure=failure or '服务来源停止未完整确认：'+name
                     if termination.get('source_error'):failure=failure or '来源报告停止异常：'+name
-            native=source.get('native_activity') or {}
-            if ((native.get('metrics') or {}).get('error_code')!=0 or native.get('protocol_resets')!=0 or
-                    any(native.get(k)!=0 for k in ('argument_mismatches','parameter_records_pending','orphan_parameters'))):
-                failure=failure or '原生帧统计未完整通过'
+            core=source.get('coreprofile_graphics')
+            if (not isinstance(core,dict) or core.get('source')!='CoreProfile.KDebug.0x31800318' or
+                    core.get('scope')!='system_graphics' or
+                    core.get('status') not in ('windows_emitted','unavailable')):
+                failure=failure or 'CoreProfile 图形源未完整封口'
+            elif core['status']=='unavailable' and not core.get('reason'):
+                failure=failure or 'CoreProfile 不可用原因缺失'
             if (source.get('outer_owner_audit') or {}).get('status')!='closed':
                 failure=failure or '持续采集外层资源未确认关闭'
-        except Exception as exc:failure=type(exc).__name__+': '+str(exc)[:1024]
+        except Exception as exc:
+            failure=type(exc).__name__+': '+str(exc)[:1024]
+            owner_stop_reason=getattr(exc,'stop_reason',None)
         try:archive=seal_archive(self._capture_path,session_id,folder,request)
         except (OSError,ValueError) as exc:
-            archive={'format':'ios-continuous-archive-v1','session_id':session_id,'error':str(exc)[:1024]}
+            archive={'format':archive_format(request),'session_id':session_id,'error':str(exc)[:1024]}
             failure=failure or '持续原文封存失败：'+str(exc)[:1024]
-        reason=source.get('stop_reason') or 'unknown'
-        status='failed' if failure else 'cancelled' if reason=='user_requested' else 'complete'
+        if not sequence:
+            failure=failure or '应用身份未确认'
+            send('session_info',{'public_capture_route':'ios_continuous','target_resolution_failed':True})
+        stop_reason=owner_stop_reason or receipt.get('public_owner_stop_reason') or source.get('stop_reason') or 'unknown'
+        reason=stop_reason
+        core=source.get('coreprofile_graphics') or {}
+        if core.get('status')=='unavailable':
+            reason+=' · FPS/Jank/BigJank/Stutter不可用：'+str(core.get('reason') or 'unknown')[:256]
+        status='failed' if failure else 'cancelled' if stop_reason=='user_requested' else 'complete'
         if source.get('status')=='degraded':
             unavailable=[name+': '+str(state.get('reason') or '不可用')[:256]
                 for name,state in (source.get('sources') or {}).items()
                 if state.get('availability')=='unavailable' or state.get('status') in ('unsupported','not_started_identity_unavailable')]
             reason+=' · 部分可选来源不可用'+('（'+'；'.join(unavailable)+'）' if unavailable else '，请查看来源状态')
+        if sidecar_availability:
+            labels={'temperature':'温度','network_state':'网络状态'}
+            reason+=' · '+ '、'.join(labels[name] for name in sidecar_availability)+'达到旁路点数上限，此后缺测'
         send('session_end',{'status':status,'reason':failure or reason,'sample_count':count,'batch_count':count,
-            'continuous_archive':archive,'source_summary':receipt,'capability_status':source.get('status')})
+            'continuous_archive':archive,'source_summary':receipt,'capability_status':source.get('status'),
+            'stop_reason':stop_reason,'sidecar_availability':sidecar_availability})
         return {'status':status,'sample_count':count}

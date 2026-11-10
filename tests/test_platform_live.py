@@ -8,6 +8,18 @@ def sample(t,value,unit='widgets'):
     return {'source_timestamp':{'value':t,'unit':'ms'},'metrics':{'custom':{'value':value,'unit':unit}}}
 
 class LiveProjectionTests(unittest.TestCase):
+    def test_device_cpu_count_uses_observed_source_without_mutating_report(self):
+        from platform_live import device_cpu_observation
+        device={'model':'fixture'}
+        point={'metrics':{'cpu.process_percent_of_device_capacity':{
+            'cpu_count':6,'cpu_count_source':'pymobiledevice3.sysmontap.CPUCount'}}}
+        self.assertEqual(device_cpu_observation(device,[point])['cpu_count'],6)
+        self.assertNotIn('cpu_count',device)
+        point['metrics']['cpu.process_percent_of_device_capacity']['cpu_count']=True
+        self.assertNotIn('cpu_count',device_cpu_observation(device,[point]))
+        point['metrics']['cpu.process_percent_of_device_capacity'].update(cpu_count=8,cpu_count_source='unknown')
+        self.assertNotIn('cpu_count',device_cpu_observation(device,[point]))
+
     def test_sample_cadence_and_delivery_cadence_are_separate(self):
         live = LiveBatchProjection()
         live.accept([sample(i*1000,i) for i in range(10)], 100,

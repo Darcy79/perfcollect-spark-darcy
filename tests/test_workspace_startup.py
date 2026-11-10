@@ -5,6 +5,8 @@ import contextlib
 import errno
 import io
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -36,6 +38,17 @@ class _FakeServer:
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_cli_reports_an_unavailable_explicit_port_as_failure(self):
+        with socket.socket() as occupied, tempfile.TemporaryDirectory() as output:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            result = subprocess.run(
+                [sys.executable, os.path.join(COLLECTOR, "main.py"), "--web",
+                 "--port", str(occupied.getsockname()[1]), "--output", output, "--no-browser"],
+                capture_output=True, timeout=10)
+        self.assertIn(b"[ERROR]", result.stdout)
+        self.assertEqual(result.returncode, 2)
+
     def test_port_candidates_distinguish_default_and_explicit(self):
         implicit = workspace.port_candidates(8128, explicit=False)
         self.assertEqual([implicit[i] for i in range(3)], [8128, 8129, 8130])
@@ -111,7 +124,7 @@ class WorkspaceStartupTests(unittest.TestCase):
                 thread.join(timeout=3)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(
-                    opened, [f"http://localhost:{port}/report.html"])
+                    opened, [f"http://127.0.0.1:{port}/report.html"])
             finally:
                 server.stop()
 

@@ -46,7 +46,8 @@ async def capture(output, device, *, connect=None, factory=None):
                         'offset': offset, 'length': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
 
             source = TemperatureSource(parent, lambda value: persist(raw_file, value), factory=factory,
-                                       max_points=1, max_duration_s=8, stage_timeout_s=3, stop_timeout_s=2)
+                                       max_points=1, max_duration_s=8, stage_timeout_s=3, stop_timeout_s=2,
+                                       use_iopm_temperature_contract=True)
             async with source:
                 report['summary'] = await source.run(lambda value: persist(observations, value), threading.Event())
             report['status'] = 'complete'
@@ -78,7 +79,7 @@ def main(argv=None):
     if not args.execute:
         print(json.dumps({'device_commands': False, 'sdk_imported': False, 'default': 'describe_only',
                           'read_limit': 1, 'method': 'DiagnosticsService.get_battery',
-                          'sensor_policy': 'Exact BatteryTemperature field plus explicit unit only',
+                          'sensor_policy': 'IOPMPowerSource root Temperature fixed centi-Celsius when unit absent; explicit unit takes precedence',
                           'real_support_and_units': 'not_tested', 'hard_process_timeout_s': 25}))
         return 0
     if not args.device or not args.output:

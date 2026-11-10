@@ -108,6 +108,7 @@ class TestWebHttp(unittest.TestCase):
         self.server.set_status(platform_series=points)
         _, body = self.request_json('GET', '/api/status?live_metric=slow')
         self.assertEqual(body['platform_series'], [{'time':10, 'values':{'slow':None}}])
+
         self.assertEqual(body['platform_series_metric'], 'slow')
         self.assertEqual(self.server.status['platform_series'], points)
         _, full = self.request_json('GET', '/api/status')
@@ -121,6 +122,13 @@ class TestWebHttp(unittest.TestCase):
         self.assertEqual(expanded['platform_series'][0]['values']['metric16'],16)
         self.assertEqual(len(expanded['platform_series'][0]['values']),64)
         self.assertEqual(len(self.server.status['platform_series'][0]['values']),80)
+
+    def test_status_preserves_selected_metric_weights(self):
+        points = [{'time':10, 'values':{'fps':60, 'other':3}, 'weights':{'fps':1000,'other':2}}]
+        self.server.set_status(platform_series=points)
+        _, body = self.request_json('GET', '/api/status?live_metric=fps')
+        self.assertEqual(body['platform_series'], [{'time':10,'values':{'fps':60},'weights':{'fps':1000}}])
+        self.assertEqual(self.server.status['platform_series'], points)
 
     def test_start_accepts_opaque_selection_and_rejects_ambiguous_input(self):
         policy = Mock()
@@ -596,6 +604,18 @@ class TestWebHttp(unittest.TestCase):
         _, report = self.request_json(
             "GET", "/api/report?" + urlencode({"name": "run1/capture.jsonl"}))
         self.assertEqual(report, rows)
+
+    def test_live_run_count_is_independent_of_history_file_scan(self):
+        name = 'capture.jsonl'
+        with open(os.path.join(self.tempdir.name, name), 'w', encoding='utf-8') as stream:
+            for row in [{'event':'meta','platform':'ios','format':'perfcollect-platform-v1'},
+                        {'event':'sample_batch','payload':{'samples':[{}, {}]}}]:
+                stream.write(json.dumps(row)+'\n')
+        self.server.set_status(running=True, capture_format='perfcollect-platform-v1',
+                               report_name=name, platform='ios', platform_samples=1)
+        self.assertEqual(self.request_json('GET','/api/runs')[1][0]['points'], 1)
+        self.server.set_status(running=False)
+        self.assertEqual(self.request_json('GET','/api/runs')[1][0]['points'], 2)
 
     def test_event_sidecar_is_not_listed_or_loadable_as_report(self):
         run_dir = os.path.join(self.tempdir.name, "run1")

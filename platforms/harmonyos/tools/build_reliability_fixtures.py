@@ -71,6 +71,10 @@ class FakeTransport:
             if name == 'stop_during_metadata' and self.phase == 'collect':
                 self.observation.request_stop(self.stop)
             return result('synthetic-model' if command.endswith('model') else 'synthetic-os')
+        if command.startswith("printf '\\n__PCH_META_meminfo_BEGIN__"):
+            # Optional hardware unavailable in these legacy synthetic scenarios.
+            # Keep unknown commands rejected and exercise nonblocking missing data.
+            return result('')
         if command == 'ps -ef':
             return result('[Fail]synthetic process query failure', failed=True) if name == 'process_failure' else result(
                 'u0 123 1 0 0 0 0 com.example.app\nu0 124 1 0 0 0 0 com.example.other')

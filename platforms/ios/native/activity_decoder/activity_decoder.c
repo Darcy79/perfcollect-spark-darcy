@@ -166,11 +166,23 @@ AD_API int ad_feed(ad_vm *v,const ad_u8 *data,ad_u64 n,ad_u64 seq){
    o=v->stack[reference];retain(o);if(!push(v,o))break;
   }else if(op==1){
    if(v->sp<4){fail(v,AD_STACK,4,v->sp);break;}
-   if(v->nt>=v->c.tables){fail(v,AD_TABLE,v->nt+1,v->c.tables);break;}
+   if(v->nt>=v->c.tables
+#ifdef AD_KEEP_ADDRESSABLE_TABLES_ONLY
+      && v->nt!=256
+#endif
+     ){fail(v,AD_TABLE,v->nt+1,v->c.tables);break;}
    row=&v->stack[v->sp-4];
    if(!row[2]||row[2]->kind!=1||!row[3]||row[3]->kind!=2||!row[3]->n){fail(v,AD_TABLE,1,0);break;}
    for(j=0;j<row[3]->n;j++)if(!children(row[3])[j]||children(row[3])[j]->kind!=1){fail(v,AD_TABLE,j,0);break;}
    if(v->m.error_code)break;
+#ifdef AD_KEEP_ADDRESSABLE_TABLES_ONLY
+   /* The pinned SDK appends definitions; END_ROW addresses only the first
+      256 slots. Validate and consume later definitions without retaining them. */
+   if(v->nt==256){
+    for(j=0;j<4;j++)drop(v,row[j]);
+    v->sp-=4;v->m.operations++;continue;
+   }
+#endif
    t=&v->tables[v->nt];t->name=row[2];t->columns=row[3];retain(t->name);retain(t->columns);t->message=column(t,"message")>=0;
    for(j=0;j<4;j++)drop(v,row[j]);v->sp-=4;v->nt++;if(v->nt>v->m.peak_tables)v->m.peak_tables=v->nt;
   }else if(op==2){

@@ -235,10 +235,27 @@ def select_candidates(rows, bound_pid, *, selected_pids=()):
     return result
 
 
-async def discover_owned(dvt, output, *, app_id='com.tencent.xin', selected_pids=()):
+def _process_inventory(rows):
+    inventory = []
+    size = len(b'[]\n')
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or type(row.get('pid')) is not int:
+            continue
+        item = {'pid':row['pid'],'name':row.get('name'),'raw_row_index':index}
+        # Compact JSON adds only the item bytes and an inter-item comma.
+        size += len(json_bytes(item)) - 1 + bool(inventory)
+        if size > 32 * 1024:
+            break
+        inventory.append(item)
+    return inventory
+
+
+async def discover_owned(dvt, output, *, app_id='com.tencent.xin', selected_pids=(), timings=None):
     """Caller-authorized read-only snapshot. Never called implicitly by capture."""
+    verify_started=time.perf_counter_ns()
     activity.verify_sdk_contract()
     verify_sources()
+    if timings is not None:timings['host_verify_wall_ns']=time.perf_counter_ns()-verify_started
     dvt = BorrowedDvt(dvt)
     from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
     from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
@@ -248,35 +265,40 @@ async def discover_owned(dvt, output, *, app_id='com.tencent.xin', selected_pids
     ledger = Ledger(root, 'process-discovery.jsonl', 256 * 1024, 256 * 1024)
     try:
         async with asyncio.timeout(4):
+            started=time.perf_counter_ns()
             await info.connect(); await control.connect()
+            connected=time.perf_counter_ns()
             pid = await control.process_identifier_for_bundle_identifier(app_id)
+            bundle_checked=time.perf_counter_ns()
             # Avoid proclist(): it transforms startDate via datetime/float.
             rows = await info.service.running_processes()
+            if timings is not None:timings.update(
+                connect_wall_ns=connected-started,bundle_pid_wall_ns=bundle_checked-connected,
+                running_processes_wall_ns=time.perf_counter_ns()-bundle_checked)
+        archive_started=time.perf_counter_ns()
         encoded = encode_sdk(rows)
         ref = ledger.append({'app_id': app_id, 'bundle_pid': pid, 'host_monotonic_ns': time.monotonic_ns(),
                              'native_running_processes': encoded, 'omissions': []})
         candidates = select_candidates(rows, pid, selected_pids=selected_pids)
         for c in candidates:c['discovery_ref'] = {**ref, 'directory': str(root.resolve())}
-        inventory = []
-        for index, row in enumerate(rows):
-            if isinstance(row,dict) and type(row.get('pid')) is int:
-                item = {'pid':row['pid'],'name':row.get('name'),'raw_row_index':index}
-                if len(json_bytes(inventory+[item])) > 32 * 1024:break
-                inventory.append(item)
+        inventory = _process_inventory(rows)
         result = {'app_id': app_id, 'candidates': candidates, 'discovery_ref': ref, 'native_omissions': [],
                 'raw_process_count':len(rows),'process_inventory':inventory,'inventory_complete':len(inventory)==len(rows),
                 'complete_child_process_discovery': False,
                 'boundary': 'runningProcesses snapshot only; no reviewed miniapp-to-render-process mapping'}
         with (root / 'candidates.json').open('xb') as stream:
             stream.write(json_bytes(result, 64 * 1024));stream.flush();os.fsync(stream.fileno())
+        if timings is not None:timings['host_snapshot_archive_wall_ns']=time.perf_counter_ns()-archive_started
         return result
     finally:
         ledger.close()
         # These service wrappers do not own the DVT provider.
+        close_started=time.perf_counter_ns()
         try:
             async with asyncio.timeout(2):await control.close()
         finally:
             async with asyncio.timeout(2):await info.close()
+        if timings is not None:timings['close_metadata_channels_wall_ns']=time.perf_counter_ns()-close_started
 
 
 class Projector:

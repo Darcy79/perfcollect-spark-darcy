@@ -1,0 +1,27 @@
+# These inputs are hashed byte-for-byte by the iOS worker and native decoder.
+platforms/ios/src/perfcollectios/*.py text eol=lf
+platforms/ios/src/perfcollectios/device_ram.py text eol=crlf
+platforms/ios/src/perfcollectios/continuous_lean.py text eol=crlf
+platforms/ios/src/perfcollectios/pmd_api.py text eol=crlf
+platforms/ios/src/perfcollectios/stream_process_fields.py text eol=crlf
+platforms/ios/src/perfcollectios/projection.py text eol=crlf
+platforms/ios/src/perfcollectios/activity_frame_probe.py text eol=crlf
+platforms/ios/src/perfcollectios/core.py text eol=crlf
+platforms/ios/src/perfcollectios/dvt_api.py text eol=crlf
+platforms/ios/src/perfcollectios/frame_trace_source.py text eol=crlf
+platforms/ios/src/perfcollectios/native_activity_decoder.py text eol=crlf
+platforms/ios/src/perfcollectios/pmd_transport.py text eol=crlf
+platforms/ios/src/perfcollectios/pmd_worker.py text eol=crlf
+platforms/ios/src/perfcollectios/production.py text eol=crlf
+platforms/ios/src/perfcollectios/sysmon_footprint.py text eol=crlf
+platforms/ios/native/**/*.c text eol=lf
+platforms/ios/native/**/*.h text eol=lf
+platforms/ios/native/activity_decoder_continuous/build.py text eol=lf
+platforms/ios/native/activity_decoder_continuous/artifact-pins.json text eol=crlf
+platforms/ios/native/**/*.dll binary
+platforms/ios/src/perfcollectios/app_sync_diagnostic.py text eol=crlf
+platforms/ios/src/perfcollectios/continuous_capture.py text eol=crlf
+platforms/ios/src/perfcollectios/continuous_projection.py text eol=crlf
+platforms/ios/src/perfcollectios/ios_target_preparation.py text eol=crlf
+platforms/ios/src/perfcollectios/activity_stages.py text eol=crlf
+platforms/ios/src/perfcollectios/continuous_sources.py text eol=crlf

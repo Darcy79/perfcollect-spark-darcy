@@ -14,7 +14,7 @@ from .failures import FAILURE_CODES, classify_failure, stop_state
 from .hdc import HdcClient, HdcError, HdcTarget
 from .app_discovery import parse_running_apps
 from .observability import CURRENT_OBSERVATION, ObservedStop
-from .device_info import target_metadata, resolve_metadata
+from .device_info import target_metadata, resolve_metadata, OPTIONAL_METADATA_FIELDS
 from .app_labels import label_projection, diagnose_label_response
 from .sampling_rates import metric_timing
 from .battery_power import chip_power_capability
@@ -104,7 +104,7 @@ class HarmonyAdapter:
             if cached is not None:
                 metadata = cached
             elif not hasattr(self.client, 'device_metadata'):
-                for name in ('model', 'os'):
+                for name in OPTIONAL_METADATA_FIELDS:
                     metadata[name]['reason'] = 'client_metadata_unavailable'
             else:
                 try:
@@ -112,12 +112,13 @@ class HarmonyAdapter:
                     metadata = resolve_metadata(metadata, responses)
                     evidence.update({'metadata.' + name: asdict(result) for name, result in responses.items()})
                     metadata['cache'] = {'status': 'fresh', 'scope': connection_scope, 'readiness_is_cached': False}
-                    if (metadata_cache and len(responses) == 2 and all(result.ok for result in responses.values())
+                    if (metadata_cache and all(name in responses for name in ('model', 'os'))
+                            and all(result.ok for result in responses.values())
                             and all(metadata[name]['value'] is not None for name in ('model', 'os'))):
                         metadata_cache.put(connection_scope, native_target, metadata)
                 except (OSError, HdcError) as exc:
                     failure = classify_failure(exception=exc)
-                    for name in ('model', 'os'):
+                    for name in OPTIONAL_METADATA_FIELDS:
                         metadata[name]['reason'] = failure['code']
                     metadata['warning'] = failure
         if stop_event is not None and stop_event.is_set():

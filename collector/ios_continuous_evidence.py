@@ -144,7 +144,12 @@ def verify_archive(root,*,expect_complete=True):
 # Public envelope and portable paths; no iOS installation is needed for history.
 FORMAT='ios-continuous-archive-v1'
 ROOT_FILES={'session.json','segments.jsonl','manifest.json'}
+WINDOW_FILES={'raw-window.bin','raw-window-index.json'}
 OUTER_FILES={'request.json','result.json','stderr.log'}
+
+
+def archive_format(request):
+    return 'ios-continuous-archive-v'+str(request['continuous']['schema_version'])
 
 
 def _link(path):
@@ -154,6 +159,7 @@ def _link(path):
 def _capture_files(folder,request):
     from ios_continuous_contract import validate_request
     policy=validate_request(request)['continuous'];total=0;found=[];names=set()
+    compact=policy['schema_version']==2
     if _link(folder):raise ValueError('continuous archive root is a link')
     for path in sorted(folder.rglob('*')):
         if _link(path):raise ValueError('continuous archive link/reparse point')
@@ -161,13 +167,29 @@ def _capture_files(folder,request):
         parts=path.relative_to(folder).parts
         allowed=False
         if len(parts)==1:allowed=parts[0] in OUTER_FILES
+        elif parts in (('source','selection-timing.json'),('source','liveness-timing.json')):
+            allowed=path.stat().st_size<=64*1024
         elif parts[:2]==('source','selection-check') and len(parts)==3:
             allowed=parts[2] in ('candidates.json','process-discovery.jsonl')
+        elif parts[:2]==('source','network-state') and len(parts)==3:
+            bounds={'observations.jsonl':2*1024**2,'commits.jsonl':1024**2,'report.json':4096}
+            allowed=parts[2] in bounds and path.stat().st_size<=bounds[parts[2]]
+        elif parts[:2]==('source','temperature') and len(parts)==3:
+            bounds={'observations.jsonl':16*1024**2,'temperature.native.jsonl':4*1024**2,
+                    'commits.jsonl':1024**2,'report.json':128*1024}
+            allowed=parts[2] in bounds and path.stat().st_size<=bounds[parts[2]]
         elif parts[:2]==('source','continuous'):
             local=parts[2:]
-            if len(local)==1:allowed=local[0] in ROOT_FILES
+            if len(local)==1:
+                allowed=local[0] in ROOT_FILES or (compact and local[0] in WINDOW_FILES)
+                if compact and local[0]=='raw-window.bin' and path.stat().st_size>policy['raw_retention_bytes']:
+                    raise ValueError('raw window exceeds session retention budget')
+                if compact and local[0]=='raw-window-index.json' and path.stat().st_size>RECORD_BYTES:
+                    raise ValueError('raw window index exceeds metadata budget')
             elif len(local)==4 and local[0]=='segments' and local[1] in SOURCES and re.fullmatch('[0-9]{6}',local[2]):
-                allowed=local[3] in FILES[local[1]]|{'raw-seal.json','derived-seal.json'}
+                leaves=({'observations.jsonl','source-status.jsonl','projections.jsonl','target-liveness.jsonl',DERIVED[local[1]]}
+                        if compact else FILES[local[1]])
+                allowed=local[3] in leaves|{'raw-seal.json','derived-seal.json'}
             elif len(local)==3 and local[0]=='delivery' and re.fullmatch('[0-9]{6}',local[1]):
                 allowed=local[2] in ('points.jsonl','acknowledgements.jsonl','seal.json')
         if not allowed:raise ValueError('unlisted continuous evidence file: '+str(path))
@@ -183,16 +205,16 @@ def _capture_files(folder,request):
 
 def seal_archive(report,session_id,folder,request):
     root=Path(report).resolve().parent;folder=Path(folder)
-    if folder!=root/'ios-continuous' or request['continuous']['run_id']!=session_id:
+    if _link(folder) or folder.resolve()!=root/'ios-continuous' or request['continuous']['run_id']!=session_id:
         raise ValueError('continuous archive session/root changed')
     files,total=_capture_files(folder,request)
     anchors=[]
     # Whole raw files are verified on history/export; stopping does not scan GB DATA.
     for path in files:
         rel=path.relative_to(folder).as_posix()
-        if rel in OUTER_FILES or rel in {'source/continuous/'+name for name in ROOT_FILES}:
+        if rel.startswith(('source/temperature/','source/network-state/')) or rel in OUTER_FILES or rel in ('source/selection-timing.json','source/liveness-timing.json','source/continuous/raw-window-index.json') or rel in {'source/continuous/'+name for name in ROOT_FILES}:
             anchors.append({'file':rel,'bytes':path.stat().st_size,'sha256':digest_file(path)})
-    return {'format':FORMAT,'session_id':session_id,'directory':'ios-continuous',
+    return {'format':archive_format(request),'session_id':session_id,'directory':'ios-continuous',
         'native_directory':'ios-continuous/source/continuous','files_count':len(files),
         'bytes':total,'anchors':anchors}
 
@@ -201,11 +223,12 @@ def _context(report,rows):
     root=Path(report).resolve().parent
     terminal=next((row['payload'] for row in reversed(rows) if row.get('event')=='session_end'),{})
     archive=terminal.get('continuous_archive') or {}
-    if archive.get('format')!=FORMAT or archive.get('session_id')!=rows[0].get('session_id') or archive.get('error'):
+    request=rows[0].get('continuous_request')
+    if not request or archive.get('format')!=archive_format(request) or archive.get('session_id')!=rows[0].get('session_id') or archive.get('error'):
         raise ValueError('missing/invalid continuous archive receipt')
     if archive.get('directory')!='ios-continuous' or archive.get('native_directory')!='ios-continuous/source/continuous':
         raise ValueError('continuous archive root escaped')
-    folder=root/'ios-continuous';request=rows[0].get('continuous_request')
+    folder=root/'ios-continuous'
     files,total=_capture_files(folder,request)
     if total!=archive.get('bytes') or len(files)!=archive.get('files_count'):
         raise ValueError('continuous archive physical count/length changed')
@@ -225,10 +248,27 @@ def _context(report,rows):
     return root,folder,terminal,archive,files
 
 
-def _point_rows(native):
+def _point_rows(native,compact=False):
+    if compact:
+        import sys
+        from platform_paths import PROJECT_ROOT
+        if str(PROJECT_ROOT) not in sys.path:sys.path.insert(0,str(PROJECT_ROOT))
+        from platforms.ios.src.perfcollectios.continuous_verify import iter_delivery_points
+        yield from iter_delivery_points(native)
+        return
     for entry in lines(native/'segments.jsonl'):
         if entry.get('state')=='delivery_sealed' and entry.get('source')=='delivery':
             yield from lines(native/'delivery'/f"{entry['segment_id']:06d}"/'points.jsonl')
+
+
+def _verify_compact(native,*,expect_complete=True):
+    # Use the bundled format even if the live backend uses a different checkout.
+    # Importing this verifier requires neither an SDK nor a connected device.
+    import sys
+    from platform_paths import PROJECT_ROOT
+    if str(PROJECT_ROOT) not in sys.path:sys.path.insert(0,str(PROJECT_ROOT))
+    from platforms.ios.src.perfcollectios.continuous_verify import verify_archive as verifier
+    return verifier(native,expect_complete=expect_complete)
 
 
 def archive_files(report,rows):
@@ -236,8 +276,14 @@ def archive_files(report,rows):
     if terminal.get('status')=='failed':
         # Preserve diagnostically useful raw prefixes; do not certify unknown tails.
         return files
-    result=verify_archive(native)
-    source_points=iter(_point_rows(native));count=0
+    compact=rows[0]['continuous_request']['continuous']['schema_version']==2
+    if compact:
+        result=_verify_compact(native)
+        if result.get('status')!='verified_derived_complete' or result.get('raw_history_complete') is not False:
+            raise ValueError('compact archive did not verify its durable observations')
+    else:
+        result=verify_archive(native)
+    source_points=iter(_point_rows(native,compact));count=0
     for row in rows:
         if row.get('event')!='sample_batch':continue
         payload=row['payload'];saved=next(source_points,None)
@@ -250,6 +296,42 @@ def archive_files(report,rows):
         count+=1
     if next(source_points,None) is not None or count!=result['points']:
         raise ValueError('source/public delivery counts differ')
+    temperature=folder/'source/temperature'
+    auxiliary=[row['payload'] for row in rows if row.get('event')=='diagnostic'
+               and row.get('payload',{}).get('kind')=='ios_temperature_point_v1']
+    if temperature.exists() or auxiliary:
+        import sys
+        from platform_paths import PROJECT_ROOT
+        if str(PROJECT_ROOT) not in sys.path:sys.path.insert(0,str(PROJECT_ROOT))
+        from platforms.ios.src.perfcollectios.temperature_sidecar import verify_seal, read_committed_points, Cursor
+        sealed=verify_seal(temperature)
+        if sealed is None:raise ValueError('Temperature sidecar has no terminal seal')
+        _,limit=sealed;cursor=Cursor();index=0
+        while cursor!=limit:
+            cursor,points=read_committed_points(temperature,cursor,through=limit)
+            if not points:raise ValueError('Temperature sealed prefix incomplete')
+            for point in points:
+                if index>=len(auxiliary) or auxiliary[index]['observation']!=point:
+                    raise ValueError('Public temperature differs from durable sidecar')
+                index+=1
+        if index!=len(auxiliary):raise ValueError('Temperature public/sidecar counts differ')
+    network=folder/'source/network-state'
+    observed=[r['payload']['observation'] for r in rows if r.get('event')=='diagnostic' and r.get('payload',{}).get('kind')=='ios_network_state_v1']
+    if network.exists() or observed:
+        import sys
+        from platform_paths import PROJECT_ROOT
+        if str(PROJECT_ROOT) not in sys.path:sys.path.insert(0,str(PROJECT_ROOT))
+        from platforms.ios.src.perfcollectios.network_state_sidecar import verify_seal,read_committed_points,Cursor
+        sealed=verify_seal(network)
+        if sealed is None:raise ValueError('Network state has no terminal seal')
+        cursor=Cursor();index=0
+        while cursor!=sealed[1]:
+            cursor,points=read_committed_points(network,cursor,through=sealed[1])
+            if not points:raise ValueError('Network sealed prefix incomplete')
+            for point in points:
+                if index>=len(observed) or observed[index]!=point:raise ValueError('Network public observation differs from source')
+                index+=1
+        if index!=len(observed):raise ValueError('Network public/source count differs')
     return files
 
 
@@ -257,9 +339,19 @@ def evidence_status(report,rows):
     try:
         archive_files(report,rows)
         terminal=next(row['payload'] for row in reversed(rows) if row.get('event')=='session_end')
+        compact=rows[0]['continuous_request']['continuous']['schema_version']==2
         if terminal['status']=='failed':
-            return {'complete':False,'files_verified':False,'reason':'采集失败；原始前缀与诊断保留，未认证完整原文'}
+            label='采集失败；已保存点和诊断可查看，未认证尾部完整性' if compact else '采集失败；原始前缀与诊断保留，未认证完整原文'
+            if compact:
+                native=Path(report).resolve().parent/'ios-continuous'/'source'/'continuous'
+                if (native/'manifest.json').is_file():
+                    prefix=_verify_compact(native,expect_complete=False)
+                    if prefix.get('raw_history_complete') is not False:raise ValueError('unexpected prefix format')
+                    return {'complete':False,'files_verified':False,'source_acks_verified':prefix['ACKs'],
+                            'reason':label+'；已核对来源侧的 '+str(prefix['ACKs'])+' 个确认记录'}
+            return {'complete':False,'files_verified':False,'reason':label}
         degraded=terminal.get('capability_status')=='degraded'
-        return {'complete':True,'reason':'分段原文、公共点及ACK校验通过'+('；部分可选来源不可用' if degraded else '')}
-    except (OSError,ValueError,KeyError,TypeError,StopIteration) as exc:
+        label='逐点观测摘要、派生记录及ACK校验通过；原文仅保留最近窗口' if compact else '分段原文、公共点及ACK校验通过'
+        return {'complete':True,'raw_history_complete':not compact,'reason':label+('；部分可选来源不可用' if degraded else '')}
+    except (OSError,ValueError,KeyError,TypeError,StopIteration,ImportError,RuntimeError) as exc:
         return {'complete':False,'reason':'持续多源证据校验失败：'+str(exc)[:1024]}

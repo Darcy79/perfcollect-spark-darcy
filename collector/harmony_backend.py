@@ -1,8 +1,7 @@
 """Optional Harmony bridge. All device commands stay in the Harmony backend."""
 import os
-from platform_paths import platform_root
+from platform_paths import platform_root, use_backend_source
 from pathlib import Path
-import sys
 from copy import deepcopy
 import uuid
 from datetime import datetime, timezone
@@ -52,7 +51,7 @@ class HarmonyBackend:
             if (sibling / "src" / "perfcollectharmony").is_dir():
                 source = str(sibling)
         if source:
-            sys.path.insert(0, str(Path(source).resolve() / "src"))
+            use_backend_source(source, 'perfcollectharmony')
         try:
             from perfcollectharmony.hdc import HdcClient, find_hdc
             from perfcollectharmony.adapter import HarmonyAdapter
@@ -241,6 +240,8 @@ class HarmonyBackend:
         self._device_info[serial] = {
             'model': (metadata.get('model') or {}).get('value'),
             'system_version': (metadata.get('os') or {}).get('value'),
+            **{k:(metadata.get(k) or {}).get('value') for k in ('cpu_hardware','screen_resolution','ram_total_bytes')},
+            'connection':{'label':(metadata.get('transport') or {}).get('value') or 'HDC'},
             'metadata': deepcopy(metadata),
         }
         return serial

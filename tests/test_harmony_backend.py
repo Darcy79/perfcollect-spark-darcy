@@ -158,7 +158,8 @@ class HarmonyBridgeTests(unittest.TestCase):
         adapter = Mock()
         factory = Mock(return_value=adapter)
         modules = {
-            'perfcollectharmony': NS(),
+            'perfcollectharmony': NS(__file__=Path(__file__).resolve().parents[1] /
+                                    'platforms/harmonyos/src/perfcollectharmony/__init__.py'),
             'perfcollectharmony.hdc': NS(HdcClient=Mock(), find_hdc=Mock(return_value='hdc-path')),
             'perfcollectharmony.adapter': NS(HarmonyAdapter=NS(bounded=factory)),
             'perfcollectharmony.core': NS(CaptureRequest=Mock()),

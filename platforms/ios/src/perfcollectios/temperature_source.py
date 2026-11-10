@@ -13,6 +13,7 @@ from .transport import TransportError
 OBSERVATION_FORMAT = "perfcollectios-temperature-observation-v1"
 EVIDENCE_FORMAT = "perfcollectios-temperature-evidence-v1"
 SOURCE_VERSION = "pymobiledevice3/11.32.0"
+IOPM_TEMPERATURE_CONTRACT = "ios_iopm_power_source_root_temperature_centidegrees_v1"
 METADATA_KEYS = {
     "temperatureunit", "temperatureunits", "nativeunit", "unit", "units",
     "sensor", "sensorname", "location", "description", "ioregistryentryname",
@@ -173,9 +174,10 @@ class TemperatureSource:
 
     def __init__(self, lockdown, evidence_sink, *, factory=None,
                  provenance="device_capture", source_version=SOURCE_VERSION,
-                 clock=time.monotonic_ns, interval_s=2, max_points=5,
+                 clock=time.monotonic_ns, interval_s=10, max_points=5,
                  max_response_bytes=128 * 1024, max_evidence_bytes=512 * 1024,
-                 max_duration_s=15, stage_timeout_s=4, stop_timeout_s=2):
+                 max_duration_s=60, stage_timeout_s=4, stop_timeout_s=2,
+                 use_iopm_temperature_contract=False):
         if not callable(evidence_sink):
             raise TypeError("evidence_sink must be callable")
         if not isinstance(provenance, str) or not provenance:
@@ -184,15 +186,17 @@ class TemperatureSource:
             raise ValueError("source_version must be a non-empty string")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if type(use_iopm_temperature_contract) is not bool:
+            raise TypeError("Temperature contract option must be boolean")
         _validate_duration("interval_s", interval_s, 60)
-        if type(max_points) is not int or not 1 <= max_points <= 60:
-            raise ValueError("max_points must be an integer in 1..60")
+        if type(max_points) is not int or not 1 <= max_points <= 4320:
+            raise ValueError("max_points must be an integer in 1..4320")
         if type(max_response_bytes) is not int or not 1024 <= max_response_bytes <= 1024 * 1024:
             raise ValueError("max_response_bytes must be an integer in 1024..1048576")
         if type(max_evidence_bytes) is not int \
                 or not max_response_bytes <= max_evidence_bytes <= 16 * 1024 * 1024:
             raise ValueError("max_evidence_bytes must be between max_response_bytes and 16777216")
-        _validate_duration("max_duration_s", max_duration_s, 120)
+        _validate_duration("max_duration_s", max_duration_s, 13 * 3600)
         _validate_duration("stage_timeout_s", stage_timeout_s, 60)
         _validate_duration("stop_timeout_s", stop_timeout_s, 30)
         self.lockdown = lockdown
@@ -200,6 +204,7 @@ class TemperatureSource:
         self.factory = factory or _default_factory
         self.provenance = provenance
         self.source_version = source_version
+        self.use_iopm_temperature_contract = use_iopm_temperature_contract
         self.clock = clock
         self.interval_s = interval_s
         self.max_points = max_points
@@ -272,11 +277,16 @@ class TemperatureSource:
         watcher = None
         if self._stop_event is not None:
             async def watch_stop():
+                if isinstance(self._stop_event, asyncio.Event):
+                    await self._stop_event.wait()
+                    return
                 while not self._stop_event.is_set():
                     await asyncio.sleep(.01)
             watcher = asyncio.create_task(watch_stop())
         waiting = (pending, watcher) if watcher is not None else (pending,)
-        remaining = max(0, min(self.stage_timeout_s, self._deadline - time.monotonic()))
+        remaining = max(0, self._deadline - time.monotonic())
+        if stage != "interval":
+            remaining = min(self.stage_timeout_s, remaining)
         try:
             done, _ = await asyncio.wait(waiting, timeout=remaining,
                                          return_when=asyncio.FIRST_COMPLETED)
@@ -365,6 +375,12 @@ class TemperatureSource:
         except OverflowError:
             valid_number = False
         conversion = UNIT_CONVERSIONS.get(_normalized_unit(unit))
+        exact_iopm_path = self.use_iopm_temperature_contract and candidate["path"] == ["Temperature"]
+        battery_field = candidate["battery_field"] or exact_iopm_path
+        protocol_unit = exact_iopm_path and unit is _MISSING and type(value) is int
+        if protocol_unit:
+            conversion = (0.01, 0.0, "native_value / 100")
+            native_unit = "centi_celsius"
         display_value = None
         formula = None
         if valid_number and conversion is not None:
@@ -389,8 +405,9 @@ class TemperatureSource:
             reason = "Explicit-unit conversion produced a non-finite value"
         else:
             availability = "supported"
-            reason = "Same-level response unit metadata explicitly defines the conversion"
-        if not candidate["battery_field"]:
+            reason = ("IOPMPowerSource root Temperature is interpreted by the selected iOS protocol contract"
+                      if protocol_unit else "Same-level response unit metadata explicitly defines the conversion")
+        if not battery_field:
             display_value = None
             formula = None
             availability = "unknown_sensor"
@@ -400,14 +417,15 @@ class TemperatureSource:
             "native_value": _encode_temperature_native(value)[0],
             "native_python_type": type_name(value),
             "native_unit": native_unit,
-            "native_unit_status": "explicit" if conversion is not None else "unknown",
+            "native_unit_status": "protocol_contract" if protocol_unit else ("explicit" if conversion is not None else "unknown"),
+            "unit_contract": IOPM_TEMPERATURE_CONTRACT if protocol_unit else None,
             "unit_evidence_path": None if candidate["unit_path"] is _MISSING else candidate["unit_path"],
             "unit_evidence_value": None if unit is _MISSING else _encode_temperature_native(unit)[0],
             "sensor": _encode_temperature_native(candidate["sensor"])[0],
             "sensor_object": "IOPMPowerSource",
-            "sensor_kind": "battery_power_source" if candidate["battery_field"] else "unknown_sensor",
-            "sensor_evidence_path": candidate["path"] if candidate["battery_field"] else None,
-            "sensor_semantic_status": "field_named_accuracy_unverified" if candidate["battery_field"]
+            "sensor_kind": "battery_power_source" if battery_field else "unknown_sensor",
+            "sensor_evidence_path": candidate["path"] if battery_field else None,
+            "sensor_semantic_status": "field_named_accuracy_unverified" if battery_field
                                       else "unknown_sensor",
             "availability": availability,
             "display_value_c": display_value,
@@ -419,7 +437,10 @@ class TemperatureSource:
         diagnostics = [self._candidate_diagnostic(candidate) for candidate in candidates]
         displayable = [item for item in diagnostics if item["display_value_c"] is not None]
         metrics = {}
-        if len(displayable) == 1 and len(diagnostics) == 1:
+        exact_iopm = (self.use_iopm_temperature_contract and len(displayable) == 1
+                      and displayable[0]["field_path"] == ["Temperature"]
+                      and sum(item["sensor_kind"] == "battery_power_source" for item in diagnostics) == 1)
+        if len(displayable) == 1 and (len(diagnostics) == 1 or exact_iopm):
             item = displayable[0]
             metrics["temperature.battery_c"] = {
                 "key": "temperature.battery_c",
@@ -437,8 +458,10 @@ class TemperatureSource:
                 "availability": "supported",
                 "quality": "synthetic" if self.provenance == "synthetic" else "unverified",
                 "semantic_status": "synthetic_only" if self.provenance == "synthetic"
-                                   else "source_unit_explicit_accuracy_unverified",
+                                   else ("source_unit_contract_accuracy_unverified" if item["unit_contract"]
+                                         else "source_unit_explicit_accuracy_unverified"),
                 "conversion_formula": item["conversion_formula"],
+                "unit_contract": item["unit_contract"],
                 "unit_evidence_path": item["unit_evidence_path"],
                 "window": {"value": None, "unit": "s",
                            "reason": "Read snapshot; native measurement window is not reported"},
@@ -446,7 +469,7 @@ class TemperatureSource:
                 "reason": "Battery/power-source temperature only; not SoC, surface or process temperature",
             }
             availability = "supported"
-            reason = "One unambiguous battery temperature has explicit same-level unit evidence"
+            reason = item["reason"]
         elif len(displayable) > 1 or len(diagnostics) > 1:
             availability = "ambiguous"
             reason = "Multiple temperature candidates require explicit sensor selection; no arbitrary value chosen"

@@ -8,46 +8,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'collector'))
 from ios_backend import IOSBackend
 
 
-class IOSBridgeTests(unittest.TestCase):
-    def test_gpu_option_is_explicit_bounded_and_resets_between_plans(self):
-        from platform_capture import IOS_NETWORK_PROFILE,IOS_STREAM_PROFILE
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile=IOS_NETWORK_PROFILE)
-        self.assertFalse(backend._include_gpu)
-        profile=next(p for p in backend.capture_profiles if p['id']==IOS_NETWORK_PROFILE)
-        self.assertEqual(profile['options'][0]['id'],'include_gpu')
-        for invalid in ({'include_gpu':1},{'include_gpu':'true'},{'other':True},None):
-            with self.assertRaises(ValueError):backend.set_capture_options(invalid)
-        backend.set_capture_options({'include_gpu':True})
-        self.assertTrue(backend._include_gpu)
-        self.assertIn('设备/引擎',backend.capture_notice)
-        backend.set_capture_options({})
-        self.assertFalse(backend._include_gpu)
-        backend.set_capture_options({'include_gpu':True})
-        backend.set_capture_profile(IOS_STREAM_PROFILE)
-        self.assertFalse(backend._include_gpu)
-        with self.assertRaises(ValueError):backend.set_capture_options({'include_gpu':True})
+class IOSDeviceSpecificationTests(unittest.TestCase):
+    def test_nominal_ram_catalog_stays_local(self):
+        from ios_device_specs import nominal_ram, _RAM_GB
+        # 型号表默认留空：不写具体机型，也不暴露素材来源设备。
+        self.assertEqual(_RAM_GB, {})
+        for model in (None, {}, 'unknown', 'synthetic,1', ' synthetic,1'):
+            self.assertEqual(nominal_ram(model), {})
 
-    def test_gpu_uses_existing_combined_transport_only_when_selected(self):
-        from platform_capture import IOS_NETWORK_PROFILE
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile=IOS_NETWORK_PROFILE)
-        backend._stream_injected=False;backend.configure_capture_output('synthetic/report.jsonl')
-        transport=Mock();factory=Mock();factory.return_value.collect.return_value={'status':'complete'}
-        with patch.dict(sys.modules,{'perfcollectios':SimpleNamespace(IOSAdapter=factory),
-                'perfcollectios.combined_stream':SimpleNamespace(CombinedTransport=transport)}),patch('platform_evidence.publish_archive'):
-            backend.set_capture_options({'include_gpu':True})
-            backend.collect('s','d','a',Mock(),Mock())
-            transport.assert_called_once_with(Path('synthetic'),include_gpu=True,max_points=72,duration_s=15,include_network=True)
-            transport.reset_mock();backend.set_capture_options({})
-            backend.collect('s','d','a',Mock(),Mock())
-            self.assertFalse(transport.call_args.kwargs['include_gpu'])
+
+class IOSBridgeTests(unittest.TestCase):
+
 
     def test_environment_failure_blocks_all_device_calls_and_is_cached(self):
         checker = Mock(return_value={'ok': False, 'static_ready': False,
             'host': {'executable': 'fixture/python.exe'},
             'issues': [{'code': 'required_distribution_missing', 'name': 'pymobiledevice3'}]})
-        backend = IOSBackend(self.adapter, self.request_type, environment_checker=checker)
+        backend = IOSBackend(self.adapter, environment_checker=checker)
         for call in (backend.devices, backend.devices, lambda: backend.apps('phone'),
-                     lambda: backend.collect('s', 'phone', 'com.app', Mock(), Mock())):
+                     lambda: backend.validate_target('phone','com.app',Mock())):
             with self.assertRaisesRegex(RuntimeError, '不是未检测到手机.*pymobiledevice3'):
                 call()
         checker.assert_called_once_with(additional_requirements=('openpyxl',))
@@ -62,7 +41,7 @@ class IOSBridgeTests(unittest.TestCase):
 
     def test_environment_reset_and_preflight_recheck_without_readiness_promotion(self):
         checker = Mock(return_value={'ok': True, 'static_ready': True})
-        backend = IOSBackend(self.adapter, self.request_type, environment_checker=checker)
+        backend = IOSBackend(self.adapter, environment_checker=checker)
         self.adapter.discover.return_value = {'ok': True, 'devices': [{'serial': 'phone', 'state': 'synthetic'}]}
         self.assertFalse(backend.devices()[0]['performance_ready'])
         checker.return_value = {'ok': False, 'static_ready': False, 'issues': [{'code': 'sdk_source_contract_failed'}]}
@@ -74,9 +53,7 @@ class IOSBridgeTests(unittest.TestCase):
 
     def setUp(self):
         self.adapter = Mock(transport=SimpleNamespace(execution='synthetic'))
-        self.request_type = Mock()
-        self.request_type.interactive.return_value = 'request'
-        self.backend = IOSBackend(self.adapter, self.request_type)
+        self.backend = IOSBackend(self.adapter)
 
     def test_fixture_identity_is_never_promoted_to_real_device(self):
         devices = [{'serial': 'fixture', 'state': 'synthetic', 'execution': 'synthetic'}]
@@ -93,34 +70,6 @@ class IOSBridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'tool_unavailable: SDK missing'):
                 call()
 
-    def test_collect_maps_request_and_keeps_same_callback_and_stop(self):
-        emit, stop = object(), object()
-        self.backend.collect('session', 'device', 'bundle', emit, stop)
-        self.request_type.interactive.assert_called_once_with('session', 'device', 'bundle', event_budget=100000,
-            max_batches=10000, preflight_timeout_s=30, first_batch_timeout_s=30, read_timeout_s=30)
-        self.adapter.collect.assert_called_once_with('request', emit, stop)
-
-    def test_explicit_bounded_profile_limits_public_request_to_one_batch(self):
-        backend = IOSBackend(self.adapter, self.request_type, capture_profile='sdk_standard_paced_bounded')
-        backend.collect('session', 'device', 'bundle', object(), object())
-        self.assertEqual(self.request_type.interactive.call_args.kwargs['max_batches'], 1)
-        self.assertEqual(backend.event_capacity_profile, 'sdk_standard_paced_bounded')
-        with self.assertRaises(ValueError):
-            IOSBackend(self.adapter, self.request_type, capture_profile='unbounded')
-
-    def test_stream_mode_requires_output_and_forwards_time_window_request(self):
-        from unittest.mock import patch
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile='sdk_standard_paced_stream')
-        with self.assertRaisesRegex(RuntimeError,'证据目录'):
-            backend.collect('s','d','a',Mock(),Mock())
-        backend.configure_capture_output('synthetic/report.jsonl')
-        self.adapter.collect.return_value={'status':'complete'}
-        with patch('platform_evidence.publish_archive') as publish:
-            result=backend.collect('s','d','a',Mock(),Mock())
-        self.assertEqual(result['status'],'complete')
-        self.assertEqual(self.request_type.interactive.call_args.kwargs['max_batches'],120)
-        self.assertEqual(backend.event_capacity_profile,'sdk_standard_paced_stream')
-        publish.assert_called_once()
 
     def test_production_discovery_is_selectable_but_not_performance_ready(self):
         self.backend.execution = 'device_capture'
@@ -136,80 +85,76 @@ class IOSBridgeTests(unittest.TestCase):
         self.adapter.discover.return_value = {'ok':True, 'devices':[{'device_id':'private-key', 'state':'discovered'}]}
         runner = Mock()
         self.adapter.transport.discovery = SimpleNamespace(runner=runner)
-        runner.run.return_value = {'data':{'device':{'device_id':'private-key','model':'TestPhone1,1'}}}
+        def paired_model(operation, serial, app, stop, timeout):
+            if timeout < 4:
+                raise TimeoutError('Cold model lookup exceeded deadline')
+            return {'data':{'device':{'device_id':serial,'model':'TestPhone1,1'}}}
+        runner.run.side_effect = paired_model
         for _ in range(2):
             self.assertEqual(self.backend.devices()[0]['model'], 'TestPhone1,1')
         self.assertEqual(runner.run.call_count, 1)
         self.assertEqual(runner.run.call_args.args[:3], ('trust_status','private-key',None))
 
-    def test_public_stream_constructs_cpu_enabled_transport_without_extra_request(self):
-        from unittest.mock import patch
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile='sdk_standard_paced_stream')
-        backend._stream_injected=False
-        backend.configure_capture_output('synthetic/report.jsonl')
-        transport=Mock()
-        live=Mock()
-        live.collect.return_value={'status':'complete'}
-        factory=Mock(return_value=live)
-        modules={'perfcollectios':SimpleNamespace(IOSAdapter=factory),
-                 'perfcollectios.stream_transport':SimpleNamespace(PersistentSysmonTransport=transport)}
-        with patch.dict(sys.modules,modules), patch('platform_evidence.publish_archive'):
-            backend.collect('s','d','a',Mock(),Mock())
-        transport.assert_called_once_with(Path('synthetic'),max_points=120,duration_s=60,
-                                           interval_ms=1000,include_cpu=True,
-                                           include_process_memory=True,include_process_io=True)
-        factory.assert_called_once_with(transport.return_value)
-        self.assertEqual(self.request_type.interactive.call_count,1)
-        self.assertIn('CPU',backend.capture_notice)
-        self.assertEqual(backend.default_capture_window['rounds'],120)
-
-    def test_preflight_metadata_and_target_gate(self):
-        self.adapter.preflight.return_value = {'ok':True, 'device':{'model':'iPhone-model','os_version':'16.7'}}
-        self.backend.prepare('phone')
-        self.assertEqual(self.backend.device_info('phone')['system_version'], '16.7')
-        self.adapter.preflight.return_value = {'ok':False, 'code':'target_not_debuggable', 'reason':'denied'}
-        with self.assertRaisesRegex(RuntimeError, 'target_not_debuggable'):
-            self.backend.validate_target('phone','com.test.app',None)
-        self.backend.reset()
-        self.assertIsNone(self.backend.device_info('phone'))
-
-    def test_short_stream_remains_explicitly_available(self):
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile='sdk_standard_paced_stream',stream_window='short')
-        self.assertEqual(backend.default_capture_window['rounds'],3)
-        self.assertEqual(backend.default_capture_window['timeout_s'],15)
-        with self.assertRaises(ValueError):
-            IOSBackend(self.adapter,self.request_type,capture_profile='sdk_standard_paced_stream',stream_window='infinite')
-
-    def test_graphics_profile_switch_preserves_short_sysmon_option(self):
-        from platform_capture import IOS_GRAPHICS_PROFILE,IOS_STREAM_PROFILE
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile=IOS_STREAM_PROFILE,stream_window='short')
-        self.assertIn('3',backend.capture_profiles[0]['start_label'])
-        backend.set_capture_profile(IOS_GRAPHICS_PROFILE)
-        self.assertEqual(backend.default_capture_window['duration_s'],10)
-        self.assertEqual(backend.event_capacity_profile,IOS_GRAPHICS_PROFILE)
-        backend.set_capture_profile(IOS_STREAM_PROFILE)
-        self.assertEqual(backend.default_capture_window['rounds'],3)
-        with self.assertRaises(ValueError):backend.set_capture_profile('unbounded')
-
-    def test_graphics_context_checks_do_not_require_sysmon_preflight(self):
-        from platform_capture import IOS_GRAPHICS_PROFILE
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile=IOS_GRAPHICS_PROFILE)
-        backend._stream_injected=False
-        discovery=Mock()
-        discovery.preflight.return_value={'ok':True,'device':{'model':'fixture','os_version':'26'}}
-        self.adapter.transport.discovery=discovery
-        backend.prepare('d');backend.validate_target('d','a',Mock())
-        self.assertEqual(discovery.preflight.call_count,2)
+    def test_revalidate_connection_preserves_selected_network_and_metadata(self):
+        from platform_paths import platform_root, use_backend_source
+        use_backend_source(platform_root('ios'), 'perfcollectios')
+        from perfcollectios.pmd_transport import PymobiledeviceTransport
+        runner = Mock(connection_type='Network', execution='synthetic')
+        device = {'device_id': 'phone', 'transport': 'network', 'paired': True}
+        runner.run.return_value = {'data': {'device': device, 'paired': True}}
+        self.adapter.transport = PymobiledeviceTransport(runner, connection_type='Network')
+        self.backend._device_info['phone'] = {'ram_total_bytes': 8 << 30, 'metadata': device}
+        before = self.backend.device_info('phone')
+        self.assertEqual(self.backend.revalidate_connection('phone'), 'phone')
+        self.assertEqual(runner.run.call_args.args[:3], ('trust_status', 'phone', None))
+        self.assertEqual(self.backend.device_info('phone'), before)
         self.adapter.preflight.assert_not_called()
-        self.assertEqual(backend.device_info('d')['system_version'],'26')
+        self.adapter.apps.assert_not_called()
+        for change in ({'transport': 'usb'}, {'device_id': 'other'}, {'paired': False}):
+            runner.run.return_value = {'data': {'device': device | change, 'paired': True}}
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                self.backend.revalidate_connection('phone')
+            self.assertEqual(self.backend.device_info('phone'), before)
+        self.adapter.transport.connection_type = 'USB'
+        runner.run.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, '连接方式已变更'):
+            self.backend.revalidate_connection('phone')
+        runner.run.assert_not_called()
 
-    def test_graphics_constructs_own_transport_and_keeps_stream_archive(self):
-        from platform_capture import IOS_GRAPHICS_PROFILE
-        backend=IOSBackend(self.adapter,self.request_type,capture_profile=IOS_GRAPHICS_PROFILE)
-        backend._stream_injected=False;backend.configure_capture_output('synthetic/report.jsonl')
-        transport=Mock();factory=Mock();factory.return_value.collect.return_value={'status':'complete'}
-        with patch.dict(sys.modules,{'perfcollectios':SimpleNamespace(IOSAdapter=factory),
-                'perfcollectios.graphics_stream':SimpleNamespace(GraphicsTransport=transport)}), patch('platform_evidence.publish_archive'):
-            backend.collect('s','d','a',Mock(),Mock())
-        transport.assert_called_once_with(Path('synthetic'),max_points=12,duration_s=10)
-        self.assertEqual(self.request_type.interactive.call_args.kwargs['max_batches'],12)
+    def test_prepare_copies_only_current_devices_ram_and_preserves_unknown(self):
+        self.backend._adapter_injected=False
+        prepare=Mock()
+        self.adapter.transport.prepare_workspace=prepare
+        for size in (8 << 30,None):
+            device={'device_id':'example','ram_total_bytes':size,'cpu_count':6,'screen_resolution':'1000x2000',
+                'fields':{'ram_total_bytes':{'value':size,'availability':'supported' if size else 'unknown'},
+                          'network_status':{'value':'wifi_link_active','availability':'supported' if size else 'unknown',
+                                            'semantics':'wifi_link_state_only'}}}
+            prepare.return_value={'ok':True,'paired':True,'device':device,
+                'apps_error':{'code':'service_unavailable','reason':'catalog unavailable'}}
+            with patch.object(self.backend,'_check_environment'), patch('ios_backend.nominal_ram', return_value={'ram_nominal_gb':8,'ram_nominal_source':'https://example.test/spec'}):
+                self.assertEqual(self.backend.prepare('example'),'example')
+            self.assertEqual(prepare.call_args.args[0],'example')
+            self.assertEqual(self.backend.device_info('example')['apps_error']['code'],'service_unavailable')
+            self.assertEqual(self.backend.device_info('example')['ram_total_bytes'],size)
+            self.assertEqual(self.backend.device_info('example')['ram_nominal_gb'],8)
+            self.assertEqual(self.backend.device_info('example')['cpu_count'],6)
+            self.assertEqual(self.backend.device_info('example')['screen_resolution'],'1000x2000')
+            self.assertEqual('network_state' in self.backend.device_info('example'),bool(size))
+            if size:self.assertEqual(self.backend.device_info('example')['network_state']['display_label'],'Wi-Fi 链路已连接')
+        self.assertEqual(prepare.call_count,2)
+        for value,semantics,expected in (
+                ('wifi_associated','wifi_association_only','Wi-Fi 已连接'),
+                ('wifi_not_associated','wifi_association_only','Wi-Fi 未连接'),
+                ('wifi_associated','driver_properties_only',None)):
+            device['fields']['network_status']={'value':value,'semantics':semantics,'availability':'supported'}
+            with patch.object(self.backend,'_check_environment'):
+                self.backend.prepare('example')
+            info=self.backend.device_info('example')
+            self.assertEqual(info.get('network_state',{}).get('display_label'),expected)
+            self.assertNotIn('radio_technology',info.get('network_state',{}))
+
+    def test_preparation_uses_usb_and_direct_app_prompt(self):
+        from ios_workspace import IOS_CAPTURE_POLICY
+        self.assertEqual(IOS_CAPTURE_POLICY.connection_label,'USB')
+        self.assertEqual(IOS_CAPTURE_POLICY.target_prompt,'请选择应用，并保持被测场景在手机前台。')

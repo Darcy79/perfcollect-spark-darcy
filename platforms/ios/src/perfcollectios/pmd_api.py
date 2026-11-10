@@ -3,16 +3,18 @@
 No SDK import or device I/O at module import. Fake SDKs exercise the same call path.
 Only USB discovery, existing pairing validation and read-only app Lookup are used.
 """
+import asyncio
 import importlib.metadata
 import time
 
 from .transport import TransportError
 from .mux_budget import install_mux_budget
-from .projection import device_info
+from .projection import device_info, prepare_screen
 
 SDK_VERSION = "11.32.0"
 MAX_IPC_BYTES = 1024 * 1024
 APP_ATTRIBUTES = ("CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName", "CFBundleVersion")
+WORKSPACE_APPS_TIMEOUT_S = 10
 
 
 def classify_error(exc):
@@ -69,6 +71,10 @@ class PmdSDK:
         self.connect = create_using_usbmux
         self.proxy = InstallationProxyService
 
+    def diagnostics(self,client):
+        from pymobiledevice3.services.diagnostics import DiagnosticsService
+        return DiagnosticsService(client)
+
 
 def _identifier(value):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= 1024
@@ -88,13 +94,46 @@ def _app_map(value):
     return value
 
 
+async def _user_catalog(service):
+    await service.connect()
+    started = time.monotonic_ns()
+    lookup = _app_map(await service.lookup(options={"ApplicationType": "User",
+                                                    "ReturnAttributes": list(APP_ATTRIBUTES)}))
+    return {"lookup_result": lookup,
+            "lookup_options": {"ApplicationType": "User", "ReturnAttributes": list(APP_ATTRIBUTES)},
+            "query_host_started_monotonic_ns": started, "query_host_received_monotonic_ns": time.monotonic_ns(),
+            "developer_services_required": False, "developer_mode": "not queried/not required by this route",
+            "evidence_kind": "SDK decoded LookupResult; not original plist wire bytes"}
+
+
+async def _workspace_catalog(client, sdk):
+    service = None
+    error = None
+    catalog = None
+    try:
+        async with asyncio.timeout(WORKSPACE_APPS_TIMEOUT_S):
+            service = sdk.proxy(client)
+            catalog = await _user_catalog(service)
+    except Exception as exc:
+        error = {"code": classify_error(exc), "reason": str(exc)[:512] or type(exc).__name__}
+    finally:
+        if service is not None:
+            try:
+                async with asyncio.timeout(2):
+                    await service.close()
+            except Exception as exc:
+                error = error or {"code": "cleanup_failed", "reason": "InstallationProxy close failed"}
+                error["cleanup_error_type"] = type(exc).__name__
+    return {"apps_error": error} if error is not None else {"app_catalog": catalog}
+
+
 async def perform_operation(request, sdk):
     """One SDK context per operation. All open resources close even on Lookup failure."""
     operation = request.get("operation")
     connection_type = request.get("connection_type", "USB")
     if connection_type not in ("USB", "Network"):
         raise TransportError("protocol_error", "Connection type must be explicit USB or Network")
-    if operation not in ("discover", "trust_status", "preflight", "apps", "sample"):
+    if operation not in ("discover", "trust_status", "prepare_device", "prepare_workspace", "preflight", "apps", "sample"):
         raise TransportError("protocol_error", "Unknown worker operation")
     if operation == "discover":
         devices = await sdk.list_devices()
@@ -117,6 +156,8 @@ async def perform_operation(request, sdk):
     app_id = request.get("app_id")
     if not _identifier(serial) or (app_id is not None and not _identifier(app_id)):
         raise TransportError("protocol_error", "Explicit device ID and valid optional app ID required")
+    if operation == "prepare_workspace" and app_id is not None:
+        raise TransportError("protocol_error", "Workspace preparation only accepts a device target")
     if operation == "sample" and app_id is None:
         raise TransportError("target_disappeared", "Sample requires explicit selected application")
     client = service = None
@@ -134,24 +175,29 @@ async def perform_operation(request, sdk):
         if not isinstance(values, dict):
             raise TransportError("protocol_error", "Lockdown device values are not a mapping")
         device = device_info(serial, values, connection_type)
-        if operation == "trust_status":
-            return {"device":device, "paired":True, "pairing_action":"none",
-                    "developer_mode":"not queried", "performance_ready":False,
-                    "evidence_kind":"existing lockdown identity/trust snapshot, not performance readiness"}
+        if operation in ("prepare_device", "prepare_workspace"):
+            from .device_ram import prepare_ram
+            from .device_network import prepare_network
+            ram=await prepare_ram(client,sdk.diagnostics)
+            device['ram_total_bytes']=ram['value']
+            device['fields']['ram_total_bytes']=ram
+            network=await prepare_network(client,sdk.diagnostics)
+            device['network_status']=network['value']
+            device['fields']['network_status']=network
+            await prepare_screen(client, device)
+        if operation in ("trust_status", "prepare_device", "prepare_workspace"):
+            prepared = {"device": device, "paired": True, "pairing_action": "none",
+                        "developer_mode": "not queried", "performance_ready": False,
+                        "evidence_kind": "existing lockdown identity/trust snapshot, not performance readiness"}
+            if operation == "prepare_workspace":
+                prepared.update(await _workspace_catalog(client, sdk))
+            return prepared
         service = sdk.proxy(client)
-        # Explicit connect plus finally close handles a partially failed service connection.
-        await service.connect()
-        started = time.monotonic_ns()
-        lookup = _app_map(await service.lookup(options={"ApplicationType": "User",
-                                                       "ReturnAttributes": list(APP_ATTRIBUTES)}))
-        received = time.monotonic_ns()
-        if app_id is not None and app_id not in lookup:
+        # The outer finally closes even a partially connected service.
+        catalog = await _user_catalog(service)
+        if app_id is not None and app_id not in catalog["lookup_result"]:
             raise TransportError("target_disappeared", "Selected app is absent from visible User application LookupResult")
-        return {"device": device, "lookup_result": lookup,
-                "lookup_options": {"ApplicationType": "User", "ReturnAttributes": list(APP_ATTRIBUTES)},
-                "query_host_started_monotonic_ns": started, "query_host_received_monotonic_ns": received,
-                "developer_services_required": False, "developer_mode": "not queried/not required by this route",
-                "evidence_kind": "SDK decoded LookupResult; not original plist wire bytes"}
+        return {"device": device, **catalog}
     finally:
         cleanup_errors = []
         try:

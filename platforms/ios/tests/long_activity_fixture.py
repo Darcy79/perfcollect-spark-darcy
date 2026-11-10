@@ -38,7 +38,7 @@ class ContinuousData:
         for name,columns in [('os-signpost',self.main),('os-signpost-arg',self.arg)]:
             self.schema+=op(0x68)*2+push(name.encode()+b'\0')[0]+b''.join(push(c.encode()+b'\0')[0] for c in columns)+op(0x69,len(columns))+op(1)
 
-    def packet(self,index,*,no_frames=False):
+    def packet(self,index,*,no_frames=False,padding_noops=60000):
         body=(self.schema if index==0 and not no_frames else b'')
         rows=([self.metadata] if index==0 else [])+self.rows
         if not no_frames:
@@ -48,7 +48,7 @@ class ContinuousData:
                 end=old==self.times[-1]
                 values[columns.index('time')]=(1000000000000+index*24000000+(23999999 if end else 0)).to_bytes(8,'little')
                 body+=b''.join(encode_native(v) for v in values)+op(2,0 if row['table']=='os-signpost' else 1)
-        body+=op(5)*60000  # Stateless protocol noop, not a VM reset or new table.
+        body+=op(5)*padding_noops  # Stateless protocol noop, not a VM reset or new table.
         return [body[i:i+96*1024] for i in range(0,len(body),96*1024)]
 
 

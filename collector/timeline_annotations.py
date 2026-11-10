@@ -99,7 +99,11 @@ class AnnotationStore:
             with open(report, encoding="utf-8") as stream:
                 for line in stream:
                     try:
-                        value = json.loads(line).get("t_ms")
+                        row = json.loads(line)
+                        # Platform charts and sidecars share source-relative milliseconds.
+                        if row.get("format") == "perfcollect-platform-v1":
+                            return 0
+                        value = row.get("t_ms")
                         if value is not None:
                             return max(0, int(float(value)))
                     except (AttributeError, json.JSONDecodeError, TypeError,

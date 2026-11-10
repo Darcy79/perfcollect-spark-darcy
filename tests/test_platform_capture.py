@@ -22,6 +22,16 @@ class TestPlatformCapture(unittest.TestCase):
         self.receiver.close()
         self.temp.cleanup()
 
+    def test_ios_sidecar_capacity_status_cannot_change_other_platform_state(self):
+        self.receiver.emit(self.events[0])
+        event=copy.deepcopy(self.events[1])
+        event['event']='diagnostic'
+        event['payload']={'kind':'ios_sidecar_status_v1','source':'network_state',
+                          'availability':'unavailable','reason':'point_limit','point_count':2160}
+        with self.assertRaisesRegex(ValueError,'Invalid iOS sidecar'):
+            self.receiver.emit(event)
+        self.assertEqual(self.receiver.seq,1)
+
     def test_bounded_ios_large_event_durable_readback_and_replay(self):
         path = Path(self.temp.name) / 'ios.jsonl'
         events = copy.deepcopy(self.events)

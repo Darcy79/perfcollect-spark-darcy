@@ -8,6 +8,12 @@ import math
 import re
 
 PROFILE = 'continuous_metrics_v1'
+DEFAULT_RAW_RETENTION_BYTES = 4 * 1024**2
+RAW_RETENTION_BYTES = (DEFAULT_RAW_RETENTION_BYTES, 16 * 1024**2, 32 * 1024**2)
+PROJECTION_REF_ENCODING = 'projection_ref_v1'
+MANUAL_END_CONDITION = 'manual_stop'
+MANUAL_READY_FORMAT = 'ios-continuous-ready-v1'
+COREPROFILE_FRAME_SOURCE = 'coreprofile_system_graphics'
 SAFE_INTEGER = 2**53 - 1
 SOURCES = ('app_frames', 'sysmon', 'network', 'graphics')
 PHASES = ('startup_timeout_s', 'stop_grace_s', 'derive_grace_s',
@@ -37,9 +43,29 @@ def validate_request(request):
     if request['profile'] != PROFILE:
         raise ValueError('unsupported continuous profile')
     config = request['continuous']
+    if type(config) is not dict:raise ValueError('continuous: expected object')
+    version=config.get('schema_version')
+    extra=('raw_retention_bytes',) if version==2 else ()
+    coreprofile='frame_source' in config
+    if coreprofile:
+        extra+=('frame_source',)
+        if config['frame_source']!=COREPROFILE_FRAME_SOURCE or config.get('mode')!='capture':
+            raise ValueError('unsupported continuous frame source')
+    explicit_manual = 'stop_policy' in config
+    manual = explicit_manual or (version == 2 and 'end_condition' in config)
+    if explicit_manual:
+        if config['stop_policy'] != 'manual':
+            raise ValueError('Unsupported stop policy')
+        extra += ('stop_policy',)
+    if manual:
+        extra += ('end_condition', 'progress_timeout_s')
+    if version==2 and 'delivery_encoding' in config:
+        extra+=('delivery_encoding',)
+        if config['delivery_encoding']!=PROJECTION_REF_ENCODING:
+            raise ValueError('unsupported delivery encoding')
     _fields(config, ('schema_version', 'run_id', 'mode', 'duration_s', *PHASES,
-                     'storage', 'limits', 'freshness', 'sources'), 'continuous')
-    if type(config['schema_version']) is not int or config['schema_version'] != 1:
+                     'storage', 'limits', 'freshness', 'sources', *extra), 'continuous')
+    if type(version) is not int or version not in (1,2):
         raise ValueError('unsupported continuous schema')
     run_id = config['run_id']
     if (not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}', run_id)
@@ -47,13 +73,25 @@ def validate_request(request):
         raise ValueError('invalid run_id')
     if config['mode'] not in ('capture', 'receive_diagnostic'):
         raise ValueError('invalid capture mode')
-    for name in ('duration_s', *PHASES):
+    if version==2:
+        if config['mode']!='capture':raise ValueError('schema 2 requires ordinary capture')
+        if type(config['raw_retention_bytes']) is not int or config['raw_retention_bytes'] not in RAW_RETENTION_BYTES:
+            raise ValueError('raw_retention_bytes must be 4, 16 or 32 MiB')
+    if manual:
+        if (config['end_condition'] != MANUAL_END_CONDITION or config['duration_s'] is not None
+                or config['mode'] != 'capture'):
+            raise ValueError('Manual capture requires end_condition=manual_stop and null duration_s')
+        _integer(config['progress_timeout_s'],'progress_timeout_s')
+    else:_integer(config['duration_s'],'duration_s')
+    for name in PHASES:
         _integer(config[name], name)
     for section, fields in (('storage', STORAGE), ('limits', LIMITS)):
         _fields(config[section], fields, section)
         for name in fields:
             _integer(config[section][name], section + '.' + name)
     storage, limits = config['storage'], config['limits']
+    if version==2 and config['raw_retention_bytes']>storage['max_data_bytes']:
+        raise ValueError('retention exceeds native storage budget')
     if storage['max_data_bytes'] + storage['finalization_reserve_bytes'] >= storage['max_archive_bytes']:
         raise ValueError('archive must also budget derived evidence and finalization')
     if storage['segment_max_data_bytes'] > storage['max_data_bytes']:
@@ -90,8 +128,10 @@ def validate_request(request):
             raise ValueError(source + ': enabled/required must be boolean')
         if policy['required'] and not policy['enabled']:
             raise ValueError(source + ': required source is disabled')
-        if source in ('app_frames', 'sysmon') and not (policy['enabled'] and policy['required']):
+        if source=='sysmon' and not (policy['enabled'] and policy['required']):
             raise ValueError(source + ': required for the multi-metric long session')
+        if source=='app_frames' and (not policy['enabled'] or policy['required']==coreprofile):
+            raise ValueError('app_frames: CoreProfile requires an optional enabled source; Activity requires a mandatory source')
         if source == 'app_frames':
             if policy['interval_ms'] is not None:
                 raise ValueError('app_frames is event-driven')
@@ -99,13 +139,16 @@ def validate_request(request):
             _integer(policy['interval_ms'], source + '.interval_ms')
             if policy['interval_ms'] > 60_000:
                 raise ValueError(source + ': interval exceeds one minute')
-    parent = config['duration_s'] + sum(config[name] for name in PHASES)
+    if manual and not 3*config['sources']['sysmon']['interval_ms']<=1000*config['progress_timeout_s']<=120_000:
+        raise ValueError('Manual progress timeout must cover three Sysmon intervals and be at most 120 seconds')
+    parent = (0 if manual else config['duration_s']) + sum(config[name] for name in PHASES)
     if parent > SAFE_INTEGER:
         raise ValueError('parent deadline exceeds JSON-safe range')
     return deepcopy(request)
 
 
 def parent_deadline_seconds(request):
-    """Whole capture-worker deadline, not the separate target-preparation phase."""
+    """Timed worker deadline, or None when the parent owns phased manual deadlines."""
     config = validate_request(request)['continuous']
+    if config.get('end_condition')==MANUAL_END_CONDITION:return None
     return config['duration_s'] + sum(config[name] for name in PHASES)

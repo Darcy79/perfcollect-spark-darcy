@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 2026-11-07
+
+- 受控 N60 在会话首事件回执后再检查取消，启动前取消保留零点终态。最后一轮已确认并收到结束标记时，继续核对自然退出，避免发送冗余定向控制。
+- 定向控制异常后仍在原有超时与配额内排空，停止后的新轮次不回执，失败原因和已确认前缀保留。目标变化拒收且不修改调用方停止 Event。增加停止回归，并扩展合成公共路径回放，覆盖实际接收器与归档读回。
+- 本地采样命令退出后，管道仍有数据时继续排空。仅连续无数据才消耗继承管道的收尾宽限，避免慢回执提前截断原文。
+
+## 2026-11-06
+
+- 可选 preflight 设备元数据新增 ram_total_bytes、cpu_hardware、screen_resolution，统一包含 value/source/reason；额外一次整体3秒有界只读批量查询，从 /proc/meminfo 的 MemTotal、/proc/cpuinfo 的 Hardware 与 SP_daemon -screen 的 activeMode 映射，不从型号、磁盘容量、ABI或刷新率推断。
+- 缺失、失败、无效、歧义及不完整响应保留空值和原因，不阻断预检或改变采集路径；连接方式沿用 HDC 探测，显示缓存与取消保持原语义。新增7项模拟器回归，旧离线预检命令预算同步为4次；本轮无设备操作或提交推送。
 ## 2026-10-26
 
 - HarmonyAdapter新增prepare_app_owned/collect_app_owned受控普通App N60公共事件接口，复用既有owned驱动，绑定准确准备身份/参数/后端；同步ACK、调用方Event、独占原文目录与终态三文件spool引用接线完成，N30默认与设备probe_required保持。

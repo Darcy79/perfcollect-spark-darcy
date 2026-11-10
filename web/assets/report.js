@@ -54,7 +54,7 @@
       // 变化检测（v36）：按 name+points+size+mtime+remark 组签名，无变化直接跳过
       // 重建——保留滚动位置与选中态，历史列表真正"无感刷新"
       var sig = next.map(function (x) {
-        return x.name + '|' + x.points + '|' + x.size_kb + '|' + x.mtime + '|' + (x.remark || '') + '|' + x.platform;
+        return x.name + '|' + x.points + '|' + x.size_kb + '|' + x.mtime + '|' + (x.remark || '') + '|' + x.platform + '|' + !!x.is_recording;
       }).join('\n');
       if (sig === lastRunsSig) return;
       var isFirst = lastRunsSig === null;
@@ -70,12 +70,16 @@
         }
       }
       allRuns = next;
-      renderRuns();
+      renderRuns(isFirst);
+      if(isFirst && !selected && !location.hash.match(/^#name=/)){
+        var recent=next.find(function(run){return !run.is_recording;});
+        if(recent)selectRun(recent.name);
+      }
     }).catch(function () {});
   }
 
   // 按关键词（备注/文件名）与日期范围过滤，然后渲染列表
-  function renderRuns() {
+  function renderRuns(animate) {
     var kw = document.getElementById('filter-keyword').value.trim().toLowerCase();
     var startDate = document.getElementById('filter-start').value;   // "2026-08-12" 或 ""
     var endDate = document.getElementById('filter-end').value;
@@ -107,12 +111,13 @@
         : '<div class="empty">暂无采集记录</div>';
       return;
     }
-    filtered.forEach(function (run) {
+    filtered.forEach(function (run,index) {
       // v48（UI优化 1.5）：备注去重——有备注时标题只显示备注（文件名已在 ✎ 悬停可见），
       // 去掉原来"备注 (文件名)" + 单独"📝 备注"的两处重复，列表项从 3 行减到 2 行。
       // 全部 createElement + textContent 构建（备注来自用户输入，免疫注入）。
       var el = document.createElement('div');
       el.className = 'run-item' + (selected === run.name ? ' active' : '');
+      if(animate===true){el.classList.add('run-reveal');el.style.animationDelay=Math.min(index,12)*28+'ms';}
       var nameRow = document.createElement('div');
       nameRow.className = 'run-name';
       var title = document.createElement('span');
@@ -253,7 +258,7 @@
       labelEl.classList.add('label-pending');
     }
     setPlaceholder(PH_LOADING, true);
-    fetch('/api/report?name=' + encodeURIComponent(name)).then(function (r) { return r.json(); })
+    fetch('/api/report?view=charts&name=' + encodeURIComponent(name)).then(function (r) { return r.json(); })
       .then(function (rows) {
         if (seq !== loadingSeq) return;   // 已有更新的加载，丢弃慢响应
         // 业务层错误：服务端返回 {"error": ...}（bad name/路径/文件缺失等），单独提示
@@ -497,22 +502,27 @@
     var oldCards=box.querySelector('.platform-metric-grid');if(oldCards)window.PerfPlatformCards.dispose(oldCards);
     box.textContent = ''; box.style.display = 'block';
     document.getElementById('compare-panel').style.display = 'none';
-    var samples = [], end = null;
-    rows.forEach(function (r) {
-      if (r.event === 'sample_batch') samples = samples.concat(r.payload.samples);
-      if (r.event === 'session_end') end = r.payload;
-    });
+    var model=window.PerfReportModel.fromRows(rows), samples=model.samples, end=model.end;
     var title = document.createElement('h2');
     title.textContent = (platformLabels[rows[0].platform] || '平台信息未记录') + ' · ' + samples.length + ' 个原始样本' + (' · ' + window.PerfFormats.executionLabel(rows[0].execution));
     box.appendChild(title);
-    if(rows[0].evidence_status){var evidenceNote=document.createElement('p');evidenceNote.textContent=rows[0].evidence_status.reason;evidenceNote.style.color=rows[0].evidence_status.complete?'#81c784':'#ff8a80';box.appendChild(evidenceNote);}
+    if(rows[0].evidence_status){
+      var evidenceNote=document.createElement('p');evidenceNote.textContent=rows[0].evidence_status.reason;box.appendChild(evidenceNote);
+      if(rows[0].evidence_status.verification_pending){
+        var verify=document.createElement('button');verify.textContent='校验原始证据';box.appendChild(verify);
+        verify.onclick=function(){verify.disabled=true;evidenceNote.textContent='正在校验原始证据，图表可继续查看…';
+          fetch('/api/report-evidence?name='+encodeURIComponent(name)).then(function(r){return r.json();}).then(function(status){
+            evidenceNote.textContent=status.reason||status.error||'校验未返回结果';verify.disabled=false;
+          }).catch(function(){evidenceNote.textContent='校验请求失败，请重试';verify.disabled=false;});};
+      }
+    }
     var attributionNote = document.createElement('p');
     attributionNote.className = 'platform-chart-note';
     attributionNote.textContent = '各指标保留原始采集范围；概览按有效观测逐点统计。' + (samples.length ? ' 时钟：' + Array.from(new Set(samples.map(function(s){return s.source_timestamp.clock_domain;}))).join(' / ') : '');
     box.appendChild(attributionNote);
-    if(samples.length){var target=samples[samples.length-1].target||{},targetLine=document.createElement('p');targetLine.textContent='后端报告目标：'+(target.app_id||'未提供')+' · PID '+(target.process_id==null?'未提供':target.process_id)+'（进程/小程序归属以原始证据为准）';box.appendChild(targetLine);
+    if(samples.length){var target=samples[samples.length-1].target||{},targetLine=document.createElement('p');targetLine.textContent='后端报告目标：'+(target.app_id||'未提供')+ (rows[0].platform==='ios'?'':' · PID '+(target.process_id==null?'未提供':target.process_id))+'（进程/小程序归属以原始证据为准）';box.appendChild(targetLine);
       var selected=(samples[samples.length-1].hosted_target||{}).user_selection;
-      if(selected){var selectionLine=document.createElement('p');selectionLine.textContent='用户选择进程：'+selected.process_name+' · PID '+selected.pid+'；小游戏归属未自动确认，FPS渲染目标需另行验证。';box.appendChild(selectionLine);}}
+      if(selected){var selectionLine=document.createElement('p');selectionLine.textContent='用户选择进程：'+selected.process_name+ (rows[0].platform==='ios'?'':' · PID '+selected.pid)+'；小游戏归属未自动确认，FPS渲染目标需另行验证。';box.appendChild(selectionLine);}}
     var probeInfo=rows.find(function(r){return r.event==='session_info' && r.payload && r.payload.public_notice;});if(probeInfo){var notice=document.createElement('p');notice.className='platform-chart-note';notice.textContent='采集模式：'+probeInfo.payload.public_notice;box.appendChild(notice);}
     var hostedEvent = rows.find(function(r){return r.payload && r.payload.hosted_target;});
     if (hostedEvent) {
@@ -523,8 +533,9 @@
     var device = rows[0].device_info;
     if (device && typeof device === 'object') {
       var deviceLine = document.createElement('p');
-      deviceLine.textContent = '设备：' + (device.model || '未获取') + ' · 系统：' + (device.system_version || '未获取') + '（采集前读取）';
+      deviceLine.textContent = window.PerfCharts.deviceInfoLines(device).filter(function(row){return row.label!=='网络';}).map(function(row){return row.label+'：'+row.value;}).join(' · ');
       box.appendChild(deviceLine);
+      if(device.network_state){var networkBadge=document.createElement('span');window.PerfNetworkStatus.update(networkBadge,device.network_state,false);box.appendChild(networkBadge);}
     }
     var state = document.createElement('p');
     state.textContent = end ? ('采集状态：' + ({complete:'完成',failed:'失败',cancelled:'已取消'}[end.status] || end.status) + ' · ' + end.reason) : '不完整：未收到采集终态';
@@ -535,21 +546,17 @@
       box.appendChild(emptyReason);
     }
     var audit=document.createElement('div');box.appendChild(audit);window.PerfPlatformSummary.render(audit,samples);
-    var descriptors={}, changed=[], signatures={};
-    var cardPoints=samples.map(function(s){var values={};Object.keys(s.metrics).forEach(function(k){
-      var m=s.metrics[k], sig=window.PerfCharts.metricSignature(m);
-      if(signatures[k] && signatures[k]!==sig && changed.indexOf(k)<0)changed.push(k);
-      signatures[k]=sig;descriptors[k]=m;values[k]=m.value;
-    });return {time:s.source_timestamp.value,values:values,observation_mode:s.observation_mode,observation_source:s.observation_source};});
-    if(samples.some(function(s){return !!s.observation_source;}))cardPoints.sort(function(a,b){return a.time-b.time;});
+    var descriptors=model.descriptors,changed=model.changed,cardPoints=model.points;
     var cards=document.createElement('div');cards.className='platform-metric-grid';box.appendChild(cards);
     var cardNote=document.createElement('p');cardNote.className='platform-chart-note';cardNote.textContent='折线连接相邻观测，缺数与明显时间间隙断开；范围未确认的指标不作应用归因。';box.appendChild(cardNote);
-    if(samples.length)window.PerfPlatformCards.render(cards,descriptors,cardPoints,cardPoints[0].time,samples[0].source_timestamp.unit,changed,true,name);
+    if(samples.length)window.PerfPlatformCards.render(cards,descriptors,cardPoints,model.origin,model.unit,changed,true,name,rows[0].platform,true,model.networkObservations);
 
     if(end){var offline=document.createElement('a');offline.href='/api/platform-html?name='+encodeURIComponent(name);offline.download='perfcollect-platform-report.html';offline.textContent='下载离线HTML报告';offline.style.display='block';offline.style.margin='12px 0';box.appendChild(offline);}
+    if(end){var csv=document.createElement('a');csv.href='/api/platform-csv?name='+encodeURIComponent(name);csv.download='perfcollect-platform-observations.csv';csv.textContent='下载原始指标CSV';csv.style.display='block';box.appendChild(csv);}
     var download = document.createElement('a');
     download.href = '/api/zip?name=' + encodeURIComponent(name); download.textContent = '下载报告原始证据 ZIP';
     download.style.display = 'block'; download.style.margin = '12px 0'; box.appendChild(download);
+    if(rows[0].platform==='ios')return;
     var raw=document.createElement('details');raw.className='platform-raw';var rawTitle=document.createElement('summary');rawTitle.textContent='原始指标与诊断详情';raw.appendChild(rawTitle);box.appendChild(raw);
     var select = document.createElement('select'); select.className = 'filter-input'; select.style.maxWidth = '360px'; select.setAttribute('aria-label', '指标选择');
     var keys = {};
@@ -659,7 +666,7 @@
     panel.style.display = 'block';
 
     var loads = sel.map(function (name) {
-      return fetch('/api/report?name=' + encodeURIComponent(name)).then(function (r) { return r.json(); });
+      return fetch('/api/report?view=charts&name=' + encodeURIComponent(name)).then(function (r) { return r.json(); });
     });
     Promise.all(loads).then(function (results) {
       if (seq !== compareSeq) return;   // 已有更新的对比请求，丢弃慢响应
@@ -740,7 +747,7 @@
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(renderRuns, 200);
   });
-  document.getElementById('filter-platform').addEventListener('change', renderRuns);
+  document.getElementById('filter-platform').addEventListener('change', function(){renderRuns(true);});
   document.getElementById('filter-start').addEventListener('change', renderRuns);
   document.getElementById('filter-end').addEventListener('change', renderRuns);
 

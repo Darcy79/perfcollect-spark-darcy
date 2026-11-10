@@ -65,7 +65,7 @@ def parse_device_info(out):
     字段缺失/解析失败置 None。
     """
     seg = (out or "").split("__PDDEV__")
-    seg = seg if len(seg) >= 8 else seg + [""] * (8 - len(seg))
+    seg = seg if len(seg) >= 9 else seg + [""] * (9 - len(seg))
 
     def _s(i):
         return seg[i].strip() or None
@@ -76,6 +76,7 @@ def parse_device_info(out):
     board = _s(3)
     hardware = _parse_hardware(_s(4))
     resolution = parse_wm_size(_s(5))
+    ram = re.search(r"^MemTotal:\s+(\d+) kB", _s(8) or "", re.M)
     cpu_freq_mhz = _mhz_from_khz(_s(6))
 
     return {
@@ -86,6 +87,7 @@ def parse_device_info(out):
         "cpu_hardware": hardware,           # TEST-SOC 等
         "cpu_max_freq_mhz": cpu_freq_mhz,
         "screen_resolution": resolution,
+        "ram_total_bytes": int(ram[1])*1024 if ram else None,
         "system_version": "Android " + _s(7) if _s(7) else None,
     }
 
@@ -104,7 +106,7 @@ def probe_device_info(adb):
         "cat /proc/cpuinfo | grep -i hardware | head -1; echo __PDDEV__; "
         "wm size; echo __PDDEV__; "
         "cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq; echo __PDDEV__; "
-        "getprop ro.build.version.release"
+        "getprop ro.build.version.release; echo __PDDEV__; grep ^MemTotal: /proc/meminfo"
     )
     try:
         out = adb.shell(["sh", "-c", cmd])

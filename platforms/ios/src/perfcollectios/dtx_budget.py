@@ -25,6 +25,7 @@ MAX_PENDING_REPLIES = 16
 # one 1MiB Activity message and 1MiB of other interleaved wire work.
 # Every fragment and all other sources keep their old message bounds.
 CONTINUOUS_SYSMON_MESSAGE_BYTES = 2 * 1024 * 1024
+CONTINUOUS_COREPROFILE_MESSAGE_BYTES = 2 * 1024 * 1024
 CONTINUOUS_ASSEMBLY_BYTES = 4 * 1024 * 1024
 # The SDK retains discovery and schema channels until the provider closes.
 # Full selected-target path: ctrl + discovery(info/control) + validator(info)
@@ -59,13 +60,19 @@ class BudgetState:
         self.queue_wait_completions = 0
         self.stream_session=False; self.progress_wire_bytes=0; self.progress_fragments=0; self.durable_progress=0
         self.transport_profile = 'legacy'
+        self.channel_roles = CONTINUOUS_CHANNEL_ROLES
         self.transport_peaks = {'message_bytes': 0, 'registered_channels': 0, 'pending_replies': 0}
         self.channel_topology = []
 
-    def select_transport_profile(self, profile):
+    def select_transport_profile(self, profile, *, coreprofile=False):
         if profile != 'continuous_metrics_v1':
             raise ValueError('Unsupported explicit DTX transport profile')
         self.transport_profile = profile
+        self.channel_roles = CONTINUOUS_CHANNEL_ROLES
+        if coreprofile:
+            self.channel_roles = dict(self.channel_roles)
+            del self.channel_roles['com.apple.instruments.server.services.activitytracetap']
+            self.channel_roles['com.apple.instruments.server.services.coreprofilesessiontap'] = ('coreprofile', 1)
 
     def bind_connection(self, connection):
         reader=getattr(connection,'_reader',None)
@@ -81,7 +88,7 @@ class BudgetState:
         wire=getattr(fragment,'channel_code',None);conversation=getattr(fragment,'conversation_index',None)
         code=(-wire if conversation is not None and conversation%2==0 else wire) if type(wire) is int else None
         channel=getattr(connection,'_channels',{}).get(code)
-        role=CONTINUOUS_CHANNEL_ROLES.get(getattr(channel,'identifier',None),('unreviewed',0))[0]
+        role=self.channel_roles.get(getattr(channel,'identifier',None),('unreviewed',0))[0]
         return {'wire_channel_code':wire,'registered_channel_code':code,'channel_role':role,
             'conversation_index':conversation,'registry_bound':channel is not None,
             'attribution':'registered wire channel; not the observing source'}
@@ -89,9 +96,10 @@ class BudgetState:
     def message_limit(self, connection, fragment):
         origin=self.message_origin(connection,fragment)
         if (self.transport_profile=='continuous_metrics_v1' and origin['registry_bound'] and
-            origin['channel_role']=='sysmon' and origin['conversation_index']==0 and
+            origin['conversation_index']==0 and
             type(origin['wire_channel_code']) is int and origin['wire_channel_code']<0):
-            return CONTINUOUS_SYSMON_MESSAGE_BYTES
+            if origin['channel_role']=='sysmon':return CONTINUOUS_SYSMON_MESSAGE_BYTES
+            if origin['channel_role']=='coreprofile':return CONTINUOUS_COREPROFILE_MESSAGE_BYTES
         return self.capacity.message
 
     def maximum_wire_message(self):
@@ -99,15 +107,17 @@ class BudgetState:
 
     def transport_limits(self):
         continuous = self.transport_profile == 'continuous_metrics_v1'
+        coreprofile = any(role=='coreprofile' for role,_ in self.channel_roles.values())
         return {'profile': self.transport_profile,
-                'registered_channels': sum(row[1] for row in CONTINUOUS_CHANNEL_ROLES.values()) if continuous else MAX_CHANNELS,
+                'registered_channels': sum(row[1] for row in self.channel_roles.values()) if continuous else MAX_CHANNELS,
                 'pending_replies': MAX_PENDING_REPLIES, 'message_bytes': self.capacity.message,
-                'channel_role_limits': {role: limit for role, limit in CONTINUOUS_CHANNEL_ROLES.values()} if continuous else None,
+                'channel_role_limits': {role: limit for role, limit in self.channel_roles.values()} if continuous else None,
                 'sysmon_notification_message_bytes':CONTINUOUS_SYSMON_MESSAGE_BYTES if continuous else self.capacity.message,
                 'SDK_maximum_message_bytes':self.maximum_wire_message(),
                 'fragment_bytes':self.capacity.fragment,'aggregate_assembly_bytes':self.capacity.assembly,
                 'active_assembly_limit':MAX_ASSEMBLIES,
-                'message_bytes_semantics':'default limit; only bound continuous Sysmon notifications use the explicit source override'}
+                'message_bytes_semantics':'default limit; only reviewed bound source notifications use overrides',
+                **({'coreprofile_notification_message_bytes':CONTINUOUS_COREPROFILE_MESSAGE_BYTES} if coreprofile else {})}
 
     def check_message(self, connection, raw, fragment=None):
         values = {'message_bytes': len(raw), 'registered_channels': len(connection._channels),
@@ -123,7 +133,7 @@ class BudgetState:
         for index, (code, channel) in enumerate(connection._channels.items()):
             if index == limits['registered_channels'] + 1:
                 break
-            role, _ = CONTINUOUS_CHANNEL_ROLES.get(channel.identifier, ('unreviewed', 0))
+            role, _ = self.channel_roles.get(channel.identifier, ('unreviewed', 0))
             counts[role] = counts.get(role, 0) + 1
             topology.append({'code': code, 'role': role, 'closed': bool(channel._closed)})
         self.channel_topology = topology

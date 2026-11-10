@@ -1,4 +1,5 @@
-/* Versioned session quotas only; original core and stream ABI remain intact. */
+/* Continuous quotas and bounded storage of SDK-addressable table slots. */
+#define AD_KEEP_ADDRESSABLE_TABLES_ONLY
 #include "../activity_decoder_stream/activity_decoder.c"
 
 #define CONTINUOUS_JSON_INTEGER_MAX 9007199254740991ULL

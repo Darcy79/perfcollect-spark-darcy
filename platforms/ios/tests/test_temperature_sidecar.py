@@ -1,0 +1,282 @@
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_temperature_source import FakeDiagnostics, FakeLockdown
+from perfcollectios import temperature_sidecar as sidecar
+
+
+def paired_usb():
+    lockdown = FakeLockdown()
+    lockdown.paired = True
+    lockdown.udid = 'fixture'
+    lockdown.service = SimpleNamespace(mux_device=SimpleNamespace(connection_type='USB'))
+    return lockdown
+
+
+class TemperatureSidecarTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_two_seconds_and_separate_point_budget(self):
+        stop = asyncio.Event()
+        lockdown = paired_usb()
+
+        class Device(FakeDiagnostics):
+            async def get_battery(self):
+                value = await super().get_battery()
+                stop.set()
+                return value
+
+        async def connect(**_):
+            return lockdown
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / sidecar.DIRECTORY
+            status = await sidecar.capture(output, 'fixture', stop, connect=connect, interval_s=2,
+                factory=lambda _: Device([{'Temperature': 3187}]))
+            report, limit = sidecar.verify_seal(output)
+            self.assertEqual((status, report['interval_s'], limit.next_seq), (0, 2, 1))
+            self.assertGreater(report['point_limit'], 1800)
+            self.assertEqual(report['file_limit_bytes'], 4 << 20)
+            self.assertEqual(report['points_file_limit_bytes'], 16 << 20)
+            for bad in (True, 2.0, 3):
+                with self.assertRaises(ValueError):
+                    sidecar.validate_interval(bad)
+
+    async def test_two_durable_points_and_clean_stop_without_zero_filling(self):
+        stop = asyncio.Event()
+        lockdown = paired_usb()
+
+        class Device(FakeDiagnostics):
+            async def get_battery(self):
+                value = await super().get_battery()
+                if self.get_calls == 2:
+                    stop.set()
+                return value
+
+        diagnostics = Device([{'Temperature': 3187, 'Voltage': 4000}, {'Voltage': 4000}])
+
+        async def connect(**kwargs):
+            self.assertEqual(kwargs, {'serial': 'fixture', 'connection_type': 'USB', 'autopair': False,
+                                      'pair_timeout': 0})
+            return lockdown
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sidecar, 'INTERVAL_S', .06), \
+                patch.object(sidecar, 'STAGE_TIMEOUT_S', .035):
+            output = Path(tmp) / sidecar.DIRECTORY
+            self.assertEqual(await sidecar.capture(output, 'fixture', stop, connect=connect,
+                                                   factory=lambda parent: diagnostics), 0)
+            observations = [json.loads(line) for line in (output / sidecar.POINTS_FILE).read_bytes().splitlines()]
+            native = (output / sidecar.NATIVE_FILE).read_bytes()
+            report = json.loads((output / sidecar.REPORT_FILE).read_bytes())
+            self.assertEqual([row['point_seq'] for row in observations], [0, 1])
+            metric = observations[0]['metrics']['temperature.battery_c']
+            self.assertAlmostEqual(metric['value'], 31.87)
+            self.assertEqual((metric['scope'], metric['native_unit']), ('device', 'centi_celsius'))
+            self.assertEqual(observations[1]['metrics'], {})
+            self.assertEqual(observations[1]['availability'], 'unsupported')
+            self.assertEqual(report['status'], 'stopped')
+            self.assertEqual(report['availability_counts'], {'supported': 1, 'unsupported': 1})
+            cursor, first = sidecar.read_committed_points(output, max_points=1)
+            cursor, second = sidecar.read_committed_points(output, cursor)
+            self.assertEqual(first + second, observations)
+            self.assertEqual(vars(cursor), report['committed_prefix'])
+            self.assertEqual(sidecar.verify_seal(output), (report, cursor))
+            with (output / sidecar.COMMITS_FILE).open('ab') as commits:
+                commits.write(b'{"point_seq":2')
+            self.assertEqual(sidecar.read_committed_points(output, cursor), (cursor, []))
+            with self.assertRaisesRegex(ValueError, 'file seals'):
+                sidecar.verify_seal(output)
+            self.assertNotIn(b'Voltage', native)
+            for point in observations:
+                ref = point['raw_evidence_ref']
+                self.assertEqual(hashlib.sha256(native[ref['offset']:ref['offset']+ref['length']]).hexdigest(),
+                                 ref['sha256'])
+                self.assertGreater(point['host_observed_unix_ns'], 0)
+            self.assertEqual((diagnostics.exit_calls, lockdown.close_calls), (1, 1))
+            with self.assertRaises(FileExistsError):
+                await sidecar.capture(output, 'fixture', stop, connect=connect)
+
+    async def test_stop_during_read_cancels_read_then_closes_both_owners(self):
+        stop = asyncio.Event()
+        entered_read = asyncio.Event()
+        cancelled_read = asyncio.Event()
+        lockdown = paired_usb()
+
+        class Device(FakeDiagnostics):
+            async def get_battery(self):
+                entered_read.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled_read.set()
+
+            async def __aexit__(self, *args):
+                self.assert_read_cancelled = cancelled_read.is_set()
+                await asyncio.sleep(.02)
+                await super().__aexit__(*args)
+
+        diagnostics = Device([])
+
+        async def connect(**_):
+            return lockdown
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / sidecar.DIRECTORY
+            task = asyncio.create_task(sidecar.capture(output, 'fixture', stop, connect=connect,
+                                                      factory=lambda _parent: diagnostics))
+            await asyncio.wait_for(entered_read.wait(), 1)
+            self.assertIsNone(sidecar.verify_seal(output))
+            self.assertEqual(sidecar.read_committed_points(output), (sidecar.Cursor(), []))
+            stop.set()
+            self.assertEqual(await asyncio.wait_for(task, 1), 0)
+            report, limit = sidecar.verify_seal(output)
+            self.assertEqual((report['status'], limit), ('stopped', sidecar.Cursor()))
+            self.assertTrue(diagnostics.assert_read_cancelled)
+            self.assertEqual((diagnostics.exit_calls, lockdown.close_calls), (1, 1))
+
+    async def test_opt_in_child_stops_when_parent_closes_pipe(self):
+        stop = asyncio.Event()
+        started = asyncio.Event()
+
+        async def spawn(*args, **kwargs):
+            self.assertIn('perfcollectios.temperature_sidecar', args)
+            self.assertIn('fixture', args)
+            process = await asyncio.create_subprocess_exec(args[0], '-B', '-c',
+                'import sys; sys.stdin.buffer.read()', **kwargs)
+            started.set()
+            return process
+
+        task = asyncio.create_task(sidecar.supervise(Path('unused'), 'fixture', stop, spawn=spawn))
+        await asyncio.wait_for(started.wait(), 4)
+        stop.set()
+        result = await asyncio.wait_for(task, 6)
+        self.assertEqual((result['status'], result['exit_code']), ('finished', 0))
+
+    async def test_cancelling_supervisor_reaps_child_that_ignores_stop_pipe(self):
+        stop = asyncio.Event()
+        started = asyncio.Event()
+        children = []
+
+        async def spawn(*args, **kwargs):
+            process = await asyncio.create_subprocess_exec(args[0], '-B', '-c', 'import time; time.sleep(60)', **kwargs)
+            children.append(process)
+            started.set()
+            return process
+
+        task = asyncio.create_task(sidecar.supervise(Path('unused'), 'fixture', stop, spawn=spawn))
+        await asyncio.wait_for(started.wait(), 4)
+        stop.set()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        self.assertIsNotNone(children[0].returncode)
+
+    async def test_parent_seals_committed_prefix_only_after_forced_exit(self):
+        stop = asyncio.Event()
+        child_script = r"""
+import os,sys,time
+from importlib.metadata import version
+from pathlib import Path
+from perfcollectios import temperature_sidecar as s
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.diagnostics import DiagnosticsService
+assert version('pymobiledevice3') == '11.32.0'
+out = Path(sys.argv[1])
+out.mkdir()
+with (out/s.NATIVE_FILE).open('xb') as raw, (out/s.POINTS_FILE).open('xb') as pts, (out/s.COMMITS_FILE).open('xb') as commits:
+    ref = s._persist(raw, {'Temperature': 3479})['reference']
+    point = {'format':'perfcollectios-temperature-observation-v1', 'point_seq':0,
+             'host_observed_perf_ns':1, 'host_observed_unix_ns':10, 'raw_evidence_ref':ref,
+             'availability':'supported', 'metrics':{'temperature.battery_c':{'scope':'device','unit':'c','value':34.79}}}
+    ref = s._persist(pts, point)['reference']
+    s._persist(commits, {'point_seq':0,'point_ref':ref})
+    s._persist(raw, {'uncommitted': True})
+    commits.write(b'{"point_seq":1')
+    commits.flush()
+    (out/(s.REPORT_FILE+'.tmp')).write_bytes(b'{"partial_report":')
+    (out/'ready.tmp').write_text(str(os.getpid()))
+    (out/'ready.tmp').replace(out/'ready')
+    time.sleep(60)
+"""
+        children = []
+
+        async def spawn(*args, **kwargs):
+            bootstrap = sidecar._WINDOWS_SITE_BOOTSTRAP if os.name == 'nt' else ''
+            child = await asyncio.create_subprocess_exec(args[0], '-B', '-c', bootstrap + child_script, str(output), **kwargs)
+            children.append(child)
+            return child
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sidecar, 'STOP_GRACE_S', .05):
+            output = Path(tmp) / sidecar.DIRECTORY
+            task = asyncio.create_task(sidecar.supervise(output, 'fixture', stop, spawn=spawn))
+            try:
+                async with asyncio.timeout(10):
+                    while not (output / 'ready').exists():
+                        await asyncio.sleep(.01)
+                self.assertIsNone(sidecar.verify_seal(output))
+                self.assertIsNone(children[0].returncode)
+                self.assertEqual(int((output / 'ready').read_text()), children[0].pid)
+                stop.set()
+                result = await asyncio.wait_for(task, 10)
+                self.assertEqual(result['terminal_seal'], 'failed_seal_recovered')
+                self.assertIsNotNone(children[0].returncode)
+                self.assertFalse((output / (sidecar.REPORT_FILE + '.tmp')).exists())
+                report, limit = sidecar.verify_seal(output)
+                self.assertEqual((report['status'], report['code'], report['remote_cleanup']),
+                                 ('failed', 'reaped_after_stop_timeout', 'unknown'))
+                cursor, rows = sidecar.read_committed_points(output, through=limit)
+                self.assertEqual(cursor, limit)
+                self.assertEqual([row['metrics']['temperature.battery_c']['value'] for row in rows], [34.79])
+                for name in (sidecar.COMMITS_FILE, sidecar.NATIVE_FILE):
+                    self.assertGreater(report['files'][name]['file_bytes'], report['files'][name]['committed_bytes'])
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                for child in children:
+                    if child.returncode is None:
+                        try:
+                            child.kill()
+                        except ProcessLookupError:
+                            pass
+                        await asyncio.wait_for(child.wait(), 10)
+
+    def test_reader_rejects_invalid_sequence_clocks_and_nonfinite_values_even_with_valid_hashes(self):
+        def write_point(root, fields):
+            with (root / sidecar.NATIVE_FILE).open('ab') as raw:
+                raw_ref = sidecar._persist(raw, {'fixture': True})['reference']
+            payload = (json.dumps({'format': 'perfcollectios-temperature-observation-v1',
+                       'raw_evidence_ref': raw_ref, 'host_observed_unix_ns': 10, 'availability': 'unsupported',
+                       'metrics': {}, **fields}) + '\n').encode()
+            with (root / sidecar.POINTS_FILE).open('ab') as observed:
+                ref = {'file': sidecar.POINTS_FILE, 'offset': observed.tell(), 'length': len(payload),
+                       'sha256': hashlib.sha256(payload).hexdigest()}
+                observed.write(payload)
+            with (root / sidecar.COMMITS_FILE).open('ab') as commits:
+                sidecar._persist(commits, {'point_seq': 1, 'point_ref': ref} if fields['point_seq'] == 1
+                                 else {'point_seq': 0, 'point_ref': ref})
+
+        cases = (({'point_seq': False, 'host_observed_perf_ns': 1}, 'sequence'),
+                 ({'point_seq': 1, 'host_observed_perf_ns': 1}, 'clock'),
+                 ({'point_seq': 0, 'host_observed_perf_ns': 1, 'availability': 'supported',
+                   'metrics': {'temperature.battery_c': {'scope': 'device', 'unit': 'c', 'value': float('nan')}}},
+                  'Nonfinite'))
+        for fields, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cursor = sidecar.Cursor()
+                if message == 'clock':
+                    write_point(root, {'point_seq': 0, 'host_observed_perf_ns': 1})
+                    cursor, _ = sidecar.read_committed_points(root)
+                write_point(root, fields)
+                with self.assertRaisesRegex(ValueError, message):
+                    sidecar.read_committed_points(root, cursor)
+
+
+if __name__ == '__main__':
+    unittest.main()

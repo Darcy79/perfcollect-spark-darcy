@@ -1,172 +1,348 @@
-"""Optional iOS bridge. Synthetic transport is only accepted by explicit injection."""
-import os
-from platform_paths import platform_root
-from pathlib import Path
-import sys
-import json
-import threading
+"""Shared iOS discovery, source admission and durable worker ownership."""
+from contextlib import contextmanager, suppress
 from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import time
+
+from ios_continuous_contract import MANUAL_READY_FORMAT, SIDECAR_POINT_LIMITS, SOURCES, parent_deadline_seconds, validate_request
+from ios_continuous_pins import PINS
+from ios_device_specs import nominal_ram
+from platform_paths import platform_root, use_backend_source
+
+
+def verify_sources(root):
+    for name, expected in PINS.items():
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+            raise ValueError('iOS continuous source version mismatch: ' + name)
+
+
+def validate_worker_policy(request):
+    request = validate_request(request)
+    if request['continuous'].get('frame_source') != 'coreprofile_system_graphics':
+        raise ValueError('Public iOS worker requires CoreProfile continuous capture')
+    return request
+
+
+def final_error(receipt, stderr=''):
+    if receipt.get('status')!='returned':return (receipt.get('error') or {}).get('reason','iOS worker未完整返回')
+    if receipt.get('unsettled'):return 'iOS worker仍有未结束任务'
+    if any(item.get('status')!='closed' for item in receipt.get('cleanup',[])):return 'iOS外层资源关闭失败'
+    wire=receipt.get('wire_budget',{})
+    if wire.get('events_omitted') or wire.get('relay',{}).get('events_omitted'):return 'iOS关闭审计记录不完整'
+    if wire.get('budget_error') or wire.get('budget_rejection'):return 'iOS通信预算拒绝'
+    if any(e.get('kind')=='reader_exception' for e in wire.get('events',[])):return 'iOS底层读连接异常'
+    if any(x in stderr.lower() for x in ('unprocessed message','traceback (most recent call last)','reader exiting with error')):return 'iOS worker日志记录了异常'
+    return None
+
+
+def _drain_diagnostics(pipe, output, limit=4*1024**2):
+    # Drain to EOF even when the retained file is full; a verbose DTX close
+    # must not deadlock the worker or preempt its authoritative result.
+    markers=(b'unprocessed message', b'traceback (most recent call last)', b'reader exiting with error')
+    tail=b''; seen=set(); saved=0; omitted=0
+    while chunk:=pipe.read(32768):
+        scan=tail+chunk.lower()
+        seen.update(marker for marker in markers if marker in scan)
+        tail=scan[-64:]
+        retained=chunk[:max(0,limit-256-saved)]
+        output.write(retained);saved+=len(retained);omitted+=len(chunk)-len(retained)
+    if omitted:
+        output.write(b'\n[diagnostic bytes omitted: '+str(omitted).encode()+b'; markers: '+b', '.join(sorted(seen))+b']\n')
+
+
+class IOSWorkerDeadline(TimeoutError):
+    def __init__(self, stop_reason):
+        self.stop_reason = stop_reason
+        super().__init__('iOS owned worker deadline: ' + stop_reason)
+
+
+def _worker_interpreter(python, env):
+    if os.name != 'nt':
+        return python
+    config = python.parent.parent / 'pyvenv.cfg'
+    if python.parent.name.lower() != 'scripts' or not config.is_file():
+        return python
+    # A Windows venv redirector has a different PID from the actual interpreter.
+    # Launch the base directly while preserving CPython's venv path initialization.
+    if python.resolve() == Path(sys.executable).resolve():
+        base = Path(sys._base_executable)
+    else:
+        home = ''
+        for line in config.read_text(encoding='utf-8-sig').splitlines():
+            name, _, value = line.partition('=')
+            if name.strip().lower() == 'home':
+                home = value.strip()
+                break
+        if not Path(home).is_absolute():
+            raise ValueError('iOS虚拟环境缺少有效的基础解释器路径')
+        base = Path(home) / python.name
+    if not base.is_file() or base.resolve() == python.resolve():
+        raise ValueError('iOS虚拟环境基础解释器不可用')
+    env['__PYVENV_LAUNCHER__'] = str(python.absolute())
+    return base
+
+
+class OwnedWorkerProcess:
+    """One child PID and bounded stdout/stderr readers, transferred with its pipes."""
+
+    def __init__(self, arguments, stderr):
+        python = Path(os.environ.get('PERFCOLLECT_IOS_PYTHON') or sys.executable)
+        if not python.is_file():
+            raise ValueError('iOS专用解释器未准备')
+        env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONDONTWRITEBYTECODE': '1'}
+        python = _worker_interpreter(python, env)
+        self.messages = queue.Queue(maxsize=2)
+        self.reader_done = threading.Event()
+        self._write_lock = threading.Lock()
+        self.process = subprocess.Popen(
+            [str(python), '-B', str(Path(__file__).with_name('ios_continuous_worker.py')), *arguments],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+            env=env, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        self.diagnostics = threading.Thread(target=_drain_diagnostics,
+            args=(self.process.stderr.buffer, stderr), daemon=True)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        try:
+            self.diagnostics.start()
+            self.reader.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def _offer(self, message):
+        while not self.reader_done.is_set():
+            try:
+                self.messages.put(message, timeout=.1)
+                return
+            except queue.Full:
+                pass
+
+    def _read(self):
+        limit = 1024**2
+        try:
+            while line := self.process.stdout.readline(limit + 2):
+                if len(line.encode('utf-8')) > limit:
+                    raise ValueError('iOS IPC line budget')
+                message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise ValueError('Invalid iOS IPC message')
+                self._offer(message)
+        except BaseException as exc:
+            self._offer(exc)
+        finally:
+            self._offer(None)
+
+    def send(self, message):
+        line = json.dumps(message, ensure_ascii=False, allow_nan=False) + '\n'
+        if len(line.encode('utf-8')) > 64 * 1024:
+            raise ValueError('iOS IPC control byte budget')
+        with self._write_lock:
+            self.process.stdin.write(line)
+            self.process.stdin.flush()
+
+    def close(self):
+        self.reader_done.set()
+        if self.process.poll() is None:
+            with suppress(ProcessLookupError):
+                self.process.kill()
+            self.process.wait(timeout=3)
+        for thread in (self.reader, self.diagnostics):
+            if thread.ident is not None:
+                thread.join(timeout=2)
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            with suppress(OSError):
+                stream.close()
+
+
+@contextmanager
+def _capture_worker(folder, request_file, stop, warmup):
+    with (folder/'stderr.log').open('wb') as stderr:
+        worker = warmup.claim(request_file, stop) if warmup is not None else None
+        reused = worker is not None
+        if worker is None:
+            if warmup is not None and stop.is_set():
+                raise IOSWorkerDeadline('cancelled_before_start')
+            worker = OwnedWorkerProcess([str(request_file)], stderr)
+        try:
+            yield worker
+        except IOSWorkerDeadline:
+            raise
+        except Exception:
+            if reused and worker.process.poll() is None:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    worker.send({'stop': True})
+                    worker.process.wait(timeout=10)
+            raise
+        finally:
+            worker.close()
+            if reused:
+                stderr.write(warmup.diagnostics.getvalue())
+
+
+def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_point, on_selected,
+               on_temperature=None, on_network_state=None, warmup=None):
+    continuous_request=validate_worker_policy(continuous_request)
+    policy = continuous_request['continuous']
+    timed_seconds = parent_deadline_seconds(continuous_request)
+    manual = timed_seconds is None
+    shutdown_grace = sum(policy[k] for k in ('stop_grace_s', 'derive_grace_s', 'finalize_grace_s', 'parent_reap_grace_s'))
+    verify_sources(root)
+    folder=Path(folder).resolve();folder.mkdir(parents=True,exist_ok=False)
+    request={'mode':'capture','ios_source':str(root),'serial':serial,'app_id':app_id,
+             'output':str(folder/'source'),'result_file':str(folder/'result.json'),
+             'target_mode':'bundle_main','continuous_request':continuous_request}
+    if on_temperature is not None:
+        request['temperature_enabled']=True
+        request['temperature_interval_s']=2
+    if on_network_state is not None:
+        request['network_state_enabled']=True
+    request_file = folder/'request.json'
+    request_file.write_text(json.dumps(request,ensure_ascii=False),encoding='utf-8')
+    point_limit=policy['limits']['max_points']
+    with _capture_worker(folder, request_file, stop, warmup) as worker:
+        process, messages = worker.process, worker.messages
+        started=time.monotonic()
+        deadline = None if manual else started + timed_seconds
+        startup_deadline = started + policy['startup_timeout_s']
+        progress_deadline = None
+        forced_stop_reason = None
+        deadline_reason = 'worker_deadline'
+        ready = finished = stop_sent = target_accepted = False
+        expected = temperature_seq = network_seq = 0
+        while True:
+            now = time.monotonic()
+            if deadline is not None and now > deadline:
+                raise IOSWorkerDeadline(deadline_reason)
+            if not finished and not stop_sent and not stop.is_set():
+                if not (ready if manual else expected) and now > startup_deadline:
+                    forced_stop_reason = 'startup_timeout'
+                elif progress_deadline is not None and now > progress_deadline:
+                    forced_stop_reason = 'worker_progress_timeout'
+            if not finished and not stop_sent and (stop.is_set() or forced_stop_reason) and process.poll() is None:
+                process.stdin.write('{"stop":true}\n');process.stdin.flush();stop_sent=True
+                deadline = min(deadline, now + shutdown_grace) if deadline is not None else now + shutdown_grace
+                deadline_reason = forced_stop_reason or 'worker_stop_timeout'
+            try:message=messages.get(timeout=.1)
+            except queue.Empty:continue
+            if message is None:break
+            if isinstance(message,BaseException):raise message
+            if finished:
+                raise ValueError('iOS worker sent data after terminal message')
+            if 'owned_target' in message:
+                if target_accepted or on_selected(message['owned_target']) is not True:
+                    raise ValueError('Invalid iOS owned target')
+                target_accepted=True
+                process.stdin.write('{"target_ack":true}\n');process.stdin.flush()
+            elif 'ready' in message:
+                expected_ready = {'format': MANUAL_READY_FORMAT, 'run_id': policy['run_id'],
+                                  'required_sources': [name for name in SOURCES if policy['sources'][name]['required']]}
+                if not manual or ready or not target_accepted or message != {'ready': expected_ready}:
+                    raise ValueError('Invalid iOS manual ready event')
+                ready = True
+                # Let the source idle detector and normal close report first.
+                progress_deadline = time.monotonic() + policy['progress_timeout_s'] + shutdown_grace
+                process.stdin.write('{"ready_ack":true}\n');process.stdin.flush()
+            elif 'network_state' in message:
+                from ios_network_state import validate
+                if on_network_state is None or message.get('seq')!=network_seq:raise ValueError('Invalid network IPC sequence')
+                validate(message['network_state'],network_seq)
+                if on_network_state(message['network_state']) is not True:raise ValueError('Network receiver rejected point')
+                process.stdin.write(json.dumps({'network_state_ack':network_seq})+'\n');process.stdin.flush()
+                network_seq+=1
+            elif 'temperature' in message:
+                if (on_temperature is None or type(message.get('seq')) is not int or
+                        message['seq']!=temperature_seq or temperature_seq>=SIDECAR_POINT_LIMITS['temperature']):
+                    raise ValueError('Invalid temperature IPC sequence')
+                if on_temperature(message['temperature']) is not True:raise ValueError('Temperature receiver rejected point')
+                process.stdin.write(json.dumps({'temperature_ack':temperature_seq})+'\n');process.stdin.flush()
+                temperature_seq+=1
+            elif 'point' in message:
+                if not target_accepted:raise ValueError('iOS point before target')
+                if message.get('seq')!=expected or expected>=point_limit:raise ValueError('iOS IPC point sequence')
+                if on_point(message['point']) is not True:raise ValueError('Public receiver rejected point')
+                process.stdin.write(json.dumps({'ack':expected})+'\n');process.stdin.flush();expected+=1
+                if ready:
+                    progress_deadline = time.monotonic() + policy['progress_timeout_s'] + shutdown_grace
+            elif message == {'finished': True}:
+                finished = True
+                closing = time.monotonic() + 3
+                if deadline is None or closing < deadline:
+                    deadline = closing
+                    deadline_reason = 'worker_reap_timeout'
+            else:
+                raise ValueError('Unknown iOS worker message')
+        try:
+            process.wait(timeout=3 if deadline is None else max(.1, min(3, deadline-time.monotonic())))
+        except subprocess.TimeoutExpired as exc:
+            raise IOSWorkerDeadline(deadline_reason if deadline is not None else 'worker_reap_timeout') from exc
+        if process.returncode:raise RuntimeError('iOS worker失败，请查看原始诊断日志')
+    if not (folder/'result.json').is_file():raise ValueError('Missing iOS worker result')
+    if (folder/'result.json').stat().st_size>4*1024**2:raise ValueError('Worker result exceeds bound')
+    result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
+    if warmup is not None:
+        if warmup.status()['status'] == 'claimed':
+            if (result.get('warmup') or {}).get('worker_pid') != process.pid:
+                raise ValueError('iOS worker did not prove reuse of the claimed USB owner')
+        else:
+            result['warmup'] = {'reused': False, 'fallback': warmup.status()}
+    watchdog_errors = {'startup_timeout': 'iOS持续多源启动超时',
+                       'worker_progress_timeout': 'iOS采集未继续确认新样本'}
+    error = watchdog_errors.get(forced_stop_reason) or final_error(result,(folder/'stderr.log').read_text(encoding='utf-8',errors='replace'))
+    if forced_stop_reason:
+        result['public_owner_stop_reason'] = forced_stop_reason
+    if manual and not ready and not stop_sent and not error and (result.get('result',{}).get('continuous') or {}).get('status') in ('completed','degraded','stopped'):
+        error = 'Manual iOS worker returned without readiness acknowledgement'
+    result['public_owner_error']=error
+    return result
+
+
+DEVICE_INFO_TIMEOUT_S = 15
+WORKSPACE_PREPARE_TIMEOUT_S = 30
+
+
+def _market_name(product_type):
+    if not product_type:
+        return None
+    try:
+        from pymobiledevice3.irecv_devices import IRECV_DEVICES
+    except ImportError:
+        return None
+    return next((item.display_name for item in IRECV_DEVICES if item.product_type == product_type), None)
 
 
 class IOSBackend:
-    def __init__(self, adapter=None, request_type=None, *, production=False, environment_checker=None,
-                 capture_profile=None, stream_window=None):
-        from platform_capture import IOS_BOUNDED_PROFILE, IOS_STREAM_PROFILE, IOS_GRAPHICS_PROFILE, IOS_COMBINED_PROFILE, IOS_NETWORK_PROFILE, IOS_NETWORK30_PROFILE
-        capture_profile = capture_profile or (os.environ.get('PERFCOLLECT_IOS_CAPTURE_PROFILE','minimal') if production else 'minimal')
-        if capture_profile not in ('minimal', IOS_BOUNDED_PROFILE, IOS_STREAM_PROFILE, IOS_GRAPHICS_PROFILE, IOS_COMBINED_PROFILE, IOS_NETWORK_PROFILE, IOS_NETWORK30_PROFILE):
-            raise ValueError('unsupported public iOS capture profile')
-        self.event_capacity_profile = capture_profile if capture_profile != 'minimal' else None
-        self._graphics_mode = capture_profile == IOS_GRAPHICS_PROFILE
-        self._network_mode = capture_profile in (IOS_NETWORK_PROFILE,IOS_NETWORK30_PROFILE)
-        self._combined_mode = capture_profile in (IOS_COMBINED_PROFILE,IOS_NETWORK_PROFILE,IOS_NETWORK30_PROFILE)
-        self._include_gpu = False
-        self._stream_mode = capture_profile in (IOS_STREAM_PROFILE, IOS_GRAPHICS_PROFILE, IOS_COMBINED_PROFILE, IOS_NETWORK_PROFILE, IOS_NETWORK30_PROFILE)
-        if self._stream_mode:
-            window = stream_window or os.environ.get('PERFCOLLECT_IOS_STREAM_WINDOW', '60s')
-            if window not in ('short', '60s'):
-                raise ValueError('unsupported iOS stream window')
-            self.default_capture_window = ({'rounds':3,'timeout_s':15,'metrics':['进程内存', '进程CPU'],
-                'mode':'points','start_label':'▶ 开始3轮验证'} if window == 'short' else
-                {'rounds':120,'timeout_s':60,'duration_s':60,'mode':'duration',
-                 'metrics':['进程CPU','进程内存','磁盘字节计数'],'start_label':'▶ 开始60秒采集验证'})
-            self.capture_notice = ('iOS持续连接短测：最多3个观测点或15秒，逐点交付；可提前停止。' if window == 'short' else
-                'iOS受控连续采集：采集窗口60秒，最多120个观测点；逐点交付，可提前停止。准备与归档另计；CPU首点预热不补零；60秒真机稳定性尚未验收。')
-        if self._stream_mode:
-            self._sysmon_window=deepcopy(self.default_capture_window)
-            self._sysmon_notice=self.capture_notice
-        if self._graphics_mode:
-            self._configure_graphics_window()
-        if self._network_mode:
-            self._configure_network_window()
-        elif self._combined_mode:
-            self._configure_combined_window()
-        self._stream_injected = adapter is not None
+    """Device preparation shared by the public iOS capture bridge."""
+
+    def __init__(self, adapter=None, *, production=False, environment_checker=None):
+        source = os.environ.get('PERFCOLLECT_IOS_SOURCE')
+        self._ios_source = Path(source) if source else platform_root('ios')
+        self._adapter_injected = adapter is not None
         self._environment_checker = environment_checker
         self._environment = None
-        if adapter is None or request_type is None:
-            source = os.environ.get('PERFCOLLECT_IOS_SOURCE')
-            if not source:
-                sibling = platform_root('ios')
-                if (sibling / 'src' / 'perfcollectios').is_dir():
-                    source = str(sibling)
-            if source:
-                sys.path.insert(0, str(Path(source).resolve() / 'src'))
+        if adapter is None:
+            if source or (self._ios_source / 'src' / 'perfcollectios').is_dir():
+                use_backend_source(self._ios_source, 'perfcollectios')
             try:
-                from perfcollectios import IOSAdapter, CaptureRequest
+                from perfcollectios import IOSAdapter
             except ImportError as exc:
                 raise RuntimeError('iOS后端未安装；请配置PERFCOLLECT_IOS_SOURCE') from exc
-            if adapter is None:
-                if production:
-                    from perfcollectios import diagnose_environment
-                    self._environment_checker = environment_checker or diagnose_environment
-                    if self.event_capacity_profile is None or self._stream_mode:
-                        from perfcollectios.production import create_sysmon_observation_transport
-                        transport = create_sysmon_observation_transport()
-                    else:
-                        from perfcollectios.production import VersionedDvtProviderFactory
-                        from perfcollectios.sysmon_footprint import SysmonFootprintTransport
-                        from perfcollectios.pmd_transport import PymobiledeviceTransport
-                        transport = SysmonFootprintTransport(VersionedDvtProviderFactory(
-                            interval_ms=1000, batch_size=1, target_policy='sysmon_observe',
-                            sysmon_profile=capture_profile), discovery_transport=PymobiledeviceTransport(),
-                            interval_ms=1000, batch_size=1)
-                    adapter = IOSAdapter(transport)
-                else:
-                    adapter = IOSAdapter()
-            request_type = request_type or CaptureRequest
-        self.adapter, self.request_type = adapter, request_type
+            if production:
+                from perfcollectios import diagnose_environment
+                from perfcollectios.pmd_transport import PymobiledeviceTransport
+                self._environment_checker = environment_checker or diagnose_environment
+                adapter = IOSAdapter(PymobiledeviceTransport())
+            else:
+                adapter = IOSAdapter()
+        self.adapter = adapter
         self.execution = getattr(adapter.transport, 'execution', 'unknown')
         self._device_info = {}
         self._discovery_models = {}
-
-    @property
-    def capture_profiles(self):
-        from platform_capture import IOS_STREAM_PROFILE, IOS_GRAPHICS_PROFILE, IOS_COMBINED_PROFILE, IOS_NETWORK_PROFILE, IOS_NETWORK30_PROFILE
-        if self.event_capacity_profile not in (IOS_STREAM_PROFILE,IOS_GRAPHICS_PROFILE,IOS_COMBINED_PROFILE,IOS_NETWORK_PROFILE,IOS_NETWORK30_PROFILE):
-            return []
-        return [
-            {'id':IOS_STREAM_PROFILE,'label':'CPU、内存与磁盘（3轮短测）' if self._sysmon_window['rounds']==3 else 'CPU、内存与磁盘（60秒）',
-             'start_label':self._sysmon_window['start_label'],'notice':self._sysmon_notice},
-            {'id':IOS_GRAPHICS_PROFILE,'label':'全屏FPS验证（约10秒）',
-             'start_label':'▶ 开始全屏FPS验证','notice':'约10秒全屏Core Animation FPS验证；所选App只作场景上下文，不代表App或小程序专属FPS。本方案不采CPU/内存；GPU候选字段仅保留原文诊断。'},
-            {'id':IOS_COMBINED_PROFILE,'label':'CPU、内存、磁盘与全屏FPS（30秒实验）',
-             'start_label':'▶ 开始30秒合并验证','notice':self._combined_notice(),'options':self._gpu_options()},
-            {'id':IOS_NETWORK_PROFILE,'label':'CPU、内存、FPS与进程网络（15秒实验）',
-             'start_label':'▶ 开始15秒网络合并验证','notice':self._network_notice(),'options':self._gpu_options()},
-            {'id':IOS_NETWORK30_PROFILE,'label':'CPU、内存、FPS与进程网络（30秒实验）',
-             'start_label':'▶ 开始30秒网络合并验证','notice':self._network30_notice(),'options':self._gpu_options()}]
-
-    @staticmethod
-    def _gpu_options():
-        return [{'id':'include_gpu','label':'显示设备/引擎GPU利用率（实验口径，非App专属）','default':False}]
-
-    def set_capture_options(self, options):
-        if (not isinstance(options,dict) or set(options)-{'include_gpu'} or
-                any(type(v) is not bool for v in options.values()) or
-                (options and not self._combined_mode)):
-            raise ValueError('不支持的iOS采集选项')
-        self._include_gpu=options.get('include_gpu',False)
-        # Rebuild the notice on every request so options cannot leak to the next run.
-        if self._network_mode:
-            self._configure_network_window()
-        elif self._combined_mode:
-            self._configure_combined_window()
-        if self._include_gpu:
-            self.capture_notice=self.capture_notice.replace('GPU默认仅原文','GPU可选展示').replace('GPU仅保留原文','GPU可选展示')
-            self.capture_notice+=' GPU为设备/引擎利用率，来源定义的百分比，统计窗口与现代设备准确性未校准，不代表所选App。'
-
-    @staticmethod
-    def _network_notice():
-        return '15秒实验网络合并，上限72个独立观测事件；同一父连接。网络是目标进程累计收发字节，不是速率；FPS为整屏，GPU默认仅原文。仅完成同设备同App的15秒联验，不代表跨设备或长期稳定性。'
-
-    @staticmethod
-    def _network30_notice():
-        return '30秒实验网络合并，上限112个独立观测事件；同worker和父连接，逐点交付。网络为进程累计字节，FPS整屏，GPU默认仅原文；需可靠原生进程实例，达到预算明确停止。30秒真机尚未验证。'
-
-    def _configure_network_window(self):
-        from platform_capture import IOS_NETWORK30_PROFILE
-        if self.event_capacity_profile==IOS_NETWORK30_PROFILE:
-            self.default_capture_window={'rounds':112,'timeout_s':30,'duration_s':30,'mode':'duration',
-                'metrics':['进程CPU','进程内存','磁盘字节计数','全屏Core Animation FPS','进程累计网络收发'],
-                'start_label':'▶ 开始30秒网络合并验证'}
-            self.capture_notice=self._network30_notice()
-            return
-        self.default_capture_window={'rounds':72,'timeout_s':15,'duration_s':15,'mode':'duration',
-            'metrics':['进程CPU','进程内存','磁盘字节计数','全屏Core Animation FPS','进程累计网络收发'],'start_label':'▶ 开始15秒网络合并验证'}
-        self.capture_notice=self._network_notice()
-
-    @staticmethod
-    def _combined_notice():
-        return '30秒实验合并录制，上限96个独立观测事件；同一父连接，CPU/内存/磁盘与整屏FPS分别到点交付。FPS不代表App专属；GPU仅保留原文，网络未接入；合并真机尚未验收。'
-
-    def _configure_combined_window(self):
-        self.default_capture_window={'rounds':96,'timeout_s':30,'duration_s':30,'mode':'duration',
-            'metrics':['进程CPU','进程内存','磁盘字节计数','全屏Core Animation FPS'],'start_label':'▶ 开始30秒合并验证'}
-        self.capture_notice=self._combined_notice()
-
-    def _configure_graphics_window(self):
-        self.default_capture_window={'rounds':12,'timeout_s':10,'duration_s':10,'mode':'duration',
-            'metrics':['全屏Core Animation FPS'],'start_label':'▶ 开始全屏FPS验证'}
-        self.capture_notice='iOS全屏FPS受控验证：约10秒，上限12个观测；首个不完整窗口不补零。所选App只是上下文，不证明进程或小程序归属；GPU候选字段仅留原文诊断，图形服务真机可见性尚未验收。'
-
-    def set_capture_profile(self, profile):
-        from platform_capture import IOS_STREAM_PROFILE, IOS_GRAPHICS_PROFILE, IOS_COMBINED_PROFILE, IOS_NETWORK_PROFILE, IOS_NETWORK30_PROFILE
-        if profile not in {p['id'] for p in self.capture_profiles}:
-            raise ValueError('不支持的iOS采集方案')
-        self.event_capacity_profile=profile
-        self._graphics_mode=profile==IOS_GRAPHICS_PROFILE
-        self._network_mode=profile in (IOS_NETWORK_PROFILE,IOS_NETWORK30_PROFILE)
-        self._combined_mode=profile in (IOS_COMBINED_PROFILE,IOS_NETWORK_PROFILE,IOS_NETWORK30_PROFILE)
-        self._include_gpu=False
-        if self._network_mode:
-            self._configure_network_window()
-        elif self._combined_mode:
-            self._configure_combined_window()
-        elif self._graphics_mode:
-            self._configure_graphics_window()
-        else:
-            self.default_capture_window=deepcopy(self._sysmon_window)
-            self.capture_notice=self._sysmon_notice
 
     def configure_capture_output(self, path):
         self._capture_path = Path(path)
@@ -174,6 +350,9 @@ class IOSBackend:
     def reset(self):
         self._device_info.clear()
         self._environment = None
+        invalidate_apps = getattr(self.adapter.transport, 'invalidate_apps', None)
+        if callable(invalidate_apps):
+            invalidate_apps()
 
     def environment_info(self):
         return deepcopy(self._environment)
@@ -214,7 +393,11 @@ class IOSBackend:
                  'discovery_state': d.get('state'), 'performance_ready': False}
                 for d in result['devices']]
         from device_models import populate_models
-        return populate_models(rows, self._discovery_models, self._discovery_model)
+        populate_models(rows, self._discovery_models, self._discovery_model)
+        for row in rows:
+            if not row.get('market_name'):
+                row['market_name'] = _market_name(row.get('model'))
+        return rows
 
     def _discovery_model(self, serial):
         transport = self.adapter.transport
@@ -222,7 +405,7 @@ class IOSBackend:
         runner = getattr(discovery, 'runner', None)
         if runner is None:
             return None
-        reply = runner.run('trust_status', serial, None, threading.Event(), 3)
+        reply = runner.run('trust_status', serial, None, threading.Event(), DEVICE_INFO_TIMEOUT_S)
         device = reply['data']['device']
         if device.get('device_id') == serial:
             return device.get('model')
@@ -230,87 +413,73 @@ class IOSBackend:
     def prepare(self, serial):
         self._device_info.pop(serial, None)
         self._check_environment(refresh=True)
-        if getattr(self, '_continuous', False) and not self._stream_injected:
-            # App inventory is fetched by the target picker. At this step
-            # validate the selected USB connection and fetch device metadata only.
-            runner = self.adapter.transport.discovery.runner
-            reply = runner.run('trust_status', serial, None, threading.Event(), 15)['data']
-            device = reply.get('device') or {}
-            if device.get('device_id') != serial or reply.get('paired') is not True:
-                raise ValueError('iOS 所选设备身份或配对状态未确认')
-            result = {'device': device}
-        elif self._stream_mode and not self._stream_injected:
-            # Device/app context uses Lockdown; the selected performance source
-            # validates its own DVT permission during target/start checks.
-            result=self._checked(self.adapter.transport.discovery.preflight(serial,None,threading.Event(),30))
-        else:
+        if self._adapter_injected:
             result = self._checked(self.adapter.preflight(serial, timeout_s=30))
+        else:
+            result = self._checked(self.adapter.transport.prepare_workspace(
+                serial, threading.Event(), WORKSPACE_PREPARE_TIMEOUT_S))
+            if result.get('paired') is not True or (result.get('device') or {}).get('device_id') != serial:
+                raise ValueError('iOS 所选设备身份或配对状态未确认')
         device = result.get('device') or {}
         self._device_info[serial] = {'model':device.get('model'), 'system_version':device.get('os_version'),
+                                     'market_name':_market_name(device.get('model')),
+                                     **nominal_ram(device.get('model')),
+                                     **{k:device.get(k) for k in ('cpu_hardware','cpu_count','screen_resolution','ram_total_bytes')},
+                                     'connection':{'label':device.get('transport') or 'USB'},
                                      'metadata':deepcopy(device)}
+        if 'apps_error' in result:
+            self._device_info[serial]['apps_error'] = deepcopy(result['apps_error'])
+        network=(device.get('fields') or {}).get('network_status') or {}
+        labels={'wifi_link_active':('wifi_link_state_only','Wi-Fi 链路已连接'),
+                'wifi_link_inactive':('wifi_link_state_only','Wi-Fi 链路未连接'),
+                'wifi_associated':('wifi_association_only','Wi-Fi 已连接'),
+                'wifi_not_associated':('wifi_association_only','Wi-Fi 未连接')}
+        label=labels.get(network.get('value'))
+        if (network.get('availability')=='supported' and label
+                and network.get('semantics')==label[0]):
+            self._device_info[serial]['network_state']={'display_label':label[1],
+                'source':network.get('source'),'observed_at':deepcopy(network.get('observed_at')),
+                  'semantics':label[0]}
         return serial
+
+    def revalidate_connection(self, serial):
+        """Check selected connection and existing trust without refreshing metadata or apps."""
+        self._check_environment()
+        transport = self.adapter.transport
+        connection_type = getattr(transport, 'connection_type', None)
+        prepared = (self._device_info.get(serial) or {}).get('metadata') or {}
+        revalidate = getattr(transport, 'revalidate_connection', None)
+        if connection_type not in ('USB', 'Network') or not callable(revalidate):
+            raise RuntimeError('iOS 已选连接缺少身份复核能力')
+        if prepared.get('transport') not in (None, connection_type.lower()):
+            raise RuntimeError('iOS 已选连接方式已变更，请重新准备设备')
+        if self._revalidate_owned_connection(serial, connection_type):
+            return serial
+        result = self._checked(revalidate(serial, threading.Event(), DEVICE_INFO_TIMEOUT_S))
+        device = result.get('device') or {}
+        if (result.get('paired') is not True or device.get('device_id') != serial
+                or device.get('transport') != connection_type.lower()):
+            raise RuntimeError('iOS 已选连接的设备身份或配对状态未确认')
+        return serial
+
+    def _revalidate_owned_connection(self, serial, connection_type):
+        return False
 
     def validate_target(self, serial, package, stop):
         self._check_environment()
-        if (self._graphics_mode or self._combined_mode) and not self._stream_injected:
-            self._checked(self.adapter.transport.discovery.preflight(serial,package,stop,30))
-        else:
-            self._checked(self.adapter.preflight(serial, package, stop, timeout_s=30))
+        if stop.is_set():
+            raise ValueError('已取消')
 
     def apps(self, serial):
         self._check_environment()
         return self.adapter.apps(serial, timeout_s=15)
 
-    def collect(self, session_id, serial, package, emit, stop):
+    def refresh_apps(self, serial):
         self._check_environment()
-        if self._stream_mode:
-            if not hasattr(self, '_capture_path'):
-                raise RuntimeError('持续采集证据目录尚未配置')
-            from platform_evidence import publish_archive
-            adapter = self.adapter
-            if not self._stream_injected:
-                from perfcollectios import IOSAdapter
-                if self._combined_mode:
-                    from perfcollectios.combined_stream import CombinedTransport
-                    options={'max_points':72,'duration_s':15,'include_network':True} if self._network_mode else {'max_points':96,'duration_s':30}
-                    if self.event_capacity_profile=='sdk_sysmon_graphics_network_30s':
-                        options={'max_points':112,'duration_s':30,'include_network':True,'network_window_s':30}
-                    adapter = IOSAdapter(CombinedTransport(self._capture_path.parent,include_gpu=self._include_gpu,**options))
-                elif self._graphics_mode:
-                    from perfcollectios.graphics_stream import GraphicsTransport
-                    adapter = IOSAdapter(GraphicsTransport(self._capture_path.parent,
-                        max_points=12,duration_s=10))
-                else:
-                    from perfcollectios.stream_transport import PersistentSysmonTransport
-                    adapter = IOSAdapter(PersistentSysmonTransport(
-                    self._capture_path.parent, max_points=self.default_capture_window['rounds'],
-                    duration_s=self.default_capture_window['timeout_s'], interval_ms=1000,
-                    include_cpu=True, include_process_memory=True, include_process_io=True))
-            refs = []
-            def forward(event):
-                if event['event'] == 'session_info':
-                    event = deepcopy(event)
-                    event['payload'].update(public_capture_route='ios_network' if self._network_mode else 'ios_combined' if self._combined_mode else ('ios_graphics' if self._graphics_mode else 'ios_stream'),
-                        public_capture_window=self.default_capture_window,
-                        public_notice=self.capture_notice)
-                ack = emit(event)
-                if event['event'] == 'sample_batch' and ack.get('durable'):
-                    raw = json.loads(event['payload']['raw_evidence']['text'])
-                    refs.extend(raw['native_evidence_ref'].values())
-                return ack
-            request = self.request_type.interactive(session_id, serial, package, max_batches=self.default_capture_window['rounds'],
-                preflight_timeout_s=30, first_batch_timeout_s=30, read_timeout_s=10,
-                **({'event_budget':116} if self.event_capacity_profile=='sdk_sysmon_graphics_network_30s' else {}))
-            try:
-                result = adapter.collect(request, forward, stop)
-            except BaseException as exc:
-                summary = getattr(exc, 'summary', {})
-                publish_archive(self._capture_path, session_id, refs, summary, incomplete=True)
-                raise
-            publish_archive(self._capture_path, session_id, refs, result)
-            return result
-        request = self.request_type.interactive(session_id, serial, package, event_budget=100000,
-                                    max_batches=1 if self.event_capacity_profile else 10000,
-                                    preflight_timeout_s=30, first_batch_timeout_s=30,
-                                    read_timeout_s=30)
-        return self.adapter.collect(request, emit, stop)
+        transport = self.adapter.transport
+        if not self._adapter_injected:
+            return transport.apps(serial, threading.Event(), 15, force=True)
+        invalidate_apps = getattr(transport, 'invalidate_apps', None)
+        if callable(invalidate_apps):
+            invalidate_apps(serial)
+        return self.adapter.apps(serial, timeout_s=15)

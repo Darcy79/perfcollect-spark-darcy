@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock,AsyncMock
 
 from perfcollectios.capacity import BOUNDED_CAPACITY
+from perfcollectios.app_sync_diagnostic import _decode_packet
 from perfcollectios.continuous_capture import configure_wire,run_continuous_metrics_owned
 from perfcollectios.continuous_codec import decode
 from perfcollectios.continuous_verify import verify_archive
@@ -149,11 +150,15 @@ class InterleavedSDKTests(unittest.TestCase):
                     if method in ('sysmonProcessAttributes','sysmonSystemAttributes','sampleAttributes:forPIDs:'):
                         from pymobiledevice3.dtx.ns_types import NSMutableArray
                         self.counter+=1;identifier=self.counter;self.dtx._pending_replies[identifier]=asyncio.get_running_loop().create_future()
-                        value=NSMutableArray(FIXTURE['attributes'] if method=='sysmonProcessAttributes' else [])
+                        value=NSMutableArray(process_attrs if method=='sysmonProcessAttributes' else system_attrs)
                         if method=='sampleAttributes:forPIDs:':value={pid:{'pid':pid,'net.rx.bytes':123,'net.tx.bytes':456}}
                         self.rpc_reply(identifier,value);return identifier
                     return await super().dispatch(channel_code,method,args,expects_reply)
             with guarded_sdk() as (_,budget),tempfile.TemporaryDirectory() as directory:
+                first=_decode_packet('data',initial)[0]
+                process_attrs=list(first['ProcessesAttributes'])
+                system_attrs=list(first['SystemAttributes'])
+                self.assertTrue(system_attrs)
                 dvt=Dvt();params=request();params['continuous']['duration_s']=1
                 params['continuous']['storage']['segment_max_messages']=64
                 config={**configuration(Path(directory)/'capture'),**params,'pid':pid};points=[]
@@ -167,7 +172,10 @@ class InterleavedSDKTests(unittest.TestCase):
                         with path.open('rb') as stream:native.extend(json.loads(line) for line in stream)
                     report={'device_operations':False,'mode':mode,'result':result,'points':points,'physical':verified,
                         'wire_message_sizes':sizes,'batch_wire_bytes':len(batch)+16,'app_wire_bytes':len(app)+16,
+                        'sysmon_config':next(config for config in dvt.configs.values() if 'procAttrs' in config),
                         'batch_preserved':any(decode(row['decoded_payload'])==batch for row in native if row['kind']=='data')}
+                    self.assertEqual(report['sysmon_config']['procAttrs'],process_attrs)
+                    self.assertEqual(report['sysmon_config']['sysAttrs'],system_attrs)
                     HERE.mkdir(exist_ok=True);(HERE/(mode+'.json')).write_text(json.dumps(report,indent=2),encoding='utf-8')
                     if save_evidence:
                         import shutil

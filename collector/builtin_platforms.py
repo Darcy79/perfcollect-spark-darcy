@@ -80,8 +80,7 @@ def builtin_platforms(backends):
             wireless_error='Harmony当前仅使用已有HDC连接，不支持Android无线准备。'),
         'ios': WorkspacePlatform(
             label='iOS',
-            capabilities=PreparationCapabilities(target_modes=('application','process'),
-                application_scenes=(('com.tencent.xin', '微信', 'platform_process', 'process_candidates'),)),
+            capabilities=PreparationCapabilities(connection_modes=('usb',), target_modes=('application',)),
             connection_prompt='请通过USB连接iPhone并信任电脑；采集依赖设备服务及开发者模式。',
             devices=lambda: ios().devices(),
             prepare=lambda serial, wireless, identity: ios().prepare(serial),

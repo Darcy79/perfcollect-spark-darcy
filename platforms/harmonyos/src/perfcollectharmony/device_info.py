@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 import math
+import re
 import hashlib
 import threading
 import time
@@ -15,9 +16,64 @@ def field(value, source, reason=None):
     return {'value': value, 'source': source, 'reason': reason}
 
 
+HARDWARE_FIELDS = ('ram_total_bytes', 'cpu_hardware', 'screen_resolution')
+OPTIONAL_METADATA_FIELDS = ('model', 'os') + HARDWARE_FIELDS
+HARDWARE_SOURCES = {
+    'ram_total_bytes': '/proc/meminfo:MemTotal',
+    'cpu_hardware': '/proc/cpuinfo:Hardware',
+    'screen_resolution': 'SP_daemon -screen:activeMode',
+}
+
+
+def _hardware_values(response):
+    """Only complete, successful sections; never infer hardware from model/storage."""
+    result = {}
+    for name, section in zip(HARDWARE_FIELDS, ('meminfo', 'cpuinfo', 'screen')):
+        value = None
+        reason = 'field_not_reported'
+        if not response.ok:
+            reason = classify_failure(result=response)['code']
+        else:
+            matches = re.findall(r'^__PCH_META_' + section + r'_BEGIN__\r?\n(.*?)'
+                r'^__PCH_META_' + section + r'_END__:([0-9]+)\r?$',
+                response.stdout, re.M | re.S)
+            if len(matches) != 1:
+                reason = 'metadata_section_missing_or_ambiguous'
+            elif matches[0][1] != '0':
+                reason = 'metadata_section_failed'
+            else:
+                text = matches[0][0]
+                if name == 'ram_total_bytes':
+                    rows = re.findall(r'^MemTotal:[ \t]*([0-9]{1,18})[ \t]+kB[ \t]*\r?$', text, re.M)
+                    if len(rows) == 1 and int(rows[0]) > 0:
+                        value = int(rows[0]) * 1024
+                elif name == 'cpu_hardware':
+                    rows = re.findall(r'^Hardware[ \t]*:[ \t]*([^\r\n]+)', text, re.M)
+                    if len(rows) == 1:
+                        candidate = rows[0].strip()
+                        if (0 < len(candidate) <= 256 and all(ord(c) >= 32 for c in candidate)
+                                and candidate.lower() not in ('unknown', 'default', 'none', 'null', 'na', 'n/a')):
+                            value = candidate
+                else:
+                    rows = re.findall(r'^activeMode:[ \t]*([0-9]{1,5})x([0-9]{1,5})'
+                                      r'(?:[ \t]*,[ \t]*refreshrate=[0-9.]+)?[ \t]*\r?$', text, re.M)
+                    if len(rows) == 1 and all(0 < int(n) <= 65535 for n in rows[0]):
+                        value = str(int(rows[0][0])) + '×' + str(int(rows[0][1]))
+                if value is None:
+                    reason = 'field_missing_invalid_or_ambiguous'
+        result[name] = field(value, HARDWARE_SOURCES[name], None if value is not None else reason)
+        result[name]['returned_stdout_sha256'] = hashlib.sha256(response.stdout.encode('utf-8')).hexdigest()
+        result[name]['observed_host_monotonic_ns'] = response.received_host_monotonic_ns
+    result['ram_total_bytes'].update(unit='bytes', scope='device',
+        semantics='kernel-reported total usable RAM; excludes reserved memory; not marketed capacity')
+    result['screen_resolution'].update(unit='px', scope='current_active_screen_mode')
+    return result
+
+
 def target_metadata(target):
     transport = target.transport if target.transport in ('usb', 'tcp', 'uart') else None
-    return {'model': field(None, None, 'metadata_not_requested'),
+    return {**{name: field(None, None, 'metadata_not_requested') for name in HARDWARE_FIELDS},
+            'model': field(None, None, 'metadata_not_requested'),
             'os': field(None, None, 'metadata_not_requested'),
             'transport': field(transport, 'hdc list targets -v' if transport else None,
                                None if transport else 'transport_not_reported'),
@@ -28,7 +84,13 @@ def target_metadata(target):
 
 def resolve_metadata(base, responses):
     result = deepcopy(base)
+    for name in OPTIONAL_METADATA_FIELDS:
+        if name not in responses and not (name in HARDWARE_FIELDS and 'hardware' in responses):
+            result[name] = field(None, None, 'metadata_response_not_returned')
     for name, response in responses.items():
+        if name == 'hardware':
+            result.update(_hardware_values(response))
+            continue
         if name not in ('model', 'os'):
             continue
         value = response.stdout.strip() if response.ok else ''

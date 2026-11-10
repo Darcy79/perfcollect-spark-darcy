@@ -194,16 +194,22 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
     exited_at = None
     exit_observed_ns = None
     reaped = False
-    stop_started=None;grace_expired=False
+    stop_started=None;grace_expired=False;stop_error=None
     try:
         while True:
             if _on_poll is not None:_on_poll()
             if stop_event is not None and stop_event.is_set():
                 stopped = True
                 break
-            if _stop_intent_event is not None and _stop_intent_event.is_set() and stop_started is None:
+            if (_stop_intent_event is not None and _stop_intent_event.is_set()
+                    and stop_started is None and process.poll() is None):
                 stop_started=time.monotonic()
-                _on_stop({'local_process_id':process.pid})
+                try:
+                    _on_stop({'local_process_id':process.pid})
+                except (OSError, ValueError) as exc:
+                    # Control failure does not invalidate bytes already in the
+                    # pipes. Drain within the existing grace/idle/total bounds.
+                    stop_error = str(exc)[:1024] or type(exc).__name__
             if stop_started is not None and time.monotonic()-stop_started>=_stop_grace_s and process.poll() is None:
                 stopped=grace_expired=True
                 break
@@ -252,8 +258,11 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                 if all(pipe is None for pipe in streams):
                     complete = True
                     break
-                exited_at = exited_at if exited_at is not None else now
-                if now - exited_at >= 0.5:  # inherited handles cannot hold us indefinitely
+                # Bound the quiet wait for inherited handles. Successful
+                # reads may spend time in synchronous ACKs while EOF is pending.
+                if progress or exited_at is None:
+                    exited_at = now
+                elif now - exited_at >= 0.5:
                     break
             if now >= deadline:
                 timed_out = True
@@ -283,10 +292,11 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
         return _spool.result(argv,process.returncode if process.returncode is not None else -1,
             stdout_prefix=output[0].decode('utf-8','replace'),stderr_prefix=output[1].decode('utf-8','replace'),
             raw_complete=complete,observed_output_bytes=observed,timed_out=timed_out,quota_exceeded=limited,
-            stop_requested=stopped or stop_started is not None,
+            stop_requested=stopped or stop_started is not None, stop_error=stop_error,
             reason=('raw_quota_exceeded' if limited else 'stop_grace_timeout' if grace_expired else
                 'local_abort' if stopped else 'idle_timeout' if idle_expired else 'timeout' if timed_out else
-                'pipe_eof_not_observed' if not complete else 'graceful_stop' if stop_started is not None else 'complete'))
+                'pipe_eof_not_observed' if not complete else 'stop_control_failed' if stop_error else
+                'graceful_stop' if stop_started is not None else 'complete'))
     return CommandResult(tuple(argv), process.returncode if process.returncode is not None else -1,
         output[0].decode('utf-8', 'replace'), output[1].decode('utf-8', 'replace'),
         timed_out=timed_out, output_limited=limited, output_budget_bytes=output_budget_bytes,
@@ -656,13 +666,26 @@ class HdcClient:
         return self.run('tconn', endpoint.connect_key, timeout_s=timeout_s)
 
     def device_metadata(self, connect_key, stop_event=None):
-        """Optional read-only model/OS queries; no guessed physical identity."""
+        """Optional display metadata; one bounded hardware batch, no sampling/dumps.
+
+        Shell section exit codes prevent a final printf from masking source failure.
+        Missing hardware does not trigger retries or alternate expensive probes.
+        """
         responses = {}
         for name, command in (('model', 'param get const.product.model'),
                               ('os', 'param get const.ohos.fullname')):
             if stop_event is not None and stop_event.is_set():
                 break
             responses[name] = self._inspection(lambda: self.shell(connect_key, command, timeout_s=10))
+        if stop_event is None or not stop_event.is_set():
+            command = '; '.join(
+                "printf '\\n__PCH_META_" + section + "_BEGIN__\\n'; " + query
+                + "; pch_meta_rc=$?; printf '\\n__PCH_META_" + section
+                + "_END__:%s\\n' \"$pch_meta_rc\""
+                for section, query in (('meminfo', 'cat /proc/meminfo'),
+                                       ('cpuinfo', 'cat /proc/cpuinfo'),
+                                       ('screen', 'SP_daemon -screen')))
+            responses['hardware'] = self._inspection(lambda: self.shell(connect_key, command, timeout_s=3))
         return responses
 
     def _inspection(self, call) -> CommandResult:

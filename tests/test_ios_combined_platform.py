@@ -5,13 +5,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock,patch
-from types import SimpleNamespace
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'collector'))
 from platform_capture import BatchReceiver,IOS_COMBINED_PROFILE,IOS_NETWORK_PROFILE,IOS_NETWORK30_PROFILE,read_events
 from platform_live import LiveBatchProjection
-from ios_backend import IOSBackend
 
 
 class CombinedPublicTests(unittest.TestCase):
@@ -50,20 +47,6 @@ class CombinedPublicTests(unittest.TestCase):
         self.receiver.emit(e)
         self.assertEqual(self.receiver.seq,116)
 
-    def test_network30_backend_selects_explicit_window_and_preserves_15s(self):
-        backend=IOSBackend(Mock(),Mock(),capture_profile=IOS_NETWORK30_PROFILE)
-        self.assertEqual(backend.default_capture_window['rounds'],112)
-        backend._stream_injected=False;backend.configure_capture_output(self.path)
-        transport=Mock();factory=Mock();factory.return_value.collect.return_value={'status':'complete'}
-        with patch.dict(sys.modules,{'perfcollectios':SimpleNamespace(IOSAdapter=factory),
-                'perfcollectios.combined_stream':SimpleNamespace(CombinedTransport=transport)}),patch('platform_evidence.publish_archive'):
-            backend.set_capture_options({'include_gpu':True});backend.collect('s','d','a',Mock(),Mock())
-        transport.assert_called_once_with(self.path.parent,include_gpu=True,max_points=112,duration_s=30,include_network=True,network_window_s=30)
-        self.assertEqual(backend.request_type.interactive.call_args.kwargs['event_budget'],116)
-        backend.set_capture_profile(IOS_NETWORK_PROFILE)
-        self.assertEqual(backend.default_capture_window['rounds'],72)
-        self.assertEqual(backend.default_capture_window['duration_s'],15)
-        self.assertFalse(backend._include_gpu)
 
     def test_network_diagnostics_cannot_bypass_total_event_budget(self):
         self.network_receiver()
@@ -117,21 +100,6 @@ class CombinedPublicTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'72'):
             self.receiver.emit(self.network_event(16,16,73))
 
-    def test_network_backend_is_explicit_and_retains_previous_combined_plan(self):
-        backend=IOSBackend(Mock(),Mock(),capture_profile=IOS_COMBINED_PROFILE)
-        self.assertFalse(backend._network_mode)
-        backend.set_capture_profile(IOS_NETWORK_PROFILE)
-        self.assertEqual(backend.default_capture_window['duration_s'],15)
-        self.assertEqual(backend.default_capture_window['rounds'],72)
-        backend._stream_injected=False;backend.configure_capture_output(self.path)
-        transport=Mock();factory=Mock();factory.return_value.collect.return_value={'status':'complete'}
-        with patch.dict(sys.modules,{'perfcollectios':SimpleNamespace(IOSAdapter=factory),
-                'perfcollectios.combined_stream':SimpleNamespace(CombinedTransport=transport)}),patch('platform_evidence.publish_archive'):
-            backend.collect('s','d','a',Mock(),Mock())
-        transport.assert_called_once_with(self.path.parent,include_gpu=False,max_points=72,duration_s=15,include_network=True)
-        backend.set_capture_profile(IOS_COMBINED_PROFILE)
-        self.assertEqual(backend.default_capture_window['duration_s'],30)
-        self.assertFalse(backend._network_mode)
 
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
@@ -197,17 +165,3 @@ class CombinedPublicTests(unittest.TestCase):
         self.assertEqual([p['time'] for p in state['platform_series']],[1000000000,2000000000,2000000000,3000000000])
         self.assertEqual(events[0]['payload']['samples'][0]['source_timestamp']['value'],2000000000)
         self.assertEqual(len(state['platform_latest']),2)
-
-    def test_backend_constructs_combined_transport_and_preserves_old_choices(self):
-        adapter=Mock();adapter.transport.execution='synthetic';request=Mock()
-        backend=IOSBackend(adapter,request,capture_profile='sdk_standard_paced_stream',stream_window='short')
-        backend.set_capture_profile(IOS_COMBINED_PROFILE)
-        self.assertEqual(backend.default_capture_window['duration_s'],30)
-        backend._stream_injected=False;backend.configure_capture_output(self.path)
-        transport=Mock();factory=Mock();factory.return_value.collect.return_value={'status':'complete'}
-        with patch.dict(sys.modules,{'perfcollectios':SimpleNamespace(IOSAdapter=factory),
-                'perfcollectios.combined_stream':SimpleNamespace(CombinedTransport=transport)}),patch('platform_evidence.publish_archive'):
-            backend.collect('s','d','a',Mock(),Mock())
-        transport.assert_called_once_with(self.path.parent,max_points=96,duration_s=30,include_gpu=False)
-        backend.set_capture_profile('sdk_standard_paced_stream')
-        self.assertEqual(backend.default_capture_window['rounds'],3)

@@ -23,6 +23,36 @@ def until(predicate):
 
 
 class PlatformWorkspaceTests(unittest.TestCase):
+    def test_warmup_owner_is_closed_after_capture_or_preparation_failure(self):
+        self.backend.warmup=Mock()
+        self.backend.close_warmup=Mock()
+        self.run_immediately()
+        self.backend.warmup.assert_called_once_with('FAKE-HARMONY')
+        self.backend.close_warmup.assert_called_once_with()
+        self.backend.close_warmup.reset_mock()
+        self.backend.warmup.side_effect=RuntimeError('warmup fixture failure')
+        with self.assertRaisesRegex(RuntimeError,'warmup fixture failure'):
+            self.run_immediately()
+        self.backend.close_warmup.assert_called_once_with()
+
+    def test_start_revalidates_connection_without_repeating_catalog_preparation(self):
+        self.backend.revalidate_connection=Mock()
+        self.backend.prepare=Mock()
+        self.backend.device_info=Mock(return_value={'connection':{'label':'Wi-Fi'}})
+        self.run_immediately()
+        self.backend.revalidate_connection.assert_called_once_with('FAKE-HARMONY')
+        self.backend.prepare.assert_not_called()
+        self.assertEqual(self.web.status['connection']['label'],'Wi-Fi')
+
+    def test_application_refresh_calls_backend_refresh_without_changing_normal_lookup(self):
+        self.backend.apps=Mock(return_value={'ok':True,'apps':[]})
+        self.backend.refresh_apps=Mock(return_value={'ok':True,'apps':[{'pkg':'fresh.app'}]})
+        self.run_immediately()
+        self.assertEqual(self.web.list_device_apps()['apps'],[])
+        self.assertEqual(self.web.list_device_apps(force=True)['apps'],[{'pkg':'fresh.app'}])
+        self.backend.apps.assert_called_once_with('FAKE-HARMONY')
+        self.backend.refresh_apps.assert_called_once_with('FAKE-HARMONY')
+
     def test_persistence_timing_survives_coarse_monotonic_clock(self):
         # Reproduce Windows GetTickCount64 returning one tick throughout a write.
         with patch('platform_workspace.time.monotonic_ns',return_value=1000000000):
@@ -44,13 +74,15 @@ class PlatformWorkspaceTests(unittest.TestCase):
             self.assertTrue(self.web.switch_cb(PACKAGE,PROCESS_SELECTION)[0])
             self.assertEqual(self.web.status['process_pattern'],PROCESS_SELECTION)
             token=self.web.probe_candidates()['candidates'][0]['selection_id']
-            self.assertTrue(self.web.request_start(selection_id=token)[0])
+            self.assertTrue(self.web.request_start(selection_id=token,hosted_scene='测试场景')[0])
             return take()
         self.web.take_start_request=choose
         result=run_platform_capture(self.web,'FAKE-HARMONY',self.backend,
             platform='harmonyos',policy=HARMONY_CAPTURE_POLICY)
         self.assertEqual(result.samples,2)
         self.assertEqual(self.backend.collect_selected_process.call_args.args[3],receipt)
+        self.assertEqual(self.backend.collect_selected_process.call_args.kwargs['scene'],'测试场景')
+        self.assertEqual(self.web.status['hosted_scene'],'测试场景')
 
     def test_user_selected_process_routes_receipt_without_host_fallback(self):
         self.backend.supports_process_selection = True
@@ -98,6 +130,9 @@ class PlatformWorkspaceTests(unittest.TestCase):
     def test_hosted_start_requires_capability_and_bounded_scene(self):
         self.web.status.update(phase='waiting', capture_format='perfcollect-platform-v1')
         self.assertFalse(self.web.request_start(hosted_scene='首页')[0])
+        self.web.status['supports_selected_process_scene'] = True
+        self.assertFalse(self.web.request_start(hosted_scene='首页')[0])
+        self.assertFalse(self.web.request_start(selection_id='invalid',hosted_scene='首页')[0])
         self.web.status['supports_hosted_scene'] = True
         for scene in ('', ' ', 'a\nb', '中' * 86, 123):
             self.assertFalse(self.web.request_start(hosted_scene=scene)[0])
@@ -360,8 +395,14 @@ class PlatformWorkspaceTests(unittest.TestCase):
         self.backend.devices=devices
         self.prep.set_platform("harmonyos")
         t=threading.Thread(target=self.prep.refresh);t.start();entered.wait(2)
-        self.prep.set_platform("android");gate.set();t.join(2)
-        self.assertFalse(self.prep.snapshot()["devices"])
+        self.prep.set_platform("android")
+        from dataclasses import replace
+        self.prep.platforms['android']=replace(self.prep.platforms['android'],devices=lambda:[{'serial':'NEW'}])
+        self.assertTrue(self.prep.snapshot()['discovery_pending'])
+        self.prep.refresh()  # The previous platform still owns its blocked query.
+        self.assertFalse(self.prep.snapshot()['discovery_pending'])
+        gate.set();t.join(2)
+        self.assertEqual(self.prep.snapshot()["devices"],[{'serial':'NEW'}])
 
     def test_backend_failure_retains_incomplete_evidence_and_releases_lock(self):
         from run_lock import is_run_active

@@ -16,8 +16,8 @@ class WorkspacePlatformTests(unittest.TestCase):
         self.assertEqual(scenes[0]['process_pattern'], 'appbrand')
         self.assertEqual(snapshot['platforms']['harmonyos']['application_scenes'][0]['kind'], 'process_candidates')
         self.assertIn('process', snapshot['platforms']['harmonyos']['target_modes'])
-        self.assertEqual(snapshot['platforms']['ios']['application_scenes'][0]['kind'], 'process_candidates')
-        self.assertIn('process',snapshot['platforms']['ios']['target_modes'])
+        self.assertEqual(snapshot['platforms']['ios']['application_scenes'], [])
+        self.assertEqual(snapshot['platforms']['ios']['target_modes'], ['application'])
         scenes[0]['package'] = 'changed'
         self.assertEqual(prep.snapshot()['platforms']['android']['application_scenes'][0]['package'], 'com.tencent.mm')
         with self.assertRaises(ValueError):
@@ -88,7 +88,7 @@ class WorkspacePlatformTests(unittest.TestCase):
         snapshot = prep.snapshot()
         self.assertEqual(snapshot['capabilities']['connection_modes'], ['usb', 'wifi_setup'])
         self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['existing'])
-        self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['existing'])
+        self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['usb'])
         self.assertIsNone(prep.backends.ios)
         self.assertIsNone(prep.backends.android_instance)
         self.assertIsNone(prep.backends.harmony)

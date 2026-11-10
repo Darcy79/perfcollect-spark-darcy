@@ -24,6 +24,8 @@ from .transport import RawBatch, TransportError
 from .projection import app_info
 from .capacity import capacity
 
+PREPARED_APPS_TTL_S = 30
+
 
 def pmd_describe():
     return {"adapter_id": "perfcollectios", "adapter_version": VERSION,
@@ -280,7 +282,7 @@ def _failed(exc, execution):
             "real_device_support": False, "evidence":exc.evidence}
 
 
-def _snapshot(result, device_id, app_id=None, connection_type=None):
+def _device_snapshot(result, device_id, connection_type=None):
     data = result.get("data")
     if not isinstance(data, dict) or not isinstance(data.get("device"), dict):
         raise TransportError("protocol_error", "Snapshot device object missing")
@@ -288,13 +290,22 @@ def _snapshot(result, device_id, app_id=None, connection_type=None):
         raise TransportError("device_unavailable", "Snapshot does not belong to selected device")
     if connection_type is not None and data["device"].get("transport") != connection_type.lower():
         raise TransportError("device_unavailable", "Snapshot transport differs from selected connection type")
+    return data
+
+
+def _user_apps(data, app_id=None):
     options = data.get("lookup_options")
     if not isinstance(options, dict) or options.get("ApplicationType") != "User":
         raise TransportError("protocol_error", "User application Lookup scope missing")
     lookup = _app_map(data.get("lookup_result"))
     if app_id is not None and app_id not in lookup:
         raise TransportError("target_disappeared", "Selected app missing from current User LookupResult")
-    return data, lookup
+    return lookup
+
+
+def _snapshot(result, device_id, app_id=None, connection_type=None):
+    data = _device_snapshot(result, device_id, connection_type)
+    return data, _user_apps(data, app_id)
 
 
 class PymobiledeviceTransport:
@@ -316,6 +327,7 @@ class PymobiledeviceTransport:
             raise ValueError("apps_cache_ttl_s must be in [0,30]")
         self.apps_cache_ttl_s = apps_cache_ttl_s
         self._apps_cache = OrderedDict()
+        self._apps_writes = {}
         self._apps_lock = threading.Lock()
 
     def describe(self):
@@ -356,46 +368,113 @@ class PymobiledeviceTransport:
         except TransportError as exc:
             return _failed(exc, self.execution)
 
+    def revalidate_connection(self, device_id, stop_event, timeout_s):
+        try:
+            result = self.runner.run("trust_status", device_id, None, stop_event, timeout_s)
+            data = _device_snapshot(result, device_id, self.connection_type)
+            if data.get("paired") is not True or data["device"].get("paired") is not True:
+                raise TransportError("unauthorized", "Selected connection pairing is not confirmed")
+            return {"ok": True, "device": data["device"], "paired": True}
+        except TransportError as exc:
+            return _failed(exc, self.execution)
+
     def invalidate_apps(self, device_id=None):
         with self._apps_lock:
             if device_id is None:
                 self._apps_cache.clear()
+                self._apps_writes.clear()
             else:
                 self._apps_cache.pop(device_id, None)
+                self._apps_writes.pop(device_id, None)
+
+    def _begin_apps_locked(self, device_id, *, clear):
+        ticket = object()
+        self._apps_writes[device_id] = ticket
+        if clear:
+            self._apps_cache.pop(device_id, None)
+        return ticket
+
+    def _project_apps(self, native, ttl):
+        apps = [app_info(bundle, info, self.execution) for bundle, info in native.items()]
+        reply = {"ok": True, "apps": apps, "resolving": False, "execution": self.execution,
+                 "real_device_support": False, "application_scope": "visible_user_installed",
+                 "cache": {"hit": False, "age_s": 0, "ttl_s": ttl}}
+        size = len(json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        if size > 4 * MAX_IPC_BYTES:
+            raise TransportError("budget_exceeded", "Projected app list exceeds 4MiB; no entries truncated")
+        if not ttl or size > 2 * MAX_IPC_BYTES:
+            reply["cache"]["not_stored_reason"] = "cache disabled or reply exceeds aggregate cache byte budget"
+        return reply, size
+
+    def _finish_apps(self, device_id, ticket, projected):
+        with self._apps_lock:
+            if self._apps_writes.get(device_id) is not ticket:
+                return
+            self._apps_writes.pop(device_id)
+            self._apps_cache.pop(device_id, None)
+            if projected is None:
+                return
+            reply, size = projected
+            if "not_stored_reason" in reply["cache"]:
+                return
+            while self._apps_cache and (len(self._apps_cache) >= 4 or
+                    sum(e[2] for e in self._apps_cache.values()) + size > 2 * MAX_IPC_BYTES):
+                self._apps_cache.popitem(last=False)
+            self._apps_cache[device_id] = (time.monotonic(), copy.deepcopy(reply), size)
+
+    def prepare_workspace(self, device_id, stop_event, timeout_s):
+        with self._apps_lock:
+            ticket = self._begin_apps_locked(device_id, clear=True)
+        projected = None
+        try:
+            result = self.runner.run("prepare_workspace", device_id, None, stop_event, timeout_s)
+            data = _device_snapshot(result, device_id, self.connection_type)
+            if data.get("paired") is not True:
+                raise TransportError("unauthorized", "Workspace device pairing is not confirmed")
+            reply = {"ok": True, "device": data["device"], "paired": True}
+            if "apps_error" in data:
+                reply["apps_error"] = data["apps_error"]
+            else:
+                try:
+                    catalog = data.get("app_catalog")
+                    if not isinstance(catalog, dict):
+                        raise TransportError("protocol_error", "Workspace app catalog missing")
+                    projected = self._project_apps(_user_apps(catalog), PREPARED_APPS_TTL_S)
+                except TransportError as exc:
+                    reply["apps_error"] = {"code": exc.code, "reason": str(exc)}
+            return reply
+        except TransportError as exc:
+            return _failed(exc, self.execution)
+        finally:
+            self._finish_apps(device_id, ticket, projected)
 
     def apps(self, device_id, stop_event, timeout_s, *, force=False):
+        ticket = None
+        projected = None
         try:
             _timeout(timeout_s)
             if stop_event.is_set():
                 raise TransportError("cancelled", "Stop requested before application list")
             with self._apps_lock:
                 cached = self._apps_cache.get(device_id)
-                if not force and cached and time.monotonic() - cached[0] < self.apps_cache_ttl_s:
-                    result = copy.deepcopy(cached[1])
-                    result["cache"] = {"hit": True, "age_s": time.monotonic() - cached[0], "ttl_s": self.apps_cache_ttl_s,
-                                       "reason": "cached names only; not current target/permission evidence"}
-                    return result
+                if not force and cached:
+                    age = time.monotonic() - cached[0]
+                    ttl = cached[1]["cache"]["ttl_s"]
+                    if age < ttl:
+                        reply = copy.deepcopy(cached[1])
+                        reply["cache"].update(hit=True, age_s=age,
+                                              reason="cached names only; not current target/permission evidence")
+                        return reply
+                ticket = self._begin_apps_locked(device_id, clear=force)
             result = self.runner.run("apps", device_id, None, stop_event, timeout_s)
             _, native = _snapshot(result, device_id, connection_type=self.connection_type)
-            apps = [app_info(bundle, info, self.execution) for bundle, info in native.items()]
-            reply = {"ok": True, "apps": apps, "resolving": False, "execution": self.execution,
-                     "real_device_support": False, "application_scope": "visible_user_installed",
-                     "cache": {"hit": False, "age_s": 0, "ttl_s": self.apps_cache_ttl_s}}
-            size = len(json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-            if size > 4 * MAX_IPC_BYTES:
-                raise TransportError("budget_exceeded", "Projected app list exceeds 4MiB; no entries truncated")
-            with self._apps_lock:
-                self._apps_cache.pop(device_id, None)
-                if self.apps_cache_ttl_s and size <= 2 * MAX_IPC_BYTES:
-                    while self._apps_cache and (len(self._apps_cache) >= 4 or sum(e[2] for e in self._apps_cache.values()) + size > 2 * MAX_IPC_BYTES):
-                        self._apps_cache.popitem(last=False)
-                    self._apps_cache[device_id] = (time.monotonic(), copy.deepcopy(reply), size)
-                else:
-                    reply["cache"]["not_stored_reason"] = "cache disabled or reply exceeds aggregate cache byte budget"
-            return reply
+            projected = self._project_apps(native, self.apps_cache_ttl_s)
+            return projected[0]
         except TransportError as exc:
-            self.invalidate_apps(device_id)
             return {**_failed(exc, self.execution), "apps": [], "resolving": False}
+        finally:
+            if ticket is not None:
+                self._finish_apps(device_id, ticket, projected)
 
     def create_capture(self, request):
         return _PmdHandle(self, request)

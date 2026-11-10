@@ -2,6 +2,34 @@
 import json
 from pathlib import Path
 import re
+import csv
+import io
+from metric_registry import event_samples
+
+
+def render_platform_csv(rows):
+    """Long-form raw observations, preserving each metric's native semantics."""
+    model = export_model(rows)
+    stream = io.StringIO(newline='')
+    writer = csv.writer(stream)
+    writer.writerow(('sample_id', 'source_time', 'time_unit', 'clock_domain',
+                     'metric', 'label', 'value', 'unit', 'scope', 'source', 'statistic', 'reason',
+                     'aggregation_weight', 'native_window'))
+    def cell(value):
+        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
+            return "'" + value
+        return value
+    for sample in model['samples']:
+        stamp = sample['source_timestamp']
+        for key, metric in sample['metrics'].items():
+            row = (sample.get('sample_id'), stamp['value'], stamp['unit'], stamp.get('clock_domain'),
+                   key, (metric.get('view') or {}).get('label', metric.get('display_name', key)),
+                   metric.get('value'), metric.get('unit'), metric.get('scope'), metric.get('source'),
+                   metric.get('statistic'), metric.get('reason'),
+                   (metric.get('aggregation') or {}).get('weight'),
+                   json.dumps(metric['native_window'], ensure_ascii=False, sort_keys=True) if 'native_window' in metric else None)
+            writer.writerow([cell(value) for value in row])
+    return '\ufeff' + stream.getvalue()
 
 
 def export_model(rows):
@@ -11,10 +39,10 @@ def export_model(rows):
     if not ends:
         raise ValueError('采集尚未收尾，暂不能导出离线报告')
     return {'meta': rows[0], 'end': ends[-1],
+            'network_observations':[r['payload']['observation'] for r in rows if r.get('event')=='diagnostic' and r.get('payload',{}).get('kind')=='ios_network_state_v1'],
             'public_notice': next((r['payload']['public_notice'] for r in rows
                                    if r.get('event') == 'session_info' and r['payload'].get('public_notice')), None),
-            'samples': [sample for r in rows if r.get('event') == 'sample_batch'
-                        for sample in r['payload']['samples']],
+            'samples': [sample for r in rows for sample in event_samples(r)],
             'hosted_target': next((r['payload']['hosted_target'] for r in rows
                                   if isinstance(r.get('payload'), dict) and r['payload'].get('hosted_target')), None)}
 
@@ -40,14 +68,12 @@ body{padding:20px;box-sizing:border-box}main{max-width:1600px;margin:auto}h1{fon
  var d=JSON.parse(document.getElementById('report-data').textContent), samples=d.samples;
  var meta=d.meta, device=meta.device_info||{}, end=d.end;
  document.getElementById('title').textContent=({android:'Android',ios:'iOS',harmonyos:'HarmonyOS'}[meta.platform]||meta.platform)+' · '+samples.length+' 个原始样本 · '+window.PerfFormats.executionLabel(meta.execution);
- document.getElementById('context').textContent='设备：'+(device.model||'未获取')+' · 系统：'+(device.system_version||'未获取')+' · 会话：'+meta.session_id;
+ document.getElementById('context').textContent=window.PerfCharts.deviceInfoLines(device).map(function(row){return row.label+'：'+row.value;}).join(' · ');
  document.getElementById('outcome').textContent='采集终态：'+end.status+' · '+(end.reason||'');
  document.getElementById('scope').textContent='时钟：'+(samples.length?Array.from(new Set(samples.map(function(s){return s.source_timestamp.clock_domain;}))).join(' / '):'无样本')+(d.hosted_target?' · 场景备注：'+(d.hosted_target.requested_scene_ref||'未填写'):'')+(d.public_notice?' · '+d.public_notice:'')+(meta.evidence_status?' · '+meta.evidence_status.reason:'');
  if(!samples.length)document.getElementById('empty').textContent='没有有效样本，无法绘图。'+((end.failure||{}).reason||end.reason||'');
- var descriptors={}, signatures={}, changed=[];
- var points=samples.map(function(s){var values={};Object.keys(s.metrics).forEach(function(k){var m=s.metrics[k],sig=window.PerfCharts.metricSignature(m);if(signatures[k]&&signatures[k]!==sig&&changed.indexOf(k)<0)changed.push(k);signatures[k]=sig;descriptors[k]=m;values[k]=m.value;});return {time:s.source_timestamp.value,values:values,observation_mode:s.observation_mode,observation_source:s.observation_source};});
- if(samples.some(function(s){return !!s.observation_source;}))points.sort(function(a,b){return a.time-b.time;});
+ var model=window.PerfReportModel.fromSamples(samples);
  window.PerfPlatformSummary.render(document.getElementById('quality'),samples);
- if(samples.length)window.PerfPlatformCards.render(document.getElementById('cards'),descriptors,points,points[0].time,samples[0].source_timestamp.unit,changed,true,meta.session_id);
+ if(samples.length)window.PerfPlatformCards.render(document.getElementById('cards'),model.descriptors,model.points,model.origin,model.unit,model.changed,true,meta.session_id,meta.platform,false,d.network_observations);
 })();
 </script></body></html>'''

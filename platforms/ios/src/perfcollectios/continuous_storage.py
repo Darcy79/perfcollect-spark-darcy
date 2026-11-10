@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from .activity_stages import StageTimings
 
 from .continuous_codec import packed,RECORD_BYTES
+from .continuous_contract import PROJECTION_REF_ENCODING
 
 SOURCES=('app_frames','sysmon','network','graphics')
 DERIVED={'app_frames':'frame-windows.jsonl','sysmon':'process-observations.jsonl',
@@ -19,7 +20,7 @@ DERIVED={'app_frames':'frame-windows.jsonl','sysmon':'process-observations.jsonl
 class DiskBudget:
     def __init__(self,root,policy):
         self.root=root;self.policy=policy;self.lock=threading.Lock();self.charged=0;self.native=0;self.segments=0
-        self.counters={};self.fault=None
+        self.counters={};self.fault=None;self.application_write_bytes=0
         self.wall_timings=None;self.cpu_timings=None
     @contextmanager
     def timed(self,name):
@@ -48,8 +49,10 @@ class DiskBudget:
             if value>limit:raise ValueError('session count quota: '+key)
             self.counters[key]=value
             return value
+    def wrote(self,length):
+        with self.lock:self.application_write_bytes+=length
     def snapshot(self):
-        with self.lock:return {'charged_archive_bytes':self.charged,'native_payload_bytes':self.native,
+        with self.lock:return {'charged_archive_bytes':self.charged,'native_payload_bytes':self.native,'application_write_bytes':self.application_write_bytes,
             'segments_created':self.segments,'counters':dict(self.counters),'policy':dict(self.policy)}
 
 
@@ -62,7 +65,8 @@ class ConfirmedFile:
         self.budget.reserve(len(raw),native=self.native,final=final);offset=self.length
         try:
             with self.budget.timed('storage.write'):
-                if self.file.write(raw)!=len(raw):raise OSError('Short evidence write')
+                count=self.file.write(raw);self.budget.wrote(count)
+                if count!=len(raw):raise OSError('Short evidence write')
             with self.budget.timed('storage.fsync'):self.file.flush();os.fsync(self.file.fileno())
         except BaseException:self.failed=True;raise
         self.sha.update(raw);self.length+=len(raw)
@@ -77,7 +81,7 @@ class Archive:
         self.budget=DiskBudget(self.root,self.config['storage']);self.catalog_lock=threading.Lock()
         self.catalog=ConfirmedFile(self.root/'segments.jsonl',self.budget)
         session=ConfirmedFile(self.root/'session.json',self.budget)
-        try:session.append(packed({'format':'ios-continuous-session-v1','request':request}))
+        try:session.append(packed({'format':'ios-continuous-session-v2' if self.config.get('schema_version',1)==2 else 'ios-continuous-session-v1','request':request}))
         finally:session.close()
         self.sources={source:SourceArchive(self,source) for source in SOURCES}
     def pack(self,value):
@@ -91,14 +95,16 @@ class Archive:
         temporary=path.with_name(path.name+'.tmp')
         with self.budget.timed('storage.seal'):
             with temporary.open('xb') as stream:
-                if stream.write(raw)!=len(raw):raise OSError('Short seal write')
+                count=stream.write(raw);self.budget.wrote(count)
+                if count!=len(raw):raise OSError('Short seal write')
                 stream.flush();os.fsync(stream.fileno())
             os.replace(temporary,path)
         return {'file':path.name,'length':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
     def final_manifest(self,receipt):
         before=self.budget.snapshot();charged=before['charged_archive_bytes'];size=0
         for _ in range(10):
-            receipt['archive']={**before,'charged_archive_bytes':charged+size}
+            receipt['archive']={**before,'charged_archive_bytes':charged+size,
+                'application_write_bytes':before['application_write_bytes']+size}
             updated=len(packed(receipt))
             if updated==size:break
             size=updated
@@ -116,7 +122,7 @@ class SourceArchive:
         self.confirmed_seq=0;self.total_native_bytes=0;self.derived_native_bytes=0
         self.raw_done=False;self.raw_seals=0;self.derived_seq=0;self.derived_seals=0
         self.reader_segment=0;self.reader_offset=0;self.derived_files={};self.observations=0;self.raw_first_seq=1
-        self.schema=None;self.schema_ref=None
+        self.schema=None;self.schema_ref=None;self.app_frames_data_limit=1024**2
         self.continuity={}
     def directory(self,segment):return self.root/f'{segment:06d}'
     def reference(self,ref,seq,segment=None):
@@ -140,7 +146,7 @@ class SourceArchive:
                 'confirmed_source_seq':self.confirmed_seq,'files':[file.seal() for file in self.files.values()]})
             for file in self.files.values():file.close()
             self.files={};return
-        value={'format':'ios-continuous-raw-seal-v1','source':self.source,'segment_id':self.segment,
+        value={'format':'ios-continuous-observation-seal-v2' if self.archive.config.get('schema_version',1)==2 else 'ios-continuous-raw-seal-v1','source':self.source,'segment_id':self.segment,
             'first_source_seq':self.raw_first_seq,'last_source_seq':self.confirmed_seq,
             'native_payload_bytes':self.native_bytes,'previous_raw_seal_sha256':self.previous_seal,
             'files':[file.seal() for file in self.files.values()]}
@@ -154,7 +160,7 @@ class SourceArchive:
         seq=self.confirmed_seq+1
         binary=self.source=='app_frames' and kind=='data'
         if binary:
-            if type(payload) is not bytes or len(payload)>1024**2:raise ValueError('Activity DATA bound/type')
+            if type(payload) is not bytes or len(payload)>self.app_frames_data_limit:raise ValueError('Frame source DATA bound/type')
             raw=payload;name='payloads.bin'
         else:raw=self.archive.pack({'kind':kind,'decoded_payload':encoded_payload,'observed_host_perf_ns':observed});name='native-packets.jsonl'
         # Activity notifications live in its payload index, not a second
@@ -284,12 +290,20 @@ class ProjectionCursor:
     def commit(self,end):self.offset=end;self.count+=1
 
 
+def delivery_point(projection,seq,reference):
+    point={key:projection[key] for key in ('format','run_id','source','sample','evidence_refs')}
+    point['sample']={**point['sample'],'sample_id':point['run_id']+':'+str(seq),'index':seq}
+    point['evidence_refs']={**point['evidence_refs'],'projection':reference}
+    return point
+
+
 class DeliveryArchive:
     def __init__(self,archive,emit):
         self.archive=archive;self.emit=emit;self.segment=-1;self.files={};self.count=0;self.ACKs=0;self.observed_ACKs=0
         self.segment_points=0;self.segment_bytes=0;self.started=0;self.previous_seal=None;self.seals=0;self.pending_observed=None
         self.cursors=[ProjectionCursor(archive.sources[source]) for source in SOURCES];self.round_robin=0
         self.ACKs_by_source={s:0 for s in SOURCES};self.latencies=StageTimings();self.first_ACK_perf_ns=None
+        self.reference_delivery=archive.config.get('delivery_encoding')==PROJECTION_REF_ENCODING
     def _open(self):
         self.archive.budget.segment();self.segment+=1
         if self.segment>999999:raise ValueError('Delivery segment width')
@@ -301,10 +315,11 @@ class DeliveryArchive:
             index=(self.round_robin+shift)%4;cursor=self.cursors[index];candidate=cursor.next()
             if candidate is None:continue
             if cursor.source.source=='network' and self.ACKs_by_source['sysmon']==0:continue
-            item,end=candidate;seq=self.count;point={key:item[key] for key in ('format','run_id','source','sample','evidence_refs')}
-            point['sample']={**point['sample'],'sample_id':self.archive.config['run_id']+':'+str(seq),'index':seq}
+            item,end=candidate;seq=self.count;reference=item['evidence_refs']['projection']
+            point=delivery_point(item,seq,reference)
             envelope={'seq':seq,'point':point};raw=self.archive.pack(envelope);policy=self.archive.config['storage']
             if len(raw)>1024**2:raise ValueError('Public continuous point byte bound')
+            if self.reference_delivery:raw=self.archive.pack({'seq':seq,'projection':reference})
             if len(raw)>policy['segment_max_data_bytes']:raise ValueError('Point exceeds delivery segment byte budget')
             if self.segment<0 or (self.segment_points and (self.segment_bytes+len(raw)>policy['segment_max_data_bytes'] or
                 self.segment_points>=policy['segment_max_messages'] or (time.perf_counter_ns()-self.started)/1e9>=policy['segment_target_duration_s'])):
@@ -325,7 +340,7 @@ class DeliveryArchive:
     def seal(self):
         if not self.files:return
         directory=self.archive.root/'delivery'/f'{self.segment:06d}'
-        value={'format':'ios-continuous-delivery-seal-v1','segment_id':self.segment,
+        value={'format':'ios-continuous-delivery-seal-v2' if self.reference_delivery else 'ios-continuous-delivery-seal-v1','segment_id':self.segment,
             'last_point_seq':self.count-1,'observed_ACKs':self.observed_ACKs,'locally_confirmed_ACKs':self.ACKs,
             'previous_delivery_seal_sha256':self.previous_seal,'files':[file.seal() for file in self.files.values()]}
         ref=self.archive.atomic_json(directory/'seal.json',value)
