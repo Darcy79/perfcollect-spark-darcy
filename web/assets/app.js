@@ -1154,10 +1154,23 @@
     return JSON.stringify([m.unit,m.scope,m.source,m.source_version,w,m.semantic_status,m.statistic,m.scale]);
   }
 
+  function metricAxisStyle(axis) {
+    function styleOne(item) {
+      item = item || {};
+      var splitLine = Object.assign({show: item.type === 'value'}, item.splitLine || {});
+      splitLine.lineStyle = Object.assign({color: 'rgba(151,174,194,0.115)', width: 1},
+        (item.splitLine && item.splitLine.lineStyle) || {});
+      return Object.assign({}, item, {splitLine: splitLine});
+    }
+    return Array.isArray(axis) ? axis.map(styleOne) : styleOne(axis);
+  }
+
   function metricOption(spec) {
     var opt = baseOption(spec.zoom);
     if (spec.xAxis) opt.xAxis = spec.xAxis;
     if (spec.yAxis) opt.yAxis = spec.yAxis;
+    opt.xAxis = metricAxisStyle(opt.xAxis);
+    opt.yAxis = metricAxisStyle(opt.yAxis);
     // ECharts loses its value extent when every legend entry is deselected.
     // Keep an empty grid readable without adding dummy observations.
     if (spec.yAxis && !Array.isArray(spec.yAxis) && spec.yAxis.min === 0 && spec.yAxis.max == null) {
@@ -1168,7 +1181,7 @@
           if (typeof value === 'number' && isFinite(value)) fallbackMax = Math.max(fallbackMax, value);
         });
       });
-      opt.yAxis = Object.assign({}, spec.yAxis, {max: function (extent) {
+      opt.yAxis = Object.assign({}, opt.yAxis, {max: function (extent) {
         return isFinite(extent.max) ? null : fallbackMax;
       }});
     }
@@ -1185,8 +1198,114 @@
     return opt;
   }
 
+  function glowSegments(chart, series, seriesIndex, category) {
+    var segments = [], current = [];
+    function flush() {
+      if (current.length > 1) segments.push(current);
+      current = [];
+    }
+    (series.data || []).forEach(function (raw, index) {
+      var row = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.value != null ? raw.value : raw;
+      var value = Array.isArray(row) ? row[1] : row;
+      var x = category ? index : (Array.isArray(row) ? row[0] : null);
+      if (typeof value !== 'number' || !isFinite(value) || typeof x !== 'number' || !isFinite(x)) {
+        flush(); return;
+      }
+      var point = chart.convertToPixel({seriesIndex: seriesIndex}, [x, value]);
+      if (!point || !isFinite(point[0]) || !isFinite(point[1])) { flush(); return; }
+      current.push(point);
+    });
+    flush();
+    return segments;
+  }
+
+  function paintGlowSegments(ctx, segments, bottom, color) {
+    var depth = 48, band = 1.25;
+    ctx.fillStyle = color;
+    ctx.lineJoin = 'round';
+    segments.forEach(function (points) {
+      for (var offset = 0; offset < depth; offset += band) {
+        ctx.globalAlpha = 0.32 * Math.pow(1 - offset / depth, 1.45);
+        ctx.beginPath();
+        points.forEach(function (point, index) {
+          var y = Math.min(bottom, point[1] + offset);
+          if (index) ctx.lineTo(point[0], y); else ctx.moveTo(point[0], y);
+        });
+        for (var i = points.length - 1; i >= 0; i--) {
+          ctx.lineTo(points[i][0], Math.min(bottom, points[i][1] + Math.min(depth, offset + band + 0.35)));
+        }
+        ctx.closePath(); ctx.fill();
+      }
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  function paintMetricGlow(chart) {
+    var zr = chart.getZr();
+    var width = zr.getWidth(), height = zr.getHeight();
+    var key = chart.__perfGlowRevision + '|' + width + '|' + height;
+    if (chart.__perfGlowPaintedKey === key) return;
+    chart.__perfGlowPaintedKey = key;
+    var image = chart.__perfGlowImage;
+    if (!image) {
+      image = new echarts.graphic.Image({silent: true, z: 1});
+      chart.__perfGlowImage = image; zr.add(image);
+    }
+    if (typeof document === 'undefined') { image.attr('invisible', true); return; }
+    var canvas = chart.__perfGlowCanvas, buffer = chart.__perfGlowBuffer;
+    if (!canvas) {
+      canvas = document.createElement('canvas'); chart.__perfGlowCanvas = canvas;
+      buffer = document.createElement('canvas'); chart.__perfGlowBuffer = buffer;
+    }
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var pixelWidth = Math.max(1, Math.round(width * dpr));
+    var pixelHeight = Math.max(1, Math.round(height * dpr));
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth; canvas.height = pixelHeight;
+      buffer.width = pixelWidth; buffer.height = pixelHeight;
+    }
+    var ctx = buffer.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, width, height);
+    image.attr({invisible: false, style: {image: canvas, x: 0, y: 0, width: width, height: height}});
+    var grid = chart.getModel().getComponent('grid');
+    var rect = grid && grid.coordinateSystem && grid.coordinateSystem.getRect();
+    var state = chart.__perfGlowSpec;
+    if (!rect || !state) { image.attr('invisible', true); return; }
+    ctx.save(); ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.width, rect.height); ctx.clip();
+    var selected = chart.__perfGlowSelected || {};
+    state.series.forEach(function (series, index) {
+      if (selected[series.name] === false || !series.color) return;
+      var segments = glowSegments(chart, series, index, state.category);
+      paintGlowSegments(ctx, segments, rect.y + rect.height, series.color);
+    });
+    ctx.restore();
+    var output = canvas.getContext('2d');
+    output.setTransform(1, 0, 0, 1, 0, 0); output.filter = 'none';
+    output.clearRect(0, 0, pixelWidth, pixelHeight);
+    output.filter = 'blur(' + (2 * dpr) + 'px)';
+    output.drawImage(buffer, 0, 0); output.filter = 'none';
+  }
+
+  function bindMetricGlow(chart) {
+    if (chart.__perfGlowBound) return;
+    chart.__perfGlowBound = true;
+    chart.__perfGlowRevision = 0;
+    chart.on('rendered', function () { paintMetricGlow(chart); });
+    chart.on('datazoom', function () { chart.__perfGlowRevision++; });
+    chart.on('legendselectchanged', function (event) {
+      chart.__perfGlowSelected = event.selected || {};
+      chart.__perfGlowRevision++;
+    });
+  }
+
   function renderMetric(chart, spec, updateOptions) {
-    chart.setOption(metricOption(spec), updateOptions);
+    var opt = metricOption(spec);
+    if (chart && typeof chart.getZr === 'function' && typeof chart.on === 'function') {
+      bindMetricGlow(chart);
+      chart.__perfGlowSpec = {series: opt.series, category: !Array.isArray(opt.xAxis) && opt.xAxis.type === 'category'};
+      chart.__perfGlowRevision++;
+    }
+    chart.setOption(opt, updateOptions);
   }
 
   function applyTime(charts, rows, elIds, idxArr) {

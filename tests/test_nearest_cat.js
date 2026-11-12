@@ -1236,6 +1236,9 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(ios.series[0].lineStyle.color,ios.series[0].color,'统一曲线与图例颜色');
   eq(ios.series[0].lineStyle.width,1.6,'共享成熟曲线默认宽度');
   eq(ios.series[0].sampling,'lttb','各平台共享显示降采样策略');
+  eq(ios.series.length,1,'局部晕染不注入额外图例或提示框系列');
+  eq(ios.yAxis.splitLine.lineStyle.color,'rgba(151,174,194,0.115)','共享横向网格使用低对比颜色');
+  eq(ios.yAxis.splitLine.lineStyle.width,1,'共享横向网格保持细线');
   eq(ios.series[0].emphasis.disabled,true,'各平台悬停不重画强调曲线');
   eq(ios.dataZoom[0].moveOnMouseWheel,false,'各平台不抢占页面滚轮');
   eq(ios.tooltip.formatter([{dataIndex:2,value:[2,657.63],axisValue:2}]).includes('657.63'),true,'数值轴使用公共悬停格式');
