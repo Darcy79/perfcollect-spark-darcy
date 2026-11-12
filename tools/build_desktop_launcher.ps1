@@ -47,3 +47,21 @@ try {
     if ([IO.Path]::GetDirectoryName($resolvedBuild) -ne $outputRoot -or [IO.Path]::GetFileName($resolvedBuild) -notlike '.launcher-build-*') { throw 'Unexpected build cleanup path.' }
     if (Test-Path -LiteralPath $resolvedBuild) { Remove-Item -LiteralPath $resolvedBuild -Recurse -Force }
 }
+
+# 重建后把下面三个哈希同步进 tools/desktop_launcher/artifact-pins.json，
+# 否则 tests/test_public_launcher.py 与 tools/make_zip.py 都会拦下这次改动。
+$pinSources = [ordered]@{
+    'PerfCollect.exe' = $OutputPath
+    'launcher.c'      = (Join-Path $PSScriptRoot 'desktop_launcher\launcher.c')
+    'perfcollect.ico' = (Join-Path $PSScriptRoot 'desktop_launcher\perfcollect.ico')
+}
+Write-Output 'artifact-pins.json:'
+foreach ($pinName in $pinSources.Keys) {
+    $pinBytes = [IO.File]::ReadAllBytes($pinSources[$pinName])
+    if ($pinName -eq 'launcher.c') {
+        $pinText = [Text.Encoding]::UTF8.GetString($pinBytes) -replace "`r`n", "`n"
+        $pinBytes = [Text.Encoding]::UTF8.GetBytes($pinText)
+    }
+    $pinSha = [Security.Cryptography.SHA256]::Create().ComputeHash($pinBytes)
+    Write-Output ('  "{0}": "{1}",' -f $pinName, (($pinSha | ForEach-Object { $_.ToString('x2') }) -join ''))
+}

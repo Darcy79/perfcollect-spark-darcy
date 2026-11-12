@@ -18,7 +18,10 @@ HAS_LLVM = all((LLVM/name).is_file() for name in ('clang.exe', 'lld-link.exe', '
 @unittest.skipUnless(os.name=='nt','Windows batch entry')
 class PublicLauncherTests(unittest.TestCase):
     def test_committed_launcher_and_missing_exe_fallback(self):
-        from tools.make_zip import collect, validate_desktop_launcher
+        from tools.make_zip import collect, validate_desktop_launcher, launcher_pin_mismatches
+        self.assertEqual(launcher_pin_mismatches(), [],
+                         'PerfCollect.exe / launcher.c / 图标 与 artifact-pins.json 不一致：'
+                         '改过源码或图标后需要重建 EXE 并更新 pins')
         binary = (ROOT/'PerfCollect.exe').read_bytes()
         validate_desktop_launcher(binary)
         pe = struct.unpack_from('<I', binary, 0x3c)[0]

@@ -1,0 +1,6 @@
+{
+  "_note": "PerfCollect.exe 是可复现构建（/timestamp:0）。改动 launcher.c 或图标后必须重建 EXE，并同步更新本文件；check 会拦住不一致的提交与打包。",
+  "PerfCollect.exe": "826c5da092d9c888b919c721586357bf56c7fa1451c177ce37404e34dd7e6fee",
+  "launcher.c": "f3b01cc400ebbcbb805523862c2a5923e8aac5d4a45c71f96e2aea8d87bc143d",
+  "perfcollect.ico": "bb4422e73ee78d774500d899e0dc5fe7af466acb0d26d8416286db94ff4bfb40"
+}

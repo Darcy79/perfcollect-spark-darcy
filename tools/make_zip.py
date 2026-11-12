@@ -53,6 +53,10 @@ INCLUDE_FILES = [
 # 进包时改名（源文件 → 包内路径）
 RENAME = {"分享说明.md": "先读我-使用说明.md"}
 
+# 桌面启动器的哈希钉：EXE 为可复现构建（/timestamp:0）。
+# 改动 launcher.c 或图标后必须重建 EXE 并同步更新本文件，否则打包与测试都会失败。
+LAUNCHER_PINS = os.path.join(ROOT, "tools", "desktop_launcher", "artifact-pins.json")
+
 # 排除规则
 EXCLUDE_DIRS = {
     "docs-local", ".venv-ios", ".uv-cache", "probe-output", "work-pycache",
@@ -105,8 +109,28 @@ def detect_version():
     return "dev"
 
 
+def _digest(path, text=False):
+    from hashlib import sha256
+    data = Path(path).read_bytes()
+    if text:
+        data = data.replace(b"\r\n", b"\n")
+    return sha256(data).hexdigest()
+
+
+def launcher_pin_mismatches():
+    """返回与 artifact-pins.json 不一致的构建输入；空列表表示一致。"""
+    import json
+    pins = json.loads(Path(LAUNCHER_PINS).read_text(encoding="utf-8"))
+    inputs = {
+        "PerfCollect.exe": _digest(os.path.join(ROOT, "PerfCollect.exe")),
+        "launcher.c": _digest(os.path.join(ROOT, "tools", "desktop_launcher", "launcher.c"), text=True),
+        "perfcollect.ico": _digest(os.path.join(ROOT, "tools", "desktop_launcher", "perfcollect.ico")),
+    }
+    return [name for name, digest in inputs.items() if pins.get(name) != digest]
+
+
 def validate_desktop_launcher(data):
-    """Reject malformed, console, non-x64 or managed launcher artifacts."""
+    """Reject malformed, console, non-x64, managed or unreviewed launcher artifacts."""
     try:
         pe = struct.unpack_from('<I', data, 0x3c)[0]
         valid = (data[:2] == b'MZ' and pe >= 64 and data[pe:pe+4] == b'PE\0\0'
@@ -120,6 +144,12 @@ def validate_desktop_launcher(data):
         valid = False
     if not valid:
         raise ValueError('PerfCollect.exe must be a native x64 Windows GUI PE (no console/CLR)')
+    import json
+    from hashlib import sha256
+    pins = json.loads(Path(LAUNCHER_PINS).read_text(encoding="utf-8"))
+    if sha256(data).hexdigest() != pins.get("PerfCollect.exe"):
+        raise ValueError('PerfCollect.exe 不在审核清单内：改过 launcher.c 或图标后需要重建并更新 '
+                         'tools/desktop_launcher/artifact-pins.json')
 
 
 def collect():
@@ -202,6 +232,11 @@ def main():
     ap.add_argument("--version", default=None, help="版本号（默认从 CHANGELOG 自动读取）")
     ap.add_argument("--out", default=None, help="输出目录（默认 项目根/share）")
     args = ap.parse_args()
+
+    mismatch = launcher_pin_mismatches()
+    if mismatch:
+        raise SystemExit("启动器与 artifact-pins.json 不一致：" + "、".join(mismatch) +
+                         "；请重建 PerfCollect.exe 并同步更新 tools/desktop_launcher/artifact-pins.json")
 
     version = args.version or detect_version()
     out_dir = args.out or os.path.join(ROOT, "share")
