@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打包「分发 zip」——本项目已取消 exe / 安装包分发（v72 起统一走 zip）。
+"""打包「分发 zip」——包含桌面 EXE 启动器，不制作安装程序。
 
 用法（在项目根目录执行）：
     python tools/make_zip.py                 # 版本号自动从 CHANGELOG.md 读取
@@ -7,10 +7,8 @@
     python tools/make_zip.py --out D:\\tmp    # 指定输出目录（默认 share/）
 输出：<out>/perfcollect-cn-<版本>-<日期>.zip
 
-为什么改成 zip 分发（2026-09-17 决策）：
-    源码本身就能直接跑（uv / python），zip 解压即用、内容可审计、不会被杀软误报、
-    没有安装残留，也免去 PyInstaller / Inno Setup 的构建、签名、路径与卸载那一堆问题。
-    对方只需要 uv（或 Python）。
+桌面启动器与源码一同放入 zip，启动器按锁文件准备用户级运行环境。
+打包使用仓内已审核的 EXE，不在打包过程中自动编译或发布。
 
 包内不含：采集数据（collector/output/）、本机缓存、内部文档（AGENTS/CHANGELOG/
 评估报告/需求梳理等）、打包脚本自身。
@@ -21,6 +19,7 @@ import datetime
 from pathlib import Path
 import os
 import re
+import struct
 import sys
 import zipfile
 
@@ -40,7 +39,12 @@ INCLUDE_DIRS = ["collector", "web", "sdk", "tests", "platforms/android",
                 "platforms/ios/src", "platforms/ios/native", "platforms/ios/deployment",
                 "platforms/harmonyos/src"]
 INCLUDE_FILES = [
+    "PerfCollect.exe",
     "start_perfcollect.bat",
+    "tools/start_desktop.ps1",
+    "tools/desktop_runtime.ps1",
+    "tools/desktop-requirements.lock",
+    "tools/desktop_launcher/perfcollect.ico",
     "tools/start_ios_workspace.ps1",
     "platforms/__init__.py", "platforms/ios/run_ios.py", "platforms/ios/pyproject.toml",
     "platforms/harmonyos/pyproject.toml", "platforms/harmonyos/README.md",
@@ -101,6 +105,23 @@ def detect_version():
     return "dev"
 
 
+def validate_desktop_launcher(data):
+    """Reject malformed, console, non-x64 or managed launcher artifacts."""
+    try:
+        pe = struct.unpack_from('<I', data, 0x3c)[0]
+        valid = (data[:2] == b'MZ' and pe >= 64 and data[pe:pe+4] == b'PE\0\0'
+                 and struct.unpack_from('<H', data, pe+4)[0] == 0x8664
+                 and struct.unpack_from('<H', data, pe+20)[0] >= 240
+                 and struct.unpack_from('<H', data, pe+24)[0] == 0x20b
+                 and struct.unpack_from('<H', data, pe+24+68)[0] == 2
+                 and struct.unpack_from('<I', data, pe+24+108)[0] >= 15
+                 and struct.unpack_from('<II', data, pe+24+112+14*8) == (0, 0))
+    except struct.error:
+        valid = False
+    if not valid:
+        raise ValueError('PerfCollect.exe must be a native x64 Windows GUI PE (no console/CLR)')
+
+
 def collect():
     """返回 [(源绝对路径, 包内相对路径)]，已按排除规则过滤。"""
     items = []
@@ -128,6 +149,8 @@ def collect():
     for f in INCLUDE_FILES:
         full = os.path.join(ROOT, f)
         if os.path.isfile(full):
+            if f == 'PerfCollect.exe':
+                validate_desktop_launcher(Path(full).read_bytes())
             items.append((full, f))
         else:
             raise FileNotFoundError(f"分发包缺少必需文件：{f}")
@@ -152,10 +175,10 @@ def version_txt(version, n_files):
         "怎么跑起来（3 步）\n"
         "------------------\n"
         "1) 解压到任意路径（建议英文路径，如 D:\\perfcollect）\n"
-        "2) 双击 start_perfcollect.bat   —— 统一工作台（需要 uv 或 Python）\n"
+        "2) 双击 PerfCollect.exe —— 独立采集窗口（首次准备环境需要联网）\n"
         "   无线采集：同一实时看板插线识别后点“一键转无线”，验证成功再拔线\n"
         "   只想看历史报告：在准备页点“查看历史报告”，不需要连手机\n"
-        "3) 浏览器会自动打开实际地址；默认8080，占用时自动换端口\n"
+        "3) 在窗口内选择设备和应用；历史报告单独在浏览器打开\n"
         "\n"
         "环境要求\n"
         "--------\n"
@@ -196,6 +219,9 @@ def main():
         for full, rel in items:
             z.write(full, "%s/%s" % (top, rel))
         z.writestr("%s/版本.txt" % top, vt.encode("utf-8"))
+
+    with zipfile.ZipFile(out_path) as z:
+        validate_desktop_launcher(z.read(f'{top}/PerfCollect.exe'))
 
     size_mb = os.path.getsize(out_path) / 1024 / 1024
     print("已生成分发包：")

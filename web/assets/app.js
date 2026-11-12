@@ -6,6 +6,33 @@
 (function () {
   'use strict';
 
+  window.PerfDesktopToast = function (message, error) {
+    var box = document.getElementById('desktop-notices');
+    if (!box) {
+      box = document.createElement('div'); box.id = 'desktop-notices';
+      box.setAttribute('role', 'status'); box.setAttribute('aria-live', 'polite');
+      document.body.appendChild(box);
+    }
+    var item = document.createElement('div');
+    item.className = 'desktop-notice' + (error ? ' is-error' : '');
+    item.textContent = message; box.appendChild(item);
+    while (box.children.length > 3) box.removeChild(box.firstChild);
+    setTimeout(function () { item.remove(); }, error ? 10000 : 4500);
+  };
+  if (typeof document !== 'undefined') document.addEventListener('click', function (event) {
+    var link = event.target.closest && event.target.closest('a[href]');
+    if (!link) return;
+    var bridge = window.pywebview && window.pywebview.api;
+    if (!bridge && new URLSearchParams(location.search).get('desktop') !== '1') return;
+    var url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || url.pathname !== '/report.html') return;
+    event.preventDefault();
+    if (!bridge) { window.PerfDesktopToast('窗口连接准备中，请稍后再打开历史报告。'); return; }
+    bridge.open_history(url.pathname + url.hash).then(function (result) {
+      if (!result.ok) window.PerfDesktopToast(result.error || '历史看板打开失败', true);
+    }).catch(function () { window.PerfDesktopToast('历史看板打开失败，请重试。', true); });
+  });
+
   var _resizeBound = false;
 
   function makeChart(elId, group) {

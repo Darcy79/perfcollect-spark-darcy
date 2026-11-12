@@ -230,6 +230,10 @@ def run_workspace(args, capture):
     web.preparation = prep
     prep.reset("连接手机后，选择本次采集方式。")
     web.set_shutdown_callback(prep.closed.set)
+    if getattr(args, 'desktop_ready_file', None):
+        from desktop_runtime import publish_ready, watch_parent
+        publish_ready(args.desktop_ready_file, port)
+        watch_parent(web.request_shutdown)
     if preferred and port != preferred:
         print(f"[!] 端口 {preferred} 已被占用，改用 {port}", flush=True)
     print(f"[+] 看板已启动：http://127.0.0.1:{port}/；连接手机和选择应用均在页面完成。", flush=True)
@@ -242,7 +246,7 @@ def run_workspace(args, capture):
             threading.Thread(target=prep.refresh,daemon=True,name="platform-device-probe").start()
             prep.discovery_wake.wait(3)
     threading.Thread(target=discover, daemon=True, name="device-discovery").start()
-    signal.signal(signal.SIGINT, lambda *_: prep.closed.set())
+    signal.signal(signal.SIGINT, lambda *_: web.request_shutdown())
     try:
         while not prep.closed.wait(0.2):
             if not prep.ready.is_set():
@@ -268,7 +272,7 @@ def run_workspace(args, capture):
                 if not prep.closed.is_set():
                     prep.reset(error)
                     web.set_shutdown_callback(prep.closed.set)
-                    signal.signal(signal.SIGINT, lambda *_: prep.closed.set())
+                    signal.signal(signal.SIGINT, lambda *_: web.request_shutdown())
     finally:
         prep.closed.set()
         web.stop()

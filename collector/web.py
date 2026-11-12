@@ -239,6 +239,7 @@ class WebServer:
         self.switch_cb = switch_cb  # 采集器注入的热切换回调 apply_target(package, pattern)
         self._stop_cb = None        # 采集器注入的停止采集回调（复用 Ctrl+C 停止路径）
         self._shutdown_cb = None    # 采集器注入的彻底退出回调（停止采集 + 结束进程）
+        self._shutdown_requested = False
         self._lock = threading.Lock()
         self._httpd = None
         self._thread = None
@@ -468,6 +469,17 @@ class WebServer:
         """注入彻底退出回调（停止采集 + 结束进程）。"""
         with self._lock:
             self._shutdown_cb = cb
+            requested = self._shutdown_requested
+        if requested and cb:
+            cb()
+
+    def request_shutdown(self):
+        """Latch exit across preparation/capture callback replacement."""
+        with self._lock:
+            self._shutdown_requested = True
+            cb = self._shutdown_cb
+        if cb:
+            cb()
 
     def abort_label_resolve(self):
         """请求中止后台 label 解析（停止采集时调用，避免解析线程空转）。"""
@@ -820,7 +832,7 @@ class WebServer:
                     cb = server._shutdown_cb
                     if cb:
                         try:
-                            cb()
+                            server.request_shutdown()
                             self._send(200, json.dumps(
                                 {"ok": True, "message": "程序即将退出"},
                                 ensure_ascii=False))

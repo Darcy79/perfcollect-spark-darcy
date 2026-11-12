@@ -3,6 +3,14 @@
  * 依赖 echarts.min.js 与 app.js 先加载。
  */
 (function () {
+  if (window.PerfHistorySession) window.PerfHistorySession.then(function (session) {
+    if (!session || !session.managed) return;
+    var back = document.querySelector('#status-bar a[href="/"]');
+    if (back) {
+      back.removeAttribute('href'); back.textContent = '历史看板独立运行';
+      back.title = '需要采集时，请重新打开 PerfCollect 采集窗口。';
+    }
+  }).catch(function () {});
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
   var selected = null;
   var allRuns = [];

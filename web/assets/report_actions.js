@@ -1,6 +1,23 @@
 /* 本机报告操作：看板内可用；单独拷走的 HTML 不猜测端口或报告路径。 */
 (function () {
   'use strict';
+  // Both the history index and server-hosted standalone reports own a lease.
+  // A copied file:// report remains entirely offline.
+  if (window.location && window.location.protocol === 'http:' &&
+      ['127.0.0.1', 'localhost', '::1'].indexOf(window.location.hostname) >= 0 && window.fetch) {
+    window.PerfHistorySession = window.fetch('/api/history-session').then(function (reply) {
+      return reply.ok ? reply.json() : null;
+    }).then(function (session) {
+      if (!session || !session.managed) return null;
+      var lease = '/api/history-lease?client=' + encodeURIComponent(crypto.randomUUID());
+      function touch() { window.fetch(lease, {method: 'POST'}).catch(function () {}); }
+      touch(); setInterval(touch, 25000);
+      window.addEventListener('pageshow', touch);
+      window.addEventListener('pagehide', function () { navigator.sendBeacon(lease + '&close=1', ''); });
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) touch(); });
+      return session;
+    }).catch(function () { return null; });
+  }
   var OFFLINE = '需要在本工具看板中打开报告，才能定位目录或下载 ZIP。';
 
   function reportNameFromLocation(loc) {

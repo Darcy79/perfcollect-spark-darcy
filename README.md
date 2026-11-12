@@ -12,6 +12,14 @@
 
 ## 获取
 
+Windows 10/11 x64 日常使用请双击 `PerfCollect.exe`：独立采集窗口不显示控制台。首次启动需要联网，启动器自动准备缺少的 uv、专用 Python 3.12 环境及锁定版本的窗口/导出依赖；缺少 WebView2 时校验微软官方安装程序签名后准备运行时。运行环境保存在当前用户的 `%LOCALAPPDATA%\PerfCollect\runtimes`，准备完成后可离线复用，不修改系统 PATH 或已有 iOS/Android 环境。原 `start_perfcollect.bat` 默认转到同一窗口入口，`start_perfcollect.bat --browser` 保留浏览器/控制台模式。
+
+已准备环境且依赖锁匹配时，EXE 直接启动窗口程序，跳过重复的 PowerShell 准备流程；`PerfCollect.exe --prepare` 可重新检查环境后启动。窗口在鼠标所在屏幕的可用区域居中，网页加载期间显示原生转圈动画，准备页就绪后自动撤掉。
+
+未采集时关闭窗口会静默释放本地服务；正在采集或保存时等待收尾再退出。窗口内“历史报告”打开系统浏览器，由独立本地服务提供，采集窗口退出不影响历史浏览、改名和导出。最后一个历史页签关闭后约30秒释放历史服务；浏览器异常退出时，心跳超时约3分钟后释放。刷新或仍有其他历史页签时保持服务。启动日志位于 `%LOCALAPPDATA%\PerfCollect\desktop`。
+
+`PerfCollect.exe` 与启动器源码一同入库，使用者无需 LLVM。重建需要同一 LLVM 目录中的 `clang.exe`、`lld-link.exe` 和 `llvm-rc.exe`；CI 实际重建并校验无控制台的原生 x64 PE。打包直接使用仓内 EXE 并包含启动依赖，不自动构建或发布。若源码副本缺少 EXE，批处理入口自动回退浏览器模式。
+
 **方式 A：拿分发包（zip，推荐给不写代码的同事）**
 1. 向维护者要最新分发包 `perfcollect-cn-<版本>-<日期>.zip`（由 `make_zip.bat` 生成）
 2. 解压到任意路径（**建议英文路径**，例如 `D:\perfcollect`）→ 双击 `start_perfcollect.bat`
@@ -27,8 +35,7 @@ cd collector && uv run --no-project python main.py --web
 
 > 仓库为**私有**：`clone` 需要维护者授权访问；没有授权就直接找维护者要分发包 zip。
 
-> ⚠️ **本项目已取消 exe / 安装包分发（v72 起）**，统一走 zip：源码解压即用、内容可审计、
-> 不会被 SmartScreen 拦、无安装残留与卸载问题，也免去 PyInstaller / Inno Setup 的构建与签名麻烦。
+> `PerfCollect.exe` 是原生 x64 窗口启动器，不是安装程序；Python 采集服务和网页资源仍保留在项目目录中。重建入口需要 LLVM 的 `clang.exe` 和 `lld-link.exe`，可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_desktop_launcher.ps1 -LlvmBin "LLVM的bin目录"`。`PerfCollect.exe --diagnose` 只检查启动依赖，不打开窗口；结果保存在本机 `docs-local/desktop-launcher-diagnostic.log`。
 > 生成分发包：项目根目录双击 `make_zip.bat`（或 `python tools/make_zip.py`），输出在 `share/`。
 > **分发包不走 GitHub**：仓库为私有，暂不对外发布 Release、也不提供网页下载。
 > 要包就找维护者直接拿 `perfcollect-cn-<版本>-<日期>.zip`。
@@ -56,12 +63,12 @@ iOS 持续多指标录制默认逐点保存观测摘要、目标身份、指标�
 | 步骤 | 操作 | 成功标志 |
 |---|---|---|
 | 1. 安装 | 拿分发包 zip 解压（或 clone 源码双击 `start_perfcollect.bat`） | — |
-| 2. 启动 | 双击 `start_perfcollect.bat`，无需提前连接手机 | 浏览器打开采集准备页面 |
+| 2. 启动 | 双击 `PerfCollect.exe`，无需提前连接手机 | 独立窗口打开采集准备页面 |
 | 3. 准备 | 按页面提示连USB并授权，选USB或一键转无线；选择App或微信小游戏实例，点开始采集 | 页面显示「采集中」 |
-| 4. 看板 | 浏览器看实时曲线；顶部下拉可热切换被测应用 | FPS/CPU/内存曲线在动，状态栏"采集中" |
+| 4. 看板 | 采集窗口看实时曲线；顶部下拉可热切换被测应用 | FPS/CPU/内存曲线在动，状态栏"采集中" |
 | 4.1 场景打点 | 采集开始即进入 Label1；需要切换场景时点击一次 `＋ 分段` | 自动进入下一 Label 并换色；点击任意 Label 色块可改名 |
-| 5. 停止 | 看板点「⏹ 停止采集」或控制台 Ctrl+C 一次 | 提示已生成 HTML 报告 |
-| 6. 报告在哪 | 状态栏"数据:"一行有目录：`collector/output/android/<时间戳>/`（JSONL + HTML + CSV）；历史报告页 `http://localhost:8080/report.html` 随时回看 | 双击 HTML 即看完整报告 |
+| 5. 停止 | 看板点「⏹ 停止采集」；关闭窗口也会先停止并保存 | 报告保存完成 |
+| 6. 报告在哪 | 状态栏"数据:"一行有目录：`collector/output/android/<时间戳>/`（JSONL + HTML + CSV）；点击“历史报告”回看 | 双击 HTML 即看完整报告 |
 
 > 报告顶部若出现**告警横幅**（如"疑似采错进程"），先读 `指标说明.md`「十、数据健全性自检」按指引处理，再决定数据是否可用。
 > 换了一台新手机？按 `devices.md` 的「换机验收步骤」先跑 30 秒验证。

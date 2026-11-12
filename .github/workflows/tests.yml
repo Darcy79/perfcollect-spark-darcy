@@ -30,6 +30,15 @@ jobs:
       - name: Check public inputs
         run: python tools/check_public_inputs.py
 
+      - name: Require and build native desktop launcher
+        shell: pwsh
+        run: |
+          $env:PERFCOLLECT_LLVM_BIN = Join-Path $env:ProgramFiles 'LLVM\bin'
+          "PERFCOLLECT_LLVM_BIN=$env:PERFCOLLECT_LLVM_BIN" >> $env:GITHUB_ENV
+          ./tools/build_desktop_launcher.ps1 -OutputPath "$env:RUNNER_TEMP\PerfCollect.exe"
+          python -c "import os; from pathlib import Path; from tools.make_zip import validate_desktop_launcher; validate_desktop_launcher(Path(os.environ['RUNNER_TEMP'], 'PerfCollect.exe').read_bytes())"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Syntax check (py_compile)
         shell: pwsh
         run: |

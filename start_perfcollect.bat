@@ -2,6 +2,12 @@
 setlocal
 title PerfCollect-CN
 if "%~1"=="--harmony-diagnostics" goto harmony_diagnostics
+if "%~1"=="--browser" goto browser_workspace
+if not exist "%~dp0PerfCollect.exe" goto browser_workspace
+"%~dp0PerfCollect.exe"
+exit /b
+
+:browser_workspace
 rem Use a prepared iOS environment for the same public workspace when present.
 rem The backend launcher validates it before starting; no automatic installation.
 if defined PERFCOLLECT_IOS_PYTHON goto ios_workspace

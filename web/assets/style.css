@@ -899,4 +899,10 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 
 .network-status[hidden] { display:none; }
 
+#desktop-notices{position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:10000;pointer-events:none;width:max-content;max-width:80vw}
+.desktop-notice{padding:10px 18px;margin-bottom:8px;border:1px solid #36586a;border-radius:8px;background:rgba(24,43,56,.96);color:#d9eff9;box-shadow:0 6px 24px #0004;animation:desktop-notice-in .24s ease-out}
+.desktop-notice.is-error{border-color:#bb7b66}
+@keyframes desktop-notice-in{from{opacity:0;transform:translateY(-14px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){.desktop-notice{animation:none}}
+
 .network-change-track{position:relative;height:26px;margin:4px 22px 8px 74px}.network-change-track[hidden]{display:none}.network-change-marker{position:absolute;top:0;transform:translateX(-50%);width:16px;height:16px;cursor:help}.network-change-marker svg{width:14px;height:14px}.network-change-marker:focus{outline:2px solid #80deea}

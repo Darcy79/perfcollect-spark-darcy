@@ -32,6 +32,7 @@ def main(_prepared_web=None, _prepared_serial=None):
                     help="Web端口；不传时优先8080，占用则递增；显式指定时不换端口")
     ap.add_argument("--no-browser", action="store_true",
                     help="启动看板后不自动打开浏览器（无头/CI 场景用）")
+    ap.add_argument("--desktop-ready-file", help=argparse.SUPPRESS)
     ap.add_argument("--no-csv", action="store_true",
                     help="采集结束后不自动生成 CSV（仍可手动导出）")
     ap.add_argument("--auto", action="store_true",
