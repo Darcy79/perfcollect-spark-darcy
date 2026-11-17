@@ -4,23 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=168">
+<link rel="stylesheet" href="/assets/style.css?v=169">
 </head>
-<body class="workspace-boot">
+<body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
 <svg class="workspace-icons" aria-hidden="true"><defs>
   <symbol id="icon-usb" viewBox="0 0 24 24"><path d="M12 21V3m-3 3 3-3 3 3M12 15l-5-4V8m5 10 5-4v-3"/><circle cx="7" cy="7" r="1"/><path d="M16 8h2v3h-2z"/></symbol>
   <symbol id="icon-wifi" viewBox="0 0 24 24"><path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r=".6"/></symbol>
 </defs></svg>
 <header>
-  <h1>PerfCollect · 采集工作台</h1>
+  <h1><span class="brand-mark" aria-hidden="true">P</span>PerfCollect <small>采集工作台</small></h1>
   <a class="workspace-history" href="/report.html" target="_blank" rel="noopener">历史报告 ↗</a>
   <div id="target-home"></div>
   <div id="target-box">
     <label for="tb-select" class="tb-label">被测应用</label>
     <select id="tb-select" title="切换被测目标（微信小游戏 / 已安装 App / 自定义包名）"></select>
     <button id="tb-refresh" type="button" title="刷新已安装应用列表">↻</button>
-    <button id="tb-stop" type="button" class="stop-btn" title="停止采集并生成报告">⏹ 停止采集</button>
+    <button id="tb-stop" type="button" class="stop-btn" title="停止采集并生成报告">⏹ 停止并保存</button>
     <span id="tb-status"></span>
   </div>
   <div id="status-bar">
@@ -39,7 +39,7 @@
 </header>
 
 <div id="workspace-prelude" hidden>
-  <div class="workspace-intro"><span class="workspace-eyebrow">PERFCOLLECT WORKSPACE</span><h2 id="workspace-heading" tabindex="-1">开始一次性能采集</h2><p>连接手机，选择目标，再开始记录。</p></div>
+  <div class="workspace-intro"><h2 id="workspace-heading" tabindex="-1">开始一次性能采集</h2><p>连接手机，选择目标，再开始记录。</p></div>
   <div class="workspace-grid"><div class="workspace-card">
   <ol class="workspace-steps" aria-label="采集准备步骤"><li id="step-connect" aria-current="step"><span>1</span>连接手机</li><li id="step-target"><span>2</span>选择目标</li><li id="step-capture"><span>3</span>开始采集</li></ol>
 <section id="connection-prepare" hidden>
@@ -104,6 +104,7 @@ body[data-capture-format]:not([data-capture-format="android-samples-v3"]) #live-
 body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
 </style>
 <main>
+  <div id="android-live-summary" class="summary" hidden aria-label="实时观测与本次累计"></div>
   <section id="platform-live" hidden>
     <div class="live-status-row"><p id="platform-live-state" role="status"></p><a id="platform-live-report" target="_blank" rel="noopener">本次报告 ↗</a></div>
     <div class="drag-hint">↕ 拖动图卡调整顺序 · 悬停联动 · 点击锁定观测</div>
@@ -125,12 +126,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     </div>
   </div>
   <div id="live-annotation-panel" class="annotation-panel">
-    <div class="annotation-head">
-      <b>场景 Label</b>
-      <span id="ann-state">当前 Label1 · 点击右侧“＋ 分段”切换到 Label2</span>
-    </div>
+    <span id="ann-state" class="annotation-hint" role="status"></span>
     <div id="live-label-timeline" class="label-timeline"></div>
-    <div class="annotation-hint">点击“＋ 分段”自动切换颜色；点击任意 Label 色块即可改名。</div>
   </div>
 </main>
 
@@ -138,8 +135,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script src="/assets/echarts.min.js?v=168"></script>
-<script src="/assets/app.js?v=168"></script>
+<script src="/assets/echarts.min.js?v=169"></script>
+<script src="/assets/app.js?v=169"></script>
 <script>
 (function () {
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
@@ -191,13 +188,30 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if(version===platformCardsVersion)return;
     platformCardsVersion=version;
     var model=window.PerfReportModel.fromLive(s);
-    window.PerfPlatformCards.render(document.getElementById('platform-live-cards'),model.descriptors,model.points,model.origin,model.unit,model.changed,false,s.report_name,s.platform,true);
+    window.PerfPlatformCards.render(document.getElementById('platform-live-cards'),model.descriptors,model.points,model.origin,model.unit,model.changed,false,s.report_name,s.platform,true,null,s.platform_session_aggregates);
   }
   var currentTarget = null;   // 当前被测目标 {package, process_pattern}
   var appList = [];           // 已安装应用缓存
   var cores = null;           // 设备核数（/api/status），供 CPU 图"进程占整机%"曲线
   var lastRunId = null;       // v48（UI优化 4.4）：本次采集 run_id，停止后拼"查看本次报告"链接
   var currentReportName = '';
+  var latestStatus = {};
+  function renderAndroidOverview() {
+    var el=document.getElementById('android-live-summary');
+    el.hidden=!rows.length || (document.body.dataset.captureFormat && document.body.dataset.captureFormat!=='android-samples-v3');
+    if(el.hidden)return;
+    var row=rows[rows.length-1],items=[];
+    function item(key,label,value,unit,note,eventCount){items.push({key:key,label:label,
+      value:typeof value==='number'&&isFinite(value)?Number(value.toFixed(2)).toLocaleString():'—',unit:unit,note:note||'当前观测',eventCount:eventCount});}
+    item('fps','FPS',row.fps&&row.fps.fps,'fps');
+    var total=latestStatus.android_session_jank;
+    item('jank','Jank',total&&total.count,'次','本次累计',total&&total.count);
+    item('cpu','进程 CPU',row.cpu&&row.cpu.cpu_proc_pct,'%');
+    item('system','系统 CPU',row.cpu&&row.cpu.cpu_total_pct,'%');
+    item('mem','内存 PSS',row.mem&&typeof row.mem.pss_kb==='number'?row.mem.pss_kb/1024:null,'MiB');
+    item('temp','电池温度',row.therm&&row.therm.temp_c,'°C');
+    window.PerfCharts.renderSummaryCards(el,items,currentReportName);
+  }
   var annotations = [];
   var annotationBusy = false;
 
@@ -269,6 +283,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if (document.body.dataset.captureFormat && document.body.dataset.captureFormat !== 'android-samples-v3') return;
     if (!rows.length) return;
     window.PerfCharts.renderAll(charts, rows);
+    renderAndroidOverview();
     window.PerfCharts.updateStats(charts, rows);
     window.PerfCharts.setPinData(rows);
     renderAnnotationState();
@@ -1031,6 +1046,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     // intact so many FPS objects cannot crowd out CPU/memory/network metrics.
     fetch('/api/status').then(function (r) { return r.json(); }).then(function (s) {
       if (request !== statusRequest) return;
+      latestStatus=s;
+      renderAndroidOverview();
       statusPollDelay = startPending || s.phase === 'starting' || s.phase === 'initializing' ? 250 : s.running && s.capture_format === 'perfcollect-platform-v1' ? 500 : 2000;
       var devName = displayModel(s);
       document.getElementById('st-device').textContent = '设备: ' + devName;

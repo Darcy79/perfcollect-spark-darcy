@@ -42,8 +42,16 @@ class Desktop:
 
     def activate(self):
         if self.window and (self.page_visible or self.loading_view):
-            self.window.restore()
-            self.window.show()
+            if os.name == 'nt':
+                from desktop_window import bring_to_front
+                bring_to_front(self.window)
+            else:
+                self.window.restore()
+                self.window.show()
+
+    def on_shown(self):
+        if not self.closing:
+            self.activate()
 
     def before_show(self):
         if os.name == 'nt':
@@ -244,9 +252,10 @@ def main():
         webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
         desktop.window = webview.create_window('PerfCollect · 采集工作台',
             js_api=WindowAPI(desktop), width=1280, height=860, min_size=(920, 640),
-            background_color='#0e151d', text_select=True)
+            background_color='#0e151d', text_select=True, shadow=False)
         desktop.window.events.closing += desktop.on_closing
         desktop.window.events.before_show += desktop.before_show
+        desktop.window.events.shown += desktop.on_shown
         desktop.window.events.loaded += desktop.show_ready_window
         token = secrets.token_urlsafe(32)
         control = activation_server(desktop, token)

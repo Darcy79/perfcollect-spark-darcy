@@ -1,6 +1,38 @@
 """Native startup presentation, available before WebView2 can paint HTML."""
 
 
+def bring_to_front(window):
+    """One-shot presentation on explicit launch, never a persistent topmost window."""
+    from System import Action
+    from System.Windows.Forms import FormWindowState
+
+    form = window.native
+
+    def activate():
+        if form.IsDisposed:
+            return
+        if form.WindowState == FormWindowState.Minimized:
+            form.WindowState = FormWindowState.Normal
+        if not form.Visible:
+            form.Show()
+        was_topmost = form.TopMost
+        try:
+            # A hidden launcher may not inherit foreground activation permission.
+            # Raise only for this user-requested presentation, then restore z-order policy.
+            form.TopMost = True
+            form.BringToFront()
+            form.Activate()
+        finally:
+            form.TopMost = was_topmost
+        # Shown is raised before WinForms' first paint. Complete that paint while
+        # the startup form is still transparent, then reveal its final bounds.
+        form.Refresh()
+        form.Opacity = 1
+
+    if not form.IsDisposed:
+        form.Invoke(Action(activate))
+
+
 def centered_bounds(area, preferred):
     x, y, width, height = area
     w = max(1, min(preferred[0], width - 48 if width > 48 else width))
@@ -16,6 +48,9 @@ class StartupView:
         from System.Windows.Forms import Cursor, DockStyle, FormStartPosition, Label, Panel, Screen, Timer
 
         self.form = window.native
+        # Suppress the unpainted native frame; on_shown reveals the fully laid-out
+        # dark startup panel, independently of backend/WebView navigation speed.
+        self.form.Opacity = 0
         self.action = Action
         self.dismissed = False
         area = Screen.FromPoint(Cursor.Position).WorkingArea

@@ -8,6 +8,28 @@ def sample(t,value,unit='widgets'):
     return {'source_timestamp':{'value':t,'unit':'ms'},'metrics':{'custom':{'value':value,'unit':unit}}}
 
 class LiveProjectionTests(unittest.TestCase):
+    def test_session_totals_survive_eviction_and_preserve_missing_weights(self):
+        live = LiveBatchProjection(1)
+        def weighted(t, v, weight):
+            item = sample(t, v)
+            item['metrics']['custom']['aggregation'] = {'weight': weight}
+            return item
+        state = live.accept([weighted(1, .1, 1), weighted(2, .2, 3), weighted(3, None, 0)], 0)
+        self.assertEqual(len(state['platform_series']), 1)
+        aggregate = state['platform_session_aggregates']['custom']
+        self.assertEqual(aggregate['count'], 2)
+        self.assertAlmostEqual(aggregate['sum'], .3)
+        self.assertAlmostEqual(aggregate['weighted_sum'] / aggregate['weight'], .175)
+        self.assertEqual(aggregate['positive_count'], 2)
+        self.assertFalse(aggregate['missing_weights'])
+        state['platform_session_aggregates']['custom']['sum'] = 999
+        state = live.accept([weighted(4, 0, 2)], 1)
+        self.assertAlmostEqual(state['platform_session_aggregates']['custom']['sum'], .3)
+        self.assertEqual(state['platform_session_aggregates']['custom']['positive_count'], 2)
+        state = live.accept([sample(5, .4)], 2)
+        self.assertTrue(state['platform_session_aggregates']['custom']['missing_weights'])
+        self.assertEqual(LiveBatchProjection().aggregates, {})
+
     def test_device_cpu_count_uses_observed_source_without_mutating_report(self):
         from platform_live import device_cpu_observation
         device={'model':'fixture'}

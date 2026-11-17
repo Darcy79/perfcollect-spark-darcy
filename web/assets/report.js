@@ -512,7 +512,8 @@
     document.getElementById('compare-panel').style.display = 'none';
     var model=window.PerfReportModel.fromRows(rows), samples=model.samples, end=model.end;
     var title = document.createElement('h2');
-    title.textContent = (platformLabels[rows[0].platform] || '平台信息未记录') + ' · ' + samples.length + ' 个原始样本' + (' · ' + window.PerfFormats.executionLabel(rows[0].execution));
+    var record=allRuns.find(function(r){return r.name===name;});
+    title.textContent = (record && record.remark || name.split('/')[0]) + ' · ' + (platformLabels[rows[0].platform] || '平台信息未记录');
     box.appendChild(title);
     if(rows[0].evidence_status){
       var evidenceNote=document.createElement('p');evidenceNote.textContent=rows[0].evidence_status.reason;box.appendChild(evidenceNote);
@@ -526,7 +527,7 @@
     }
     var attributionNote = document.createElement('p');
     attributionNote.className = 'platform-chart-note';
-    attributionNote.textContent = '各指标保留原始采集范围；概览按有效观测逐点统计。' + (samples.length ? ' 时钟：' + Array.from(new Set(samples.map(function(s){return s.source_timestamp.clock_domain;}))).join(' / ') : '');
+    attributionNote.textContent = '整份报告汇总：次数累计、占比按有效时长加权；缩放只改变曲线范围。' + (samples.length ? ' 时钟：' + Array.from(new Set(samples.map(function(s){return s.source_timestamp.clock_domain;}))).join(' / ') : '');
     box.appendChild(attributionNote);
     if(samples.length){var target=samples[samples.length-1].target||{},targetLine=document.createElement('p');targetLine.textContent='后端报告目标：'+(target.app_id||'未提供')+ (rows[0].platform==='ios'?'':' · PID '+(target.process_id==null?'未提供':target.process_id))+'（进程/小程序归属以原始证据为准）';box.appendChild(targetLine);
       var selected=(samples[samples.length-1].hosted_target||{}).user_selection;
@@ -546,6 +547,7 @@
       if(device.network_state){var networkBadge=document.createElement('span');window.PerfNetworkStatus.update(networkBadge,device.network_state,false);box.appendChild(networkBadge);}
     }
     var state = document.createElement('p');
+    state.className='report-session-state'+(end&&end.status==='failed'?' is-failure':'');
     state.textContent = end ? ('采集状态：' + ({complete:'完成',failed:'失败',cancelled:'已取消'}[end.status] || end.status) + ' · ' + end.reason) : '不完整：未收到采集终态';
     box.appendChild(state);
     if (!samples.length) {
@@ -564,6 +566,13 @@
     var download = document.createElement('a');
     download.href = '/api/zip?name=' + encodeURIComponent(name); download.textContent = '下载报告原始证据 ZIP';
     download.style.display = 'block'; download.style.margin = '12px 0'; box.appendChild(download);
+    var actions=document.createElement('div');actions.className='report-actions-row';
+    Array.from(box.children).filter(function(e){return e.tagName==='A';}).forEach(function(e){actions.appendChild(e);});
+    box.insertBefore(actions,title.nextSibling);
+    var context=document.createElement('details');context.className='report-context';
+    var contextTitle=document.createElement('summary');contextTitle.textContent='设备、来源与原始证据 · '+samples.length+' 个样本';context.appendChild(contextTitle);
+    Array.from(box.children).filter(function(e){return e!==title&&e!==actions&&e!==cards&&e!==state;}).forEach(function(e){context.appendChild(e);});
+    box.insertBefore(context,cards);
     if(rows[0].platform==='ios')return;
     var raw=document.createElement('details');raw.className='platform-raw';var rawTitle=document.createElement('summary');rawTitle.textContent='原始指标与诊断详情';raw.appendChild(rawTitle);box.appendChild(raw);
     var select = document.createElement('select'); select.className = 'filter-input'; select.style.maxWidth = '360px'; select.setAttribute('aria-label', '指标选择');

@@ -103,6 +103,13 @@ class DesktopLifecycleTests(unittest.TestCase):
         startup.show_ready_window()
         startup.window.show.assert_called_once_with()
         startup.window.evaluate_js.assert_called_once()
+        with patch('desktop.os.name', 'nt'), patch('desktop_window.bring_to_front') as front:
+            startup.on_shown()
+            front.assert_called_once_with(startup.window)
+            startup.closing = True
+            startup.on_shown()
+            front.assert_called_once()
+            startup.closing = False
         with patch('desktop.ServiceProcess') as process:
             startup.prepare_capture_service()
             process.assert_not_called()  # Reuse the already-started backend.

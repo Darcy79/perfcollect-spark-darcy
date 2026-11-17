@@ -18,6 +18,9 @@ class LiveBatchProjection:
         self.metric_intervals = {}
         self.metric_previous = {}
         self.numeric_counts = {}
+        # Session aggregates survive display eviction and browser reconnects.
+        # accept is called only for acknowledged, non-duplicate batches.
+        self.aggregates = {}
         self.total = 0
         self.origin = None
         self.source_intervals = deque(maxlen=120)
@@ -77,6 +80,20 @@ class LiveBatchProjection:
                        and math.isfinite(metric['aggregation']['weight']) and metric['aggregation']['weight'] > 0}
             if weights:
                 point['weights'] = weights
+            for key, value in values.items():
+                if value is None:
+                    continue
+                aggregate = self.aggregates.setdefault(key, {
+                    'count': 0, 'sum': 0, 'weighted_sum': 0, 'weight': 0,
+                    'missing_weights': False, 'positive_count': 0})
+                aggregate['count'] += 1
+                aggregate['sum'] += value
+                aggregate['positive_count'] += value > 0
+                if key in weights:
+                    aggregate['weighted_sum'] += value * weights[key]
+                    aggregate['weight'] += weights[key]
+                else:
+                    aggregate['missing_weights'] = True
             if source:
                 point['observation_source']=source
             if sample.get('observation_mode') == 'metric_update':
@@ -91,6 +108,7 @@ class LiveBatchProjection:
             self.previous_arrival = received_monotonic_ns
         target = self.process_target or samples[-1].get('target') or {}
         return {'platform_latest':deepcopy(self.latest),
+                'platform_session_aggregates':deepcopy(self.aggregates),
                 'platform_metric_numeric_counts':dict(self.numeric_counts),
                 'platform_metric_interval_ms':{k:median(v) for k,v in self.metric_intervals.items() if v},
                 'platform_batches':self.batches, 'platform_last_batch_at':received_at,

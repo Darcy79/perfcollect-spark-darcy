@@ -319,6 +319,15 @@ class WebServer:
             self._seq += 1
             row["_seq"] = self._seq
             self.latest.append(row)
+            # Android short-window counts are already disjoint report windows.
+            # Keep their totals outside the bounded drawing ring.
+            summary = row.get('fps_window_summary') or {}
+            count, total = summary.get('jank_count'), summary.get('jank_total')
+            if (type(count) in (int, float) and type(total) in (int, float)
+                    and 0 <= count <= total and total > 0 and total < float('inf')):
+                previous = self.status.get('android_session_jank') or {'count': 0, 'total': 0}
+                self.status['android_session_jank'] = {
+                    'count': previous['count'] + count, 'total': previous['total'] + total}
             if len(self.latest) > RING_SIZE:
                 self.latest = self.latest[-RING_SIZE:]
 
@@ -489,6 +498,7 @@ class WebServer:
         """清空实时缓冲（切换被测目标后新目标从零开始显示）。"""
         with self._lock:
             self.latest = []
+            self.status.pop('android_session_jank', None)
 
     def list_device_apps(self, force=False):
         provider = self.platform_apps

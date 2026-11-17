@@ -1108,7 +1108,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(diskChart.options.filter(o=>o.tooltip).length,2,'细分图直接更新');
     const disk=diskChart.options.filter(o=>o.tooltip).at(-1);
     eq(disk.series[0].data.at(-1)[1],200,'重新展开细分图使用最新观测');
-    eq(nodes.find(n=>n.className==='summary').innerHTML.includes('峰值内存'),true,'实际图卡挂载公共概览');
+    eq(nodes.find(n=>n.className==='summary').innerHTML.includes('当前观测'),true,'实时图卡挂载当前观测概览，峰值保留在历史');
 
     window.PerfPlatformCards.dispose(root);
     window.PerfPlatformCards.render(root,{'network.process_rx_bytes':{unit:'bytes',scope:'process',statistic:'cumulative_counter'}},
@@ -1413,6 +1413,23 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(window.PerfProcessObservation.state(state).includes('点击停止结束采集'),true,'手动采集状态不显示定时结束');
   eq(window.PerfProcessObservation.state({...state,phase:'saving',running:false}),'正在停止并保存 · 已保存 120 个样本','手动停止等待归档');
   eq(window.PerfProcessObservation.state({...state,running:false,platform_terminal_status:'cancelled'}),'多指标连续采集已停止 · 已保存 120 个样本','手动停止保留样本计数');
+}
+{
+  const key='jank.coreprofile_system_graphics', big='jank.coreprofile_system_graphics_big', ratio='stutter.coreprofile_system_graphics';
+  const descriptor=(unit,label,summary)=>({value:0,unit,view:{version:1,label,group:'帧指标',color:'#55c9ed',summary}});
+  const d={[key]:descriptor('count','Jank',['sum']),[big]:descriptor('count','BigJank',['sum']),[ratio]:descriptor('ratio','Stutter',['weighted_mean'])};
+  const totals={[key]:{count:20,sum:12},[big]:{count:20,sum:3},[ratio]:{count:20,weighted_sum:2,weight:100,positive_count:7,missing_weights:false}};
+  const cards=window.PerfPlatformCards, view=cards.overviewItems(d,[{values:{[key]:0}}],[],false,totals);
+  eq(view[0].value,'12','实时累计不受绘图窗口只剩0影响');
+  eq(view[1].value,'3','BigJank独立显示，不与Jank相加');
+  eq(view[2].value,'2','累计Stutter按总权重显示百分比');
+  eq(view[2].eventCount,7,'卡顿高亮按新正值窗口，不要求累计比例上升');
+  eq(cards.overviewItems(d,[],[],false)[0].value,'—','缺少会话累计不伪装为0');
+  eq(cards.overviewItems(d,[],[],false,{...totals,[ratio]:{...totals[ratio],missing_weights:true}})[2].value,'—','缺权重不伪造累计比例');
+  eq(window.PerfCharts.eventDelta(undefined,12),0,'初始加载或刷新不闪烁旧卡顿');
+  eq(window.PerfCharts.eventDelta(12,12),0,'重复状态不高亮或重复累计');
+  eq(window.PerfCharts.eventDelta(12,13),1,'新增卡顿触发一次高亮');
+  eq(window.PerfCharts.eventDelta(12,0),0,'重置不当作新卡顿');
 }
 Promise.all(actionChecks).then(() => {
   if (failures.length) {

@@ -24,6 +24,18 @@ from run_lock import CaptureRunLock  # noqa: E402
 
 
 class TestWebHttp(unittest.TestCase):
+    def test_android_session_jank_survives_display_ring_and_resets_for_new_target(self):
+        with patch('web.RING_SIZE', 1):
+            for count in (2, 0, 3):
+                self.server.add_sample({'t_ms': count, 'fps_window_summary': {'jank_count': count, 'jank_total': 10}})
+            self.server.add_sample({'t_ms': 4, 'fps_window_summary': {'jank_count': None}})
+        code, body = self.request_json('GET', '/api/status')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['android_session_jank'], {'count': 5, 'total': 30})
+        self.assertEqual(len(self.server.latest), 1)
+        self.server.clear_latest()
+        self.assertNotIn('android_session_jank', self.server.status)
+
     def test_unfiltered_status_keeps_all_sources_beyond_the_metric_filter_limit(self):
         objects={f'fps.object_{i:012x}':60 for i in range(64)}
         points=[{'time':1,'values':objects,'observation_mode':'metric_update','observation_source':'app_frames'},

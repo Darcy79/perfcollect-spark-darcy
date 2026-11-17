@@ -85,6 +85,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                    execution=execution,
                    device=serial, device_info=device_info, connection=connection, cores=None, pid=None,
                    platform_samples=0, platform_latest={}, platform_series=[], platform_batches=0,
+                   platform_session_aggregates={},
                    platform_backend_exited=False, platform_terminal_durable=False,
                    platform_output_closed=False,
                    platform_failure_reason=None,
