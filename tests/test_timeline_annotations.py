@@ -72,7 +72,8 @@ class TestAnnotationStore(unittest.TestCase):
 
     def test_sidecar_uses_versioned_object_and_atomic_result(self):
         self.store.create(self.name, 1, 2, "A", "#4fc3f7")
-        path = os.path.splitext(self.report)[0] + ".annotations.json"
+        path = os.path.join(os.path.dirname(self.report), "_details",
+                            os.path.splitext(os.path.basename(self.report))[0] + ".annotations.json")
         with open(path, encoding="utf-8") as stream:
             payload = json.load(stream)
         self.assertEqual(payload["version"], 1)

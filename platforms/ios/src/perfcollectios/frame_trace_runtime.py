@@ -90,10 +90,10 @@ def serial_frame_dispatch(provider,fault):
         try:
             while not channel._closed:
                 message=await channel._queue.get()
-                task=asyncio.create_task(channel._handle_message(message))
-                channel._pending_tasks.add(task)
-                try:await task
-                finally:channel._pending_tasks.discard(task)
+                # This channel is sequential. Handling inline lets a ready handler
+                # drain messages on its reader's turn. SDK shutdown cancels that
+                # reader, including any await inside the handler.
+                await channel._handle_message(message)
                 if fault.check() is not None:break
         except asyncio.CancelledError:
             pass

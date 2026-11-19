@@ -63,3 +63,6 @@ platforms/harmonyos/tests/fixtures/real_*
 platforms/ios/fixtures/device_observed/
 tests/fixtures/harmony_adapter_real.*
 platforms/ios/fixtures/sysmon-dtx-header-*.json
+
+# Local frontend design references and project guidance
+/frontend-guide-local/

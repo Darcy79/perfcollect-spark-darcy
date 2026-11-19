@@ -615,6 +615,11 @@ footer a { color: #4fc3f7; text-decoration: none; }
 
 /* Firefox：thin + scrollbar-color（继承到所有滚动容器，含 .run-list / body） */
 html { scrollbar-width: thin; scrollbar-color: rgba(120, 144, 156, 0.35) transparent; }
+/* Connection capabilities change page height, never the centered workspace axis. */
+html.workbench-root { scrollbar-gutter: stable; }
+@supports not (scrollbar-gutter: stable) {
+  html.workbench-root { overflow-y: scroll; }
+}
 
 /* v59 启动向导：选择要采集的进程（确认前不记录任何数据） */
 .wizard {
@@ -828,7 +833,6 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .live-status-row { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .live-status-row a { font-size:12px; }
 #platform-live .platform-metric-grid { margin:12px 0 0; }
-#platform-live .summary { display:none; }
 .platform-metric-detail { font-size:11px; color:#78909c; margin:4px 0; }
 .platform-metric-detail pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:10px; }
 .platform-unavailable { font-size:12px; color:#90a4ae; margin:0 0 14px; }
@@ -913,7 +917,7 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .workbench-ui header h1{display:flex;align-items:center;gap:10px;font-size:18px;color:#e4edf4;letter-spacing:-.3px;white-space:normal}
 .workbench-ui header h1 small{font-size:12px;color:#99acbc;font-weight:400;letter-spacing:0}
 .brand-mark{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:6px;background:#55c9ed;color:#102331;font-size:19px;font-weight:700;flex-shrink:0}
-.workbench-ui #target-home{display:none}
+.workbench-ui #target-home{display:contents}
 .workbench-ui header #target-box{grid-column:1/-1;width:100%;margin:0;gap:10px;flex-wrap:wrap}
 .workbench-ui header #tb-select{width:min(420px,100%);min-width:180px;max-width:100%;padding:8px 12px;font-size:14px;background:#17222d;border:1px solid #3a4b5b;border-radius:6px}
 .workbench-ui header #tb-refresh{padding:7px 10px}
@@ -975,8 +979,6 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .workbench-ui .filter-sep{font-size:11px;color:#99acbc}
 .workbench-ui.history-ui .summary{grid-template-columns:repeat(auto-fit,minmax(155px,1fr));row-gap:16px}
 .workbench-ui #platform-report>h2{font-size:18px;margin-bottom:10px}
-.report-actions-row{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
-.workbench-ui .report-actions-row a{display:inline-flex!important;margin:0!important;padding:6px 11px;border:1px solid #3a4b5b;border-radius:6px;background:#1d2b37;color:#d7e4ee;text-decoration:none;font-size:12px}
 .report-context{color:#99acbc;font-size:12px;margin:10px 0}
 .report-context>summary{cursor:pointer;font-size:12px}
 .report-context>p{margin:8px 0;overflow-wrap:anywhere}
@@ -985,3 +987,17 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 @media(max-width:900px){.workbench-ui .summary{grid-template-columns:repeat(4,minmax(0,1fr));row-gap:16px}.workbench-ui .summary .item:nth-child(4n){border-right:0}.workbench-ui .run-list{width:190px;flex-basis:190px}.workbench-ui .workspace-grid{grid-template-columns:minmax(0,1fr) 200px}}
 @media(max-width:640px){.workbench-ui header{padding:14px 12px}.workbench-ui main{padding:14px 12px}.workbench-ui header h1 small{display:none}.workbench-ui header #tb-select{min-width:0;flex:1}.workbench-ui header #tb-stop{margin-left:0}.workbench-ui .summary{grid-template-columns:repeat(2,minmax(0,1fr))}.workbench-ui .summary .item:nth-child(2n){border-right:0}.workbench-ui .workspace-grid{grid-template-columns:1fr}.workbench-ui .workspace-steps{gap:12px}.workbench-ui .run-list{width:100%;flex-basis:auto}.workbench-ui .report-layout{flex-direction:column}}
 @media(prefers-reduced-motion:reduce){.workbench-ui .summary .item{transition:none}}
+
+.platform-report-meta h2{font-size:16px;margin:0 0 6px}
+
+.transport-glyph { width:14px; height:14px; margin-right:4px; vertical-align:-2px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+.network-status .network-symbol { order:1; }
+.history-ui header { display:flex; align-items:center; padding:10px 20px; min-height:48px; }
+.history-ui header #status-bar { width:auto; margin:0; }
+@media (min-width:901px) {
+  body.history-ui { height:100vh; min-height:0; overflow:hidden; }
+  .history-ui header { flex:none; }
+  .history-ui .report-layout { min-height:0; }
+  .history-ui .run-list { position:static; align-self:stretch; max-height:none; }
+  .history-ui .report-main { overflow:auto; min-height:0; }
+}

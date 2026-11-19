@@ -45,18 +45,31 @@ async def exercise(mode):
     stream=asyncio.StreamReader()
     conn=DTXConnection(stream,Writer())
     conn._handshake_done.set_result({})
-    channel=DTXChannel(4,"com.apple.instruments.server.services.sysmontap",conn)
+    from perfcollectios.frame_trace_runtime import IDENTIFIER, FrameFault, serial_frame_dispatch
+    channel=DTXChannel(4,IDENTIFIER if mode.startswith("frame_") else "com.apple.instruments.server.services.sysmontap",conn)
     conn._channels[4]=channel
     service=TapService(conn.ctx.child(channel=channel))
+    if mode.startswith("frame_"):
+        from pymobiledevice3.dtx import DTXQueue
+        service.messages=DTXQueue(maxsize=2)
     packet_mode=mode in ("packet_controls","packet_mutable","packet_system_first","packet_capture09","packet_heartbeat_burst")
     packets=NativePackets()
     if packet_mode: sdk.bind_native_packets(service,packets)
     received=[]
     gate=asyncio.Event()
+    entered=asyncio.Event()
+    handler_closed=asyncio.Event()
+    if mode=="frame_cancel":
+        async def waiting_handler(payload):
+            entered.set()
+            try: await gate.wait()
+            finally: handler_closed.set()
+        channel.on_data=waiting_handler
     if mode=="slow_handler":
         async def slow_handler(payload): await gate.wait()
         channel.on_data=slow_handler
     count=32
+    if mode=="frame_cancel": count=1
     if packet_mode: count=14
     if mode=="packet_mutable": count=15
     if mode=="packet_system_first": count=17
@@ -104,9 +117,13 @@ async def exercise(mode):
         frames.append(b"".join(fragment.chunks()))
     if mode!="cancel": stream.feed_data(b"".join(frames))
     if mode=="wire_budget": sdk.budget.wire_bytes=8*1024*1024
-    channel._start()
+    if mode.startswith("frame_"):
+        with serial_frame_dispatch(SimpleNamespace(dtx=conn),FrameFault()):
+            channel._start()
+    else:
+        channel._start()
     async def consume():
-        if mode in ("slow_consumer","slow_handler"): await gate.wait()
+        if mode in ("slow_consumer","slow_handler","frame_stalled","frame_pause"): await gate.wait()
         if packet_mode:
             tap=SimpleNamespace(channel=TapMessageChannel(service))
             await sdk.budget.guard(tap.channel.receive_plist())
@@ -127,8 +144,15 @@ async def exercise(mode):
     for _ in range(3): await asyncio.sleep(0)
     reader=asyncio.create_task(conn._process_incoming_fragments())
     conn._reader_task=reader
+    if mode=="frame_pause":
+        asyncio.get_running_loop().call_later(.45,gate.set)
     code="complete"
     try:
+        if mode=="frame_cancel":
+            await asyncio.wait_for(entered.wait(),1)
+            channel._shutdown("fixture explicit stop")
+            await asyncio.wait_for(handler_closed.wait(),1)
+            task.cancel()
         if mode in ("cancel","cancel_burst"):
             for _ in range(4): await asyncio.sleep(0)
             task.cancel()

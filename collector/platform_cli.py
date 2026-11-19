@@ -81,6 +81,8 @@ def main(argv=None):
                     destination.flush()
                     os.fsync(destination.fileno())
             archive_files(paths.jsonl, read_report_rows(paths.jsonl))
+        from platform_export import ensure_report_exports
+        ensure_report_exports(paths.jsonl)
         print(json.dumps({"report_name": paths.report_name, "samples": receiver.count,
                           "path": paths.jsonl, "status": receiver.end_status}, ensure_ascii=False))
         return 0 if receiver.end_status == "complete" else 1

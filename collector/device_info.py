@@ -8,6 +8,7 @@
 """
 
 import re
+from device_specs import android_ddr_ram, nominal_ram
 
 # Optional per-installation aliases for devices without a market name.
 def _load_model_aliases():
@@ -80,6 +81,7 @@ def parse_device_info(out):
     cpu_freq_mhz = _mhz_from_khz(_s(6))
 
     return {
+        **(android_ddr_ram(seg[9] if len(seg)>9 else "") or nominal_ram("android",model)),
         "model": model,
         "model_code": name or model,        # ro.product.name 作型号代码兜底
         "market_name": _market_name(model, marketname),
@@ -106,7 +108,7 @@ def probe_device_info(adb):
         "cat /proc/cpuinfo | grep -i hardware | head -1; echo __PDDEV__; "
         "wm size; echo __PDDEV__; "
         "cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq; echo __PDDEV__; "
-        "getprop ro.build.version.release; echo __PDDEV__; grep ^MemTotal: /proc/meminfo"
+        "getprop ro.build.version.release; echo __PDDEV__; grep ^MemTotal: /proc/meminfo; echo __PDDEV__; getprop ro.boot.ddr_size"
     )
     try:
         out = adb.shell(["sh", "-c", cmd])

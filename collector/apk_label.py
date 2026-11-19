@@ -163,6 +163,41 @@ def _parse_string_pool(data, off):
     return out
 
 
+def _string_pool_at(data, off, index):
+    """Read one ARSC string without allocating/decoding the complete pool."""
+    try:
+        if off < 0 or type(index) is not int or index < 0:
+            return None
+        chunk_size = struct.unpack_from("<I", data, off + 4)[0]
+        count, _sc, flags, s_start, _ss = struct.unpack_from("<IIIII", data, off + 8)
+        chunk_end = off + chunk_size
+        if (chunk_size < 28 or chunk_end > len(data) or s_start < 28 or
+                s_start > chunk_size or index >= count or
+                count > (chunk_size - s_start) // 4 or 28 + count * 4 > s_start):
+            return None
+        relative = struct.unpack_from("<I", data, off + 28 + index * 4)[0]
+        p = s_start + relative
+        if p >= chunk_size:
+            return None
+        # The view bounds both length prefixes to this pool, not the following
+        # resource chunk; slicing it does not copy the potentially large pool.
+        pool = memoryview(data)[off:chunk_end]
+        if flags & 0x100:
+            _, p = _read_uleb(pool, p)
+            size, p = _read_uleb(pool, p)
+            encoding = 'utf-8'
+        else:
+            size = struct.unpack_from("<H", pool, p)[0] * 2
+            p += 2
+            encoding = 'utf-16le'
+        if size > _MAX_STRING_BYTES or p + size > chunk_size:
+            return None
+        value = bytes(pool[p:p + size]).decode(encoding, errors='replace')
+        return value.rstrip('\x00') if encoding == 'utf-16le' else value
+    except (ValueError, IndexError, struct.error, OverflowError):
+        return None
+
+
 # ---------------- AXML 解析（AndroidManifest.xml） ----------------
 
 def parse_axml_label(data):
@@ -245,14 +280,14 @@ def parse_arsc_label(data, res_id):
     type_id = (res_id >> 16) & 0xFF
     entry_idx = res_id & 0xFFFF
 
-    global_strings = None
+    global_pool_off = None
     type_info = None   # (type_off, entry_count, entries_start, thsize)
     pkg_off = None
 
     for ctype, hsize, _sz, off in _chunks(data):
         if ctype == 0x0001:
-            if global_strings is None:
-                global_strings = _parse_string_pool(data, off)
+            if global_pool_off is None:
+                global_pool_off = off
         elif ctype == 0x0200:      # ResTable_package
             try:
                 pid = struct.unpack_from("<I", data, off + 8)[0]
@@ -271,7 +306,7 @@ def parse_arsc_label(data, res_id):
             except Exception:
                 continue
 
-    if not global_strings or not type_info:
+    if global_pool_off is None or not type_info:
         return None
     type_off, entry_count, entries_start, thsize = type_info
     if entry_idx >= entry_count:
@@ -304,8 +339,8 @@ def parse_arsc_label(data, res_id):
         v_size, v_res0, v_type, v_data = struct.unpack_from("<HBBI", data, val_off)
     except Exception:
         return None
-    if v_type == 0x03 and 0 <= v_data < len(global_strings):   # TYPE_STRING
-        return global_strings[v_data]
+    if v_type == 0x03:   # TYPE_STRING
+        return _string_pool_at(data, global_pool_off, v_data)
     return None
 
 

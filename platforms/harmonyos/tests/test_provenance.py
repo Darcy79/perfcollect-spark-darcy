@@ -236,7 +236,10 @@ class ProvenanceTests(unittest.TestCase):
     def test_unconfirmed_semantics_do_not_convert_values_or_fill_missing(self):
         row=map_round({'fps':'60','networkUp':'42','ProcCpuUsage':'250','soc_thermal':'60.000000'},round_index=0,package='com.example.app')
         self.assertEqual(250,row['metrics']['cpu_process_pct']['value'])
-        self.assertEqual('unknown',row['metrics']['net_up_delta']['scope'])
+        self.assertEqual('device',row['metrics']['net_up_delta']['scope'])
+        self.assertEqual('native_rate',row['metrics']['net_up_delta']['statistic'])
+        self.assertEqual('huawei_smartperf_guidelines',row['metrics']['net_up_delta']['semantic_source'])
+        self.assertEqual('unknown',row['metrics']['net_up_delta']['source_version'])
         self.assertEqual('unverified',row['metrics']['therm_soc_c']['reliability'])
         self.assertEqual('60.000000',row['metrics']['therm_soc_c']['raw'])
         self.assertIsNone(row['metrics']['mem_pss_kb']['value'])

@@ -8,6 +8,27 @@ from dataclasses import dataclass
 PLATFORMS = frozenset(("android", "ios", "harmonyos"))
 
 
+DETAILS_DIRECTORY = "_details"
+DETAIL_SUFFIXES = (".annotations.json", ".events.jsonl", ".samples.jsonl", ".crash.log", ".evidence.json")
+
+
+def report_detail_path(report, suffix, *, create_directory=False):
+    """Prefer the compact layout, but keep existing legacy sidecars in place."""
+    if suffix not in DETAIL_SUFFIXES:
+        raise ValueError("未知的报告附属文件")
+    folder = os.path.realpath(os.path.dirname(os.path.abspath(report)))
+    filename = os.path.splitext(os.path.basename(report))[0] + suffix
+    legacy = os.path.join(folder, filename)
+    directory = os.path.join(folder, DETAILS_DIRECTORY)
+    nested = os.path.join(directory, filename)
+    path = legacy if os.path.lexists(legacy) and not os.path.lexists(nested) else nested
+    if os.path.realpath(path) != path or os.path.islink(path):
+        raise ValueError("报告附属文件路径无效")
+    if create_directory and path == nested:
+        os.makedirs(directory, exist_ok=True)
+    return path
+
+
 def report_partition(name):
     """识别输出目录分区，非指标平台推断；旧路径返回 None。"""
     parts = name.replace("\\", "/").split("/")

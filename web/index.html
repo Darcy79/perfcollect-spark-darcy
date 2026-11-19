@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="workbench-root">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=169">
+<link rel="stylesheet" href="/assets/style.css?v=184">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -26,10 +26,10 @@
   <div id="status-bar">
     <span id="st-device">设备: -</span>
     <span id="st-system">系统: -</span>
-    <span id="st-connection">连接: -</span>
+    <span>连接：<span id="st-connection">—</span></span>
     <span id="st-network-note" hidden style="color:#ffca28"></span>
     <span id="st-hardware"></span>
-    <span id="st-network-state" hidden></span>
+    <span id="st-network-field" hidden>网络：<span id="st-network-state"></span></span>
     <span id="st-pid">进程: -</span>
     <span id="st-run">本次: -</span>
     <span id="st-outdir" title="本次采集数据保存目录">数据: -</span>
@@ -54,7 +54,6 @@
       <button id="cp-mode-usb" type="button" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#icon-usb"/></svg><span>USB 有线<small id="cp-usb-state">请先选择设备</small></span></button>
       <button id="cp-mode-wifi" type="button" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#icon-wifi"/></svg><span>Wi-Fi 无线<small id="cp-wifi-state">请先选择设备</small></span></button>
     </div>
-    <p id="cp-hdc-connection" class="wizard-sub" hidden></p>
     <div id="cp-wireless-details" class="workspace-reveal" aria-hidden="true" inert><div><p>工具将自动建立并验证无线连接。准备完成前请保留USB线。</p></div></div>
     <div class="workspace-actions"><button id="cp-usb" class="wz-btn primary" type="button" disabled>继续选择应用 →</button>
     <button id="cp-wifi" class="wz-btn primary" type="button" hidden>准备无线连接 →</button></div>
@@ -135,8 +134,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script src="/assets/echarts.min.js?v=169"></script>
-<script src="/assets/app.js?v=169"></script>
+<script src="/assets/echarts.min.js?v=184"></script>
+<script src="/assets/app.js?v=184"></script>
 <script>
 (function () {
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
@@ -701,7 +700,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       return typeof value === 'string' && value.trim() && value !== status.device &&
         value !== info.identity && list.indexOf(value) === i;
     });
-    return names.join(' / ') || (status.device ? '型号未获取' : '—');
+    return names[0] || (status.device ? '型号未获取' : '—');
   }
   function groupPreparationDevices(devices) {
     var buckets = {};
@@ -758,24 +757,20 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var usesExisting = modes.length === 1 && modes[0] === 'existing';
     var supportsWifiSetup = modes.indexOf('wifi_setup') >= 0;
     if (usesExisting) connectionMode = 'existing';
-    wzEl('cp-connection-modes').hidden = usesExisting;
-    wzEl('cp-hdc-connection').hidden = !usesExisting;
-    wzEl('cp-hdc-connection').textContent = selected && selected.state === 'device'
-      ? '已发现设备：' + (group ? group.label : '型号未获取') + '。将使用当前已授权连接，直接点击「继续选择应用」。'
-      : '请选择在线设备；连接成功后可继续选择应用。';
+    wzEl('cp-connection-modes').hidden = false;
     var wirelessSetup = supportsWifiSetup && kind === 'usb' && connectionMode === 'wifi';
     wzEl('cp-guide').textContent = hasUsb && hasWifi ? '设备已连接USB与Wi-Fi，选择本次采集方式。' : selected && selected.state === 'device'
       ? kind === 'wifi' ? '无线连接可直接使用；需要切换有线时，请插入USB线。'
         : kind === 'usb' ? '可以继续使用USB，也可以选择Wi-Fi，准备无线连接。'
           : '可以使用当前ADB连接继续选择应用。'
       : preparationPrompt;
-    wzEl('cp-mode-usb').disabled = blocked || modes.indexOf('usb') < 0 || !hasUsb;
+    wzEl('cp-mode-usb').disabled = blocked || (!usesExisting && modes.indexOf('usb') < 0) || !hasUsb;
     wzEl('cp-mode-wifi').disabled = !supportsWifiSetup || blocked || (!hasUsb && !hasWifi);
     wzEl('cp-platform').disabled = !preparationAvailable || preparationBusy || preparePending;
-    wzEl('cp-mode-usb').setAttribute('aria-pressed', String(connectionMode === 'usb'));
+    wzEl('cp-mode-usb').setAttribute('aria-pressed', String(usesExisting ? hasUsb : connectionMode === 'usb'));
     wzEl('cp-mode-wifi').setAttribute('aria-pressed', String(connectionMode === 'wifi'));
     wzEl('cp-usb-state').textContent = !selected ? '请先选择设备' : hasUsb ? '连接可用' : '请插入USB线';
-    wzEl('cp-wifi-state').textContent = !supportsWifiSetup ? '暂不可用' : !selected ? '请先选择设备' : hasWifi ? '连接可用' : hasUsb ? '需准备连接' : '需USB引导';
+    wzEl('cp-wifi-state').textContent = !supportsWifiSetup ? '暂不支持' : !selected ? '请先选择设备' : hasWifi ? '连接可用' : hasUsb ? '需准备连接' : '需USB引导';
     wzEl('cp-usb').hidden = wirelessSetup;
     wzEl('cp-usb').disabled = blocked;
     wzEl('cp-usb').textContent = preparePending || preparationBusy ? '正在验证连接…' : '继续选择应用 →';
@@ -792,9 +787,9 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     wzEl('cp-device-hint').textContent = '连接类型尚未确认，可以使用当前ADB连接；暂不支持从此连接准备无线。';
     wzEl('cp-hint').hidden = usesExisting || connectionMode !== 'wifi';
     if (usesExisting) {
-      wzEl('cp-guide').textContent = preparationPrompt;
-      wzEl('cp-usb-state').textContent = selected ? '使用当前已授权连接' : '请先选择设备';
-      wzEl('cp-wifi-state').textContent = '暂不支持切换无线';
+      wzEl('cp-guide').textContent = selected && selected.state === 'device'
+        ? '使用当前已授权连接，点击「继续选择应用」。' : preparationPrompt;
+      wzEl('cp-usb-state').textContent = !selected ? '请先选择设备' : hasUsb ? '连接可用' : '未检测到USB连接';
       wzEl('cp-device-hint').hidden = true;
     }
     if (preparationCapabilities && !supportsWifiSetup && !usesExisting) wzEl('cp-guide').textContent = selected ? '可使用当前连接继续选择应用；此平台未提供无线配置。' : preparationPrompt;
@@ -882,7 +877,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     wzEl('capture-result').hidden = !reviewing;
     wzEl('capture-new').disabled = phase !== 'completed';
     wzEl('capture-result-title').textContent = phase === 'saving' ? '正在保存本次采集…' : '采集已停止';
-    if (phase !== 'saving' && (s.platform_capture_route === 'finite_stream_probe' || s.platform_capture_route === 'ordinary_app_window' || s.platform_capture_route === 'ios_stream' || s.platform_capture_route === 'controlled_app_owned_n60' || s.platform_capture_route === 'ios_graphics' || s.platform_capture_route === 'ios_combined' || s.platform_capture_route === 'ios_network' || s.platform_capture_route === 'ios_continuous')) wzEl('capture-result-title').textContent = window.PerfProcessObservation.state(s);
+    if (phase !== 'saving' && (s.platform_capture_route === 'finite_stream_probe' || s.platform_capture_route === 'ordinary_app_window' || s.platform_capture_route === 'ios_stream' || s.platform_capture_route === 'controlled_app_owned_n60' || s.platform_capture_route === 'app_recording' || s.platform_capture_route === 'ios_graphics' || s.platform_capture_route === 'ios_combined' || s.platform_capture_route === 'ios_network' || s.platform_capture_route === 'ios_continuous')) wzEl('capture-result-title').textContent = window.PerfProcessObservation.state(s);
     wzEl('capture-result-message').textContent = phase === 'saving' ? '曲线保留在此，保存完成后可准备下一次采集。' : s.completion_error || (s.capture_format === 'perfcollect-platform-v1' ? '采集记录已保存，可打开历史报告，或准备下一次采集。' : '曲线已保留，可以继续查看，或准备下一次采集。');
     document.querySelector('.workspace-history').href = reviewing && s.report_name ? '/report.html#name=' + encodeURIComponent(s.report_name) : '/report.html';
     wzEl('workspace-prelude').hidden = !preparing;
@@ -969,7 +964,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       if (phase === 'initializing') message = '正在读取设备并准备目标选择，请稍候…';
       if (phase === 'starting') message = '正在启动采集，请稍候…';
       if (phase === 'saving') message = '正在停止采集并保存报告，请稍候；保存完成后可以开始下一次采集。';
-      if (phase === 'waiting') message = displayModel(s) + ' · ' + ((s.connection || {}).label || '连接已验证') + (connectionMode === 'wifi' ? ' · 无线已就绪，可拔线' : '');
+      var showDevice = phase === 'waiting' && !preparePending && !connectionError;
+      if (showDevice) message = displayModel(s);
       if (preparePending) message = connectionMode === 'wifi' ? '正在准备并验证无线连接，请保留USB线…' : '正在验证手机连接…';
       var publicMessage = connectionError || message;
       preparationDevices.concat(d.devices || []).forEach(function(device) {
@@ -977,7 +973,15 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
           if (id) publicMessage = publicMessage.split(id).join('所选设备');
         });
       });
-      document.getElementById('cp-message').textContent = publicMessage;
+      var messageRoot = wzEl('cp-message');
+      messageRoot.textContent = publicMessage;
+      if (showDevice) {
+        var connection = s.connection || (s.device_info && s.device_info.connection) || {};
+        var transport = document.createElement('span');
+        window.PerfCharts.showConnection(transport, connection.label || connection.transport);
+        messageRoot.append(' · ', transport);
+        if (connectionMode === 'wifi') messageRoot.append(' · 无线已就绪，可拔线');
+      }
       wzEl('cp-message').classList.toggle('is-error', !!connectionError);
       var selectedBeforeRefresh = selectedPreparationDevice();
       var previousSerial = selectedBeforeRefresh && selectedBeforeRefresh.serial;
@@ -1054,15 +1058,14 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       document.getElementById('st-system').textContent = '系统: ' +
         (s.device_info && s.device_info.system_version || '未获取');
       var connection = s.connection || (s.device_info && s.device_info.connection) || {};
-      document.getElementById('st-connection').textContent = '连接: ' + (connection.label || '未记录') +
-        (s.device === '断连' ? '（已断开）' : '');
+      window.PerfCharts.showConnection(document.getElementById('st-connection'),connection.label || connection.transport,s.device === '断连');
       var networkNote = document.getElementById('st-network-note');
       networkNote.textContent = connection.network_note || '';
       networkNote.hidden = !connection.network_note;
       document.getElementById('st-pid').hidden=s.platform==='ios';
       document.getElementById('st-hardware').textContent=window.PerfCharts.deviceInfoLines(s.device_info).filter(function(row){return ['芯片','CPU核数','分辨率','运行内存'].includes(row.label);}).map(function(row){return row.label+' '+row.value;}).join(' · ');
       var networkStateRoot=document.getElementById('st-network-state');
-      networkStateRoot.hidden=!(s.device_info && s.device_info.network_state);
+      document.getElementById('st-network-field').hidden=!(s.device_info && s.device_info.network_state);
       window.PerfNetworkStatus.update(networkStateRoot,s.device_info && s.device_info.network_state);
       document.getElementById('st-pid').textContent = '进程: ' + (s.capture_format === 'perfcollect-platform-v1' ? ((s.platform_target || {}).process_id || '-') : (s.pid || '-'));
       document.getElementById('st-run').textContent = '本次: ' + (s.run_id || '-');

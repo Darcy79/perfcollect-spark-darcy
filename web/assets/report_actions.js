@@ -53,7 +53,7 @@
     }
     if (kind !== 'zip') return Promise.resolve(false);
     // 先做很小的服务可达性检查，再交给浏览器原生下载，避免把 ZIP 读进 JS 内存。
-    return fetcher('/api/status', {cache: 'no-store'})
+    return fetcher('/favicon.ico', {cache: 'no-store'})
       .then(function (response) {
         if (!response.ok) throw new Error('看板服务不可达');
         var jsonlName = name.replace(/\.html$/, '.jsonl');

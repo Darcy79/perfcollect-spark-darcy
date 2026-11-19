@@ -359,15 +359,37 @@ class HarmonyBridgeTests(unittest.TestCase):
     def test_owned_library_wiring_uses_current_inputs_and_same_stop(self):
         import threading
         self.backend.capture_profile='owned_n60'
+        for name in ('temperature','fps','network','gpu'):
+            setattr(self.backend,'_include_'+name,True)
         self.backend.capture_notice='受控采集'
         self.backend.default_capture_window={'rounds':60,'timeout_s':90}
         self.backend.configure_capture_output(Path(self.temp.name)/'capture.jsonl')
         self.backend.adapter.prepare_app_owned.return_value={'device_qualification':'probe_required'}
         stop=threading.Event();emit=Mock(return_value={'durable':True})
         self.backend.collect('s','d','example.app',emit,stop)
+        for name in ('temperature','fps','network','gpu'):
+            self.assertIs(self.backend.adapter.prepare_app_owned.call_args.kwargs['include_'+name],True)
         args=self.backend.adapter.collect_app_owned.call_args
         self.assertIs(args.args[2],stop)
         self.assertEqual(args.kwargs['spool_directory'],Path(self.temp.name)/'owned-raw')
         args.args[1]({'event':'session_info','payload':{}})
         self.assertEqual(emit.call_args.args[0]['payload']['public_capture_route'],'controlled_app_owned_n60')
         self.backend.adapter.collect.assert_not_called()
+
+    def test_manual_recording_wiring_preserves_durable_ack_and_stop(self):
+        import threading
+        self.backend.capture_profile='app_recording'
+        self.backend.capture_notice='手动采集'
+        self.backend.default_capture_window={'mode':'manual','rounds':None}
+        self.backend._include_fps=True
+        self.backend.configure_capture_output(Path(self.temp.name)/'capture.jsonl')
+        self.backend.adapter.prepare_app_recording.return_value={'ordinary_recording':True}
+        stop=threading.Event(); ack={'durable':True}; emit=Mock(return_value=ack)
+        self.backend.collect('s','d','example.app',emit,stop)
+        args=self.backend.adapter.collect_app_recording.call_args
+        self.assertIs(args.args[2],stop)
+        self.assertTrue(args.kwargs['authorized'])
+        self.assertIs(args.args[1]({'event':'session_info','payload':{}}),ack)
+        self.assertEqual(emit.call_args.args[0]['payload']['public_capture_route'],'app_recording')
+        self.assertTrue(self.backend.adapter.prepare_app_recording.call_args.kwargs['include_fps'])
+        self.backend.adapter.collect_app_owned.assert_not_called()

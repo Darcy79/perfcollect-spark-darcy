@@ -173,6 +173,9 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                                      continuous_request=continuous_request)
             def close_receiver():
                 receiver.close()
+                if receiver.ended:
+                    from platform_export import ensure_report_exports
+                    ensure_report_exports(paths.jsonl)
                 web.set_status(platform_output_closed=True)
             output.own(close_receiver)
             web.set_status(phase="running", running=True, platform_started_at=time.time(), report_name=paths.report_name,
@@ -198,7 +201,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                     payload = event['payload']
                     if capacity_profile=='continuous_metrics_v1':
                         web.set_status(platform_expected_sources=[name for name,policy in (payload.get('continuous_request') or {}).get('continuous',{}).get('sources',{}).items() if policy.get('enabled')])
-                    if payload.get('public_capture_route') in ('ordinary_app_window','ios_stream','controlled_app_owned_n60','ios_graphics','ios_combined','ios_network','ios_app_frames','ios_continuous'):
+                    if payload.get('public_capture_route') in ('ordinary_app_window','ios_stream','controlled_app_owned_n60','app_recording','ios_graphics','ios_combined','ios_network','ios_app_frames','ios_continuous'):
                         web.set_status(platform_capture_route=payload['public_capture_route'],
                                        platform_capture_window=payload.get('public_capture_window'),
                                        platform_capture_notice=(payload.get('public_notice')[:2048]

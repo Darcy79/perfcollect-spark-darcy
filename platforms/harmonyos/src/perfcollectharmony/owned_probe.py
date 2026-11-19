@@ -89,7 +89,8 @@ def execute_owned_probe(client,request,spool_directory,emit,*,apps_response,help
         if row.get('ProcId')!=str(request.pid) or row.get('ProcAppName')!=request.expected_name:
             raise ValueError('exact target PID/name mismatch')
         if not all(k in row for k in ('ProcCpuUsage','pss','timestamp')):raise ValueError('missing CPU/PSS/time')
-        native=map_round(row,round_index=count,package=request.expected_name,source_version='unknown')
+        native=map_round(row,round_index=count,package=request.expected_name,source_version='unknown',
+                         include_fps=request.include_fps)
         stamp=native['ts']
         if stamp is None or (last_ts is not None and stamp<=last_ts) or count>=60:raise ValueError('invalid source time/count')
         send('sample_batch',{'validation':'passed','samples':[{'seq':count,'native':native}],

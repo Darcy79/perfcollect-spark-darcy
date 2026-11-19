@@ -54,7 +54,7 @@ iOS 持续多指标录制默认逐点保存观测摘要、目标身份、指标�
 
 执行 `start_perfcollect.bat --harmony-diagnostics`，使用仓内 `platforms/harmonyos` 源码或 `PERFCOLLECT_HARMONY_SOURCE` 配置及HDC。先停止其他性能采集，再按页面保存手机场景快照。此入口仅收集进程/窗口证据及显式PID单轮诊断，输出位于 `docs-local/harmony-scenario-*`，不生成正式小程序性能报告。
 
-鸿蒙普通App默认保持30点CPU/PSS窗口。开发诊断可在启动公共入口前显式设置 `PERFCOLLECT_HARMONY_TEMPERATURE`、`PERFCOLLECT_HARMONY_FPS`、`PERFCOLLECT_HARMONY_NETWORK` 或 `PERFCOLLECT_HARMONY_GPU` 为 `1`，其余为 `0` 或不设置；任一启用时使用5点/25秒有限组合窗口，并保留实际命令与来源说明。配置不代表组合已真机通过：网络与GPU负载的未知单位不强行绘成速率或百分比，源FPS不自动证明目标App的独立渲染归属。温度是设备传感器值，GPU内存和磁盘字节计数分别保留其原始含义。
+鸿蒙普通 App 默认手动开始、手动停止，不再固定60轮结束。安全上限为1小时、3600点、64 MiB原文、8192个原文片段或4 MiB索引，达到任一上限结束；连续10秒无数据会报告异常。单条 PID 命令请求 CPU、PSS/堆内存、FPS、帧间隔、温度、整机网络和 GPU；设置 `PERFCOLLECT_HARMONY_TEMPERATURE`、`PERFCOLLECT_HARMONY_FPS`、`PERFCOLLECT_HARMONY_NETWORK` 或 `PERFCOLLECT_HARMONY_GPU` 为 `0` 可关闭对应项。内存按源 kB ÷ 1024 显示 MB，原始数据保留源值和单位。Jank / BigJank 按有效帧间隔 ≥100ms / ≥300ms 计数，后者包含在前者中；不同系统算法不可直接等同。FPS 来源为 SmartPerf，不据此声明小游戏或图层独占归属。
 
 鸿蒙应用列表合并设备本次返回的名称目录与运行列表，不仅限于当前运行应用。未运行项会明确标记；请先在手机打开应用，再点击「重新探测」，观察到主进程后才能开始。目录不可用时页面说明本次仅返回运行中应用；目录中的身份格式暂不支持采集的条目会标明并禁用选择，目录可见不代表已经具备采集条件。
 

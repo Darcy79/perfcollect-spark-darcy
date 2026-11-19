@@ -1,4 +1,4 @@
-from private_recordings import LocalRecording, local_recording
+from private_recordings import LocalRecording, local_recording, assert_updated_smartperf_mapping
 from pathlib import Path
 from dataclasses import replace
 import ast
@@ -149,6 +149,6 @@ class AdapterCoreTests(unittest.TestCase):
         self.assertEqual(expected['source_origin'],batch['source_origin'])
         for point,want in zip(batch['samples'],expected['samples']):
             self.assertEqual(want['source_timestamp'],point['source_timestamp'])
-            self.assertEqual(want['metrics'],point['metrics'])
+            assert_updated_smartperf_mapping(self,want,point)
             self.assertEqual(want['raw_fields'],point['native']['raw_fields'])
         self.assertTrue(all(e['execution']=='offline_replay' for e in events))

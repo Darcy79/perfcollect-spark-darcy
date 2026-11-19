@@ -155,7 +155,8 @@ def _available_pipe_bytes(pipe):
 def bounded_runner(argv: Sequence[str], timeout_s: float,
                    output_budget_bytes: int = 2 * 1024 * 1024, *,
                    on_chunk=None, stop_event=None, idle_timeout_s=None, on_chunk_state=None,
-                   _spool=None,_prefix_limit=65536,_stop_intent_event=None,_on_stop=None,_stop_grace_s=3,_on_poll=None):
+                   _spool=None,_prefix_limit=65536,_stop_intent_event=None,_on_stop=None,_stop_grace_s=3,_on_poll=None,
+                   _drain_on_stop=False):
     """Bound retained combined bytes without reader threads or an unbounded queue.
 
     Timeout/budget terminates only the local child. Descendants/remote processes
@@ -173,6 +174,8 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
         raise ValueError('on_chunk must be a synchronous observer')
     if idle_timeout_s is not None and not 0 < idle_timeout_s < float('inf'):
         raise ValueError('idle_timeout_s must be finite and positive')
+    if _drain_on_stop and _on_poll is not None:
+        _on_poll()
     if stop_event is not None and stop_event.is_set():
         if _spool is not None:
             return _spool.result(argv,-1,stop_requested=True,reason='stop_requested_before_launch')
@@ -198,9 +201,14 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
     try:
         while True:
             if _on_poll is not None:_on_poll()
-            if stop_event is not None and stop_event.is_set():
+            if not stopped and stop_event is not None and stop_event.is_set():
                 stopped = True
-                break
+                if not _drain_on_stop:
+                    break
+                if process.poll() is None:
+                    process.kill()
+                # Continue reading the existing pipes, without accepting new points.
+                drain_deadline = time.monotonic() + 2
             if (_stop_intent_event is not None and _stop_intent_event.is_set()
                     and stop_started is None and process.poll() is None):
                 stop_started=time.monotonic()
@@ -243,7 +251,9 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                         if on_chunk_state is not None:
                             on_chunk_state({'received_host_monotonic_ns':chunk_stamp,
                                             **({'spool_segment':reference,'local_process_id':process.pid} if _spool is not None else {}),
-                                            'local_process_running_at_read':process.poll() is None})
+                                            'local_process_running_at_read':process.poll() is None,
+                                            **({'local_process_running': lambda: process.poll() is None}
+                                               if _drain_on_stop else {})})
                         if on_chunk('stdout' if index == 0 else 'stderr', callback_data, chunk_stamp) is False:
                             raise RuntimeError('stream observer rejected chunk')
                     if _spool is None and keep < len(data):
@@ -264,10 +274,12 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                     exited_at = now
                 elif now - exited_at >= 0.5:
                     break
-            if now >= deadline:
+            if stopped and now >= drain_deadline:
+                break
+            if not stopped and now >= deadline:
                 timed_out = True
                 break
-            if idle_timeout_s is not None and now - last_data >= idle_timeout_s:
+            if not stopped and idle_timeout_s is not None and now - last_data >= idle_timeout_s:
                 timed_out = idle_expired = True
                 break
             if not progress:
@@ -291,7 +303,8 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
     if _spool is not None:
         return _spool.result(argv,process.returncode if process.returncode is not None else -1,
             stdout_prefix=output[0].decode('utf-8','replace'),stderr_prefix=output[1].decode('utf-8','replace'),
-            raw_complete=complete,observed_output_bytes=observed,timed_out=timed_out,quota_exceeded=limited,
+            raw_complete=complete and not (stopped and _drain_on_stop),
+            observed_output_bytes=observed,timed_out=timed_out,quota_exceeded=limited,
             stop_requested=stopped or stop_started is not None, stop_error=stop_error,
             reason=('raw_quota_exceeded' if limited else 'stop_grace_timeout' if grace_expired else
                 'local_abort' if stopped else 'idle_timeout' if idle_expired else 'timeout' if timed_out else
@@ -312,7 +325,7 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
 
 def spooled_runner(argv,timeout_s,spool_directory,*,max_raw_bytes=8*1024*1024,prefix_bytes=65536,
         on_chunk=None,on_chunk_state=None,stop_event=None,idle_timeout_s=5,
-        stop_intent_event=None,on_stop=None,stop_grace_s=3,on_poll=None):
+        stop_intent_event=None,on_stop=None,stop_grace_s=3,on_poll=None,drain_on_stop=False):
     """Opt-in disk-backed owned local transport. Remote ownership is unverified.
 
     on_stop sends a caller-owned graceful request once; its return is NOT exit
@@ -333,7 +346,8 @@ def spooled_runner(argv,timeout_s,spool_directory,*,max_raw_bytes=8*1024*1024,pr
         else:
             result=bounded_runner(argv,timeout_s,max_raw_bytes,on_chunk=on_chunk,on_chunk_state=on_chunk_state,
                 stop_event=stop_event,idle_timeout_s=idle_timeout_s,_spool=spool,_prefix_limit=prefix_bytes,
-                _stop_intent_event=stop_intent_event,_on_stop=on_stop,_stop_grace_s=stop_grace_s,_on_poll=on_poll)
+                _stop_intent_event=stop_intent_event,_on_stop=on_stop,_stop_grace_s=stop_grace_s,_on_poll=on_poll,
+                _drain_on_stop=drain_on_stop)
     except BaseException as exc:
         try:spool.finish({'raw_complete':False,'exception_type':type(exc).__name__})
         except OSError:pass  # Preserve the original failure; never return success.
@@ -360,14 +374,15 @@ ident() {
   printf '%s:%s' "$parent" "$1"
 }
 wrapper=$$; wrapper_id=$(ident "$wrapper") || exit 91
-child=; child_id=; stopping=0
+child=; child_id=; wait_interrupted=0
 stop_owned() {
+  wait_interrupted=1
   if [ -z "$child_id" ] || [ "$(ident "$child")" != "$child_id" ]; then
     printf 'PCH1 NONCE REFUSED identity\n' >&2; return
   fi
   case "$child_id" in "$wrapper":*) ;; *) printf 'PCH1 NONCE REFUSED parent\n' >&2; return;; esac
   if kill -TERM "$child"; then
-    stopping=1; printf 'PCH1 NONCE STOP_ACCEPTED %s %s %s %s\n' "$wrapper" "$wrapper_id" "$child" "$child_id" >&2
+    printf 'PCH1 NONCE STOP_ACCEPTED %s %s %s %s\n' "$wrapper" "$wrapper_id" "$child" "$child_id" >&2
   else printf 'PCH1 NONCE REFUSED signal\n' >&2; fi
 }
 trap stop_owned USR1
@@ -375,8 +390,17 @@ COMMAND &
 child=$!; child_id=$(ident "$child") || exit 92
 printf 'PCH1 NONCE READY %s %s %s %s\n' "$wrapper" "$wrapper_id" "$child" "$child_id" >&2
 while :; do
+  wait_interrupted=0
   wait "$child"; rc=$?
-  if kill -0 "$child" 2>/dev/null; then continue; fi
+  if [ "$wait_interrupted" -eq 1 ] && [ "$rc" -gt 128 ]; then
+    current_id=$(ident "$child")
+    if [ -n "$current_id" ] && [ "$current_id" != "$child_id" ]; then
+      printf 'PCH1 NONCE REFUSED identity\n' >&2; exit 95
+    fi
+    # Interrupted wait is not an exit receipt. Wait again for this child,
+    # even if it disappeared between the trap and the identity read.
+    continue
+  fi
   break
 done
 printf 'PCH1 NONCE EXIT %s %s %s %s %s\n' "$wrapper" "$wrapper_id" "$child" "$child_id" "$rc" >&2
@@ -545,14 +569,31 @@ def build_pid_inspection_commands(pid: int) -> tuple[str, str]:
 
 def build_pid_stream_command(pid: int, rounds: int, *, include_temperature=False,
         include_fps=False,include_network=False,include_gpu=False,package=None) -> str:
-    if type(pid) is not int or pid <= 0 or type(rounds) is not int or not 2 <= rounds <= 60:
+    if type(rounds) is not int or not 2 <= rounds <= 60:
         raise ValueError('explicit positive PID and finite 2..60 round stream window required')
+    return _pid_command(pid, rounds, include_temperature=include_temperature, include_fps=include_fps,
+                        include_network=include_network, include_gpu=include_gpu, package=package)
+
+
+RECORDING_DEVICE_ROUND_LIMIT = 100_000
+
+
+def build_pid_recording_command(pid: int, **options) -> str:
+    return _pid_command(pid, RECORDING_DEVICE_ROUND_LIMIT, **options)
+
+
+def _pid_command(pid, rounds, *, include_temperature=False, include_fps=False,
+                 include_network=False, include_gpu=False, package=None):
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('explicit positive PID required')
     if any(type(v) is not bool for v in (include_temperature,include_fps,include_network,include_gpu)):
         raise ValueError('optional metric flags must be boolean')
-    if include_fps and (not isinstance(package,str) or len(package.encode())>256 or not
+    # Retain validation for legacy explicit package arguments. The SP
+    # command stays PID-only because -PID and -PKG are mutually exclusive.
+    if include_fps and package is not None and (not isinstance(package,str) or len(package.encode())>256 or not
             re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+',package)):
-        raise ValueError('explicit valid package required for FPS request')
-    return (f'SP_daemon -N {rounds} -PID {pid} -c -r'+(f' -PKG {package} -f' if include_fps else '')+
+        raise ValueError('invalid legacy package argument for FPS request')
+    return (f'SP_daemon -N {rounds} -PID {pid} -c -r'+(' -f' if include_fps else '')+
         (' -t' if include_temperature else '')+(' -net' if include_network else '')+(' -g' if include_gpu else ''))
 
 

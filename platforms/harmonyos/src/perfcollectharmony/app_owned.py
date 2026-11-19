@@ -8,6 +8,7 @@ import threading
 from . import __version__
 from .adapter import ADAPTER_CONTRACT,ADAPTER_ID,_metric,_target
 from .core import CaptureResult
+from .frame_jank import JANK_KEYS
 from .hosted_target import select_host_binding
 from .owned_probe import execute_owned_probe
 from .raw_spool import owned_spool_archive
@@ -15,25 +16,51 @@ from .sampling_rates import metric_timing
 from .stream_capture import StreamRequest,stream_readiness
 
 MODE='controlled_app_owned_n60'
+OPTIONAL_METRICS = {
+    'include_temperature': ('temperature', ('therm_',), ()),
+    'include_fps': ('FPS/frame intervals/refresh rate/Jank', (), ('fps', 'frame_intervals_ns', 'refreshrate') + JANK_KEYS),
+    'include_network': ('network', (), ('net_up_delta', 'net_down_delta')),
+    'include_gpu': ('GPU load/frequency', (), ('gpu_load', 'gpu_cur_freq')),
+}
+
+
+def select_app_metrics(request, metrics):
+    prefixes = ('cpu_', 'mem_', 'sys_mem_')
+    keys = set()
+    for option, (_, extra_prefixes, extra_keys) in OPTIONAL_METRICS.items():
+        if getattr(request, option):
+            prefixes += extra_prefixes
+            keys.update(extra_keys)
+    return {key: _metric(metric, key) for key, metric in metrics.items()
+            if key.startswith(prefixes) or key in keys}
 
 
 def prepare_app_owned(adapter,apps_response,session_id,connect_key,package,*,help_response,
-                      connection_generation,selected_pid=None,timeout_s=90,idle_timeout_s=5):
+                      connection_generation,selected_pid=None,timeout_s=90,idle_timeout_s=5,
+                      include_temperature=False,include_fps=False,include_network=False,include_gpu=False):
     """Pure snapshot preparation, no process/device launch or capability promotion."""
     binding=select_host_binding(apps_response,session_id,connect_key,package,selected_pid=selected_pid)
     request=StreamRequest(session_id,connect_key,package,binding.selected_pid,rounds=60,
-        process_name=package,timeout_s=timeout_s,idle_timeout_s=idle_timeout_s,connection_generation=connection_generation)
+        process_name=package,timeout_s=timeout_s,idle_timeout_s=idle_timeout_s,connection_generation=connection_generation,
+        include_temperature=include_temperature,include_fps=include_fps,
+        include_network=include_network,include_gpu=include_gpu)
     readiness=stream_readiness(request,apps_response,help_response)
+    enabled = [label for option, (label, _, _) in OPTIONAL_METRICS.items() if getattr(request, option)]
+    metrics = 'CPU/PSS and CPU/memory fields visible in the same -c -r stream'
+    unverified = ['retail_shell_proc_identity', 'owned_signal_wait_and_eof', 'single_device_stream_beyond_30',
+                  'metric_accuracy_and_memory_kB_base']
+    if enabled:
+        metrics += '; requested in the same stream: ' + ', '.join(enabled)
+        unverified.append('owned_optional_metric_combination: ' + readiness['command_family'])
     return {'format':'harmony-app-owned-preparation-v1','capture_mode':MODE,'status':'prepared_for_controlled_probe',
         'request':asdict(request),'target':{'package':package,'pid':request.pid,'process_name':request.expected_name,
             'connect_key':connect_key,'process_snapshot_sha256':binding.process_evidence_sha256},
         'backend_executable':str(adapter.client.executable),'readiness':readiness,
         'limits':{'rounds':60,'timeout_s':timeout_s,'idle_timeout_s':idle_timeout_s,'max_raw_bytes':8*1024*1024,
             'max_prefix_bytes':65536,'owned_stop_grace_s':10,'main_transports':1,'automatic_restart':False},
-        'metrics':'CPU/PSS and CPU/memory fields visible in the same -c -r stream',
+        'metrics':metrics,
         'device_qualification':'probe_required','ordinary_recording':False,
-        'unverified':['retail_shell_proc_identity','owned_signal_wait_and_eof','single_device_stream_beyond_30',
-            'metric_accuracy_and_memory_kB_base'],
+        'unverified':unverified,
         'raw_storage':'caller-owned exclusive spool directory; disk before sample ACK'}
 
 
@@ -49,7 +76,8 @@ def collect_app_owned(adapter,preparation,emit,stop_event=None,*,spool_directory
     request=StreamRequest(**preparation['request'])
     current=prepare_app_owned(adapter,apps_response,request.session_id,request.connect_key,request.package,
         help_response=help_response,connection_generation=request.connection_generation,selected_pid=request.pid,
-        timeout_s=request.timeout_s,idle_timeout_s=request.idle_timeout_s)
+        timeout_s=request.timeout_s,idle_timeout_s=request.idle_timeout_s,
+        **{option: getattr(request, option) for option in OPTIONAL_METRICS})
     if preparation!=current:raise ValueError('controlled preparation differs from current exact identity/parameters; prepare again')
     path=Path(spool_directory).absolute()
     if path.exists():raise FileExistsError('exclusive new owned spool directory required')
@@ -76,8 +104,7 @@ def collect_app_owned(adapter,preparation,emit,stop_event=None,*,spool_directory
         elif kind=='sample_batch':
             native=payload['samples'][0]['native'];stamp=native['ts']
             if payload['samples'][0]['seq']!=count:raise ValueError('owned probe ACK sequence mismatch')
-            metrics={k:_metric(v,k) for k,v in native['metrics'].items()
-                     if k.startswith(('cpu_','mem_','sys_mem_'))}
+            metrics=select_app_metrics(request,native['metrics'])
             batch=f'{request.session_id}:owned-round:{count}'
             reference={'format':'harmony-owned-spool-ref-v1','directory':path.name,
                 'raw_file':path.name+'/raw.bin','index_file':path.name+'/segments.jsonl',

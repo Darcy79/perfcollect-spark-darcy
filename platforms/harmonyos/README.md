@@ -113,9 +113,9 @@ Testing日志的可选解析与字节观察接口保持provisional；相同PID�
 候选观测遇到本地传输异常时，先回执异常证据，再返回已确认的部分结果和缺数原因，并停止后续查询；证据写入失败仍向调用方报错。
 普通App可使用 `prepare_app_window` / `collect_app_window` 做独立有限CPU/PSS验证：准确绑定新鲜主进程快照，默认30点、45秒总超时，逐轮回执，停止/失败保留已确认点；须显式接受远端停止未知，不产生流式能力就绪证明或固定1Hz声明。
 `plan_manual_recording` 提供显式常规录制计划，当前执行状态为 `probe_required` 且不发设备命令；本地 `RecordingLifecycle` 可监测本会话ACK、停止原因和安全限额，不代表远端采集器已退出，也不自动替换短测或放大N。
-`prepare_app_owned` / `collect_app_owned` 提供显式受控普通App N60库接口，复用同一个owned执行器并产出公共适配事件；接收调用方的同步emit、stop_event和独占原文目录，停止/失败保留确认点。原文及索引落盘后解析，终态提供三文件spool归档和只读哈希校验；内存有限前缀不作为完整原文。它只请求CPU/PSS及同流可见CPU/内存，默认N30入口保持，设备资格仍为 `probe_required`。真实公共接收器的本机合成回放已覆盖35点主动停止、自然60点、源失败保留和身份变化拒绝动作；这些结果不证明零售手机的定向停止能力。
+`prepare_app_owned` / `collect_app_owned` 提供显式受控普通App N60库接口，复用同一个owned执行器并产出公共适配事件；接收调用方的同步emit、stop_event和独占原文目录，停止/失败保留确认点。原文及索引落盘后解析，终态提供三文件spool归档和只读哈希校验；内存有限前缀不作为完整原文。它默认请求CPU/PSS及同流可见CPU/内存，也可显式开启与普通App有限窗口相同的指标选项。默认N30入口保持，设备资格仍为 `probe_required`。真实公共接收器的本机合成回放已覆盖35点主动停止、自然60点、源失败保留和身份变化拒绝动作；这些结果不证明零售手机的定向停止能力。
 可选 `include_temperature=True` 仅显式请求 `-t`，默认关闭；要求完整help包含该参数，按原字段映射设备范围温度，缺数保持为空。该参数组合的设备行为保持unverified，CPU/PSS就绪证据不能跨组合复用。
-`include_fps` / `include_network` / `include_gpu` 也默认关闭，供普通App有限组合验证：分别追加同包名的 `-PKG ... -f`、`-net`、`-g`，复用同一命令逐轮回执并核对help与参数族。FPS/帧间隔归属未知，网络保留原值及未知单位/范围，GPU负载单位未知；`gpuPss`仍是进程GPU内存。已有整机/逐核CPU和系统内存随原字段映射输出，不额外查询。
+`include_fps` / `include_network` / `include_gpu` 也默认关闭，供普通App有限组合验证：分别追加 `-f`、`-net`、`-g`，继续用准确主 PID 绑定目标，复用同一命令逐轮回执并核对help与参数族。FPS/帧间隔归属未知。显式请求FPS的普通App采集按每轮合法非空 fpsJitters 列表计数：Jank 统计 ≥100 ms，BigJank 统计 ≥300 ms，列表缺失或无效时两个计数均留空。网络按整机 bytes/s 原值映射，GPU 的 gpuLoad 为负载（%），gpuFrequency 为频率（Hz），gpu 为温度（°C）；`gpuPss`仍是进程GPU内存。已有整机/逐核CPU和系统内存随原字段映射输出，不额外查询。
 
 项目运行时没有第三方 Python 依赖（仅标准库）：
 
@@ -222,10 +222,10 @@ docs-local/                       # 本地设计、复核与计划类文档（�
   （指定 pid 时输出该进程流量）。两者均已在该真机上实测出数据。
 - `SP_daemon` 的 CSV 默认写 `/data/local/tmp/data.csv`，**每次执行覆盖写入**。
 - **真机实测（2026-09-24，`MODEL-B` / `TestOS-1.0` / `SP_daemon 1.1.0`）**：
-  - 采集 FPS **必须带 `-PKG` 指定目标应用**：不带时 `fps=NA`；带 `-PKG` 时实测得到 `fps=45`，
-    且 `fpsJitters` 为逐帧间隔列表（单位 ns，实测约 22.19 ms 与 45 fps 自洽）。
+  - 历史 `-PKG` 采集实测得到 `fps=45`。当前普通 App 有限采集使用 `-PID ... -f`，两种目标参数不能同时传入。
+    `fpsJitters` 为逐帧间隔列表（单位 ns，实测约 22.19 ms 与 45 fps 自洽）。
   - `refreshrate` **随显示状态变化**（实测设备空闲 120、应用前台 60），不能当常量。
-  - 网络量纲不同：`SP_daemon -net` 的 `networkUp`/`networkDown` 是**本次采集轮次的增量**，
+  - 网络量纲不同：`SP_daemon -net` 的 `networkUp`/`networkDown` 按 SmartPerf 文档为**整机速率（bytes/s）**，
     `hidumper --net <pid>` 的 `Received Bytes`/`Sent Bytes` 是**累计总量**，两者不可互相换算。
   - 值为 `NA` 表示**该指标在本次采集下不适用**（例如目标无子进程时全部 `child*` 字段为 NA），
     这与"设备不支持该能力"不是同一件事，解析时也不得当作 0。

@@ -18,6 +18,7 @@ MAX_ASSEMBLIES = 4
 MAX_ASSEMBLY_BYTES = 512 * 1024
 MAX_QUEUE = 8
 MAX_QUEUE_WAIT_S = .25
+COREPROFILE_DRAIN_TIMEOUT_S = 1.0
 MAX_CHANNELS = 8
 MAX_PENDING_REPLIES = 16
 # Continuous Sysmon is a full process snapshot/batch, not an Activity VM
@@ -58,6 +59,7 @@ class BudgetState:
         self.rejection = None
         self.queue_waits = 0
         self.queue_wait_completions = 0
+        self.frame_drain_waits = self.frame_drain_completions = 0
         self.stream_session=False; self.progress_wire_bytes=0; self.progress_fragments=0; self.durable_progress=0
         self.transport_profile = 'legacy'
         self.channel_roles = CONTINUOUS_CHANNEL_ROLES
@@ -194,6 +196,8 @@ class BudgetState:
                     "durable_progress":self.durable_progress},
                 "budget_error": self.error.code if self.error else None,
                 "budget_rejection":self.rejection, "dispatch_yields":self.dispatch_yields,
+                "frame_channel_backpressure":{"waits":self.frame_drain_waits,"completed":self.frame_drain_completions,
+                                              "wait_cap_s":COREPROFILE_DRAIN_TIMEOUT_S},
                 "tap_backpressure":{"waits":self.queue_waits,"completed":self.queue_wait_completions,
                                     "wait_cap_s":MAX_QUEUE_WAIT_S},
                 "relay":{"events":list(self.relay_diagnostics), "events_omitted":self.relay_diagnostics_omitted}}
@@ -435,5 +439,23 @@ def install_dtx_budget(bindings, state):
         # each complete message; never wait for an arbitrarily slow consumer.
         state.dispatch_yields += 1
         await asyncio.sleep(0)
+        # Only an already delivered notification on this saturated channel
+        # can pause the shared reader. Replies themselves never enter this
+        # wait; replies later in the wire stream can be delayed up to the
+        # bounded deadline. The CoreProfile DATA consumer drains locally.
+        if fragment.conversation_index == 0:
+            channel = connection._channels.get(-fragment.channel_code)
+            if (channel is not None and channel.identifier == 'com.apple.instruments.server.services.coreprofilesessiontap'
+                    and channel._queue.qsize() >= MAX_QUEUE):
+                state.frame_drain_waits += 1
+                try:
+                    async with asyncio.timeout(COREPROFILE_DRAIN_TIMEOUT_S):
+                        while not channel._closed and channel._queue.qsize() > MAX_QUEUE // 2:
+                            await asyncio.sleep(.005)
+                except TimeoutError:
+                    detail = queue_evidence(channel,"dtx_channel",channel._queue.qsize(),fragment)
+                    detail["wait_cap_s"] = COREPROFILE_DRAIN_TIMEOUT_S
+                    raise state.reject("CoreProfile channel failed to drain within bounded deadline",detail)
+                state.frame_drain_completions += 1
         return result
     bindings.connection.DTXConnection._process_message = fair_message

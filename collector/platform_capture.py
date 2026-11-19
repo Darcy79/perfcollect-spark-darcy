@@ -1,11 +1,14 @@
 """Platform event admission and synchronous durable batch storage (draft v0.1)."""
 import hashlib
+import base64
 import json
 import math
 import os
+import zlib
 
 CONTRACT = "perfcollect-adapter-v0.1-draft"
 FORMAT = "perfcollect-platform-v1"
+STORAGE_ENCODING = 'zlib-base64-event-v1'
 MAX_BYTES = 8 * 1024 * 1024
 IOS_BOUNDED_PROFILE = 'sdk_standard_paced_bounded'
 IOS_STREAM_MAX_POINTS = 120
@@ -32,6 +35,37 @@ def event_capacity(platform, profile=None):
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
                       separators=(",", ":")).encode("utf-8")
+
+
+def storage_record(value, raw):
+    """Independent lossless records: no cross-line dictionary or mutable schema."""
+    if value.get('event') != 'sample_batch':
+        return raw
+    compressed = encoded({'event': 'compressed_event', 'encoding': STORAGE_ENCODING,
+                          'size': len(raw), 'data': base64.b64encode(zlib.compress(raw, 1)).decode('ascii')})
+    return compressed if len(compressed) < len(raw) else raw
+
+
+def restore_record(value, limit, permitted):
+    if value.get('event') != 'compressed_event':
+        return value
+    if not permitted or value.get('encoding') != STORAGE_ENCODING:
+        raise ValueError('unsupported report storage encoding')
+    size = value.get('size')
+    if type(size) is not int or not 0 < size <= limit:
+        raise ValueError('invalid expanded event size')
+    try:
+        compressed = base64.b64decode(value['data'], validate=True)
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(compressed, size + 1)
+        if len(raw) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+            raise ValueError('incomplete or oversized compressed event')
+        event = json.loads(raw)
+        if not isinstance(event, dict) or event.get('event') != 'sample_batch':
+            raise ValueError('invalid compressed event type')
+        return event
+    except (KeyError, TypeError, zlib.error) as exc:
+        raise ValueError('invalid compressed report event') from exc
 
 
 class BatchReceiver:
@@ -89,6 +123,8 @@ class BatchReceiver:
                          "device_info": device_info}
             if capacity_profile is not None:
                 meta['event_capacity_profile'] = capacity_profile
+            if platform == 'harmonyos':
+                meta['storage_encoding'] = STORAGE_ENCODING
             if self.continuous_request is not None:
                 meta['continuous_request'] = self.continuous_request
                 meta['public_report_byte_limit'] = self.public_file_limit
@@ -99,7 +135,10 @@ class BatchReceiver:
 
     def _write(self, value):
         try:
-            raw = encoded(value) + b"\n"
+            raw = encoded(value)
+            if self.platform == 'harmonyos':
+                raw = storage_record(value, raw)
+            raw += b"\n"
             if self.public_file_limit is not None and self.stream.tell()+len(raw)>self.public_file_limit:
                 raise ValueError('public report byte budget exceeded')
             self.stream.write(raw)
@@ -341,7 +380,7 @@ class BatchReceiver:
 def read_events(path):
     """Reject truncated/oversized lines instead of presenting a successful report."""
     with open(path, "rb") as stream:
-        limit, first = MAX_BYTES, True
+        limit, first, compressed = MAX_BYTES, True, False
         while True:
             line = stream.readline(limit + 2)
             if not line:
@@ -353,7 +392,11 @@ def read_events(path):
                 first = False
                 if value.get('event') == 'meta' and value.get('format') == FORMAT:
                     limit = event_capacity(value.get('platform'), value.get('event_capacity_profile'))
-            yield value
+                    encoding = value.get('storage_encoding')
+                    if encoding is not None and encoding != STORAGE_ENCODING:
+                        raise ValueError('unsupported report storage encoding')
+                    compressed = encoding == STORAGE_ENCODING and value.get('platform') == 'harmonyos'
+            yield restore_record(value, limit, compressed)
 
 
 def history_sample_count(path, session_id):

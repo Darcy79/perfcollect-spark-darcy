@@ -40,9 +40,7 @@ class StreamRequest:
 
     @property
     def metric_options(self):
-        options={key:getattr(self,key) for key in ('include_temperature','include_fps','include_network','include_gpu')}
-        if self.include_fps:options['package']=self.package
-        return options
+        return {key:getattr(self,key) for key in ('include_temperature','include_fps','include_network','include_gpu')}
 
     @property
     def expected_name(self): return self.process_name or self.package
@@ -65,7 +63,7 @@ class StreamRequest:
 def stream_readiness(request, apps, help_response):
     request.validate()
     plan = pid_probe_plan(apps, request.package, request.pid, help_response)
-    optional_flags=('-PKG -f' if request.include_fps else '')+(' -t' if request.include_temperature else '')+(
+    optional_flags=('-f' if request.include_fps else '')+(' -t' if request.include_temperature else '')+(
         ' -net' if request.include_network else '')+(' -g' if request.include_gpu else '')
     for flag in optional_flags.split():
         if not re.search(r'^\s*'+re.escape(flag)+r'\s+',help_response.stdout,re.M):
@@ -154,8 +152,8 @@ def collect_stream(adapter, request, emit, stop_event=None, *, apps_response, he
             'optional_metric_request':{'temperature':request.include_temperature,'fps':request.include_fps,
                 'network':request.include_network,'gpu':request.include_gpu,'combination_validation':'unverified',
                 'fps_scope':'unknown; package is not render ownership proof',
-                'network_unit_scope_window':'unknown; raw reported values, not process rates',
-                'gpu_unit':'unknown; gpuPss remains separate process memory'},
+                'network_unit_scope_window':'device bytes/s as reported; source rate window unverified',
+                'gpu_unit':'gpuLoad in %, gpuFrequency in Hz; gpuPss remains separate process memory'},
             'finite_window':{'requested_rounds':request.rounds,'timeout_s':request.timeout_s,
                 'duration_claim':'round count only; not a fixed 1Hz or exact wall duration',
                 'stop_scope':'local cooperative cancellation; remote cleanup unverified'},
@@ -190,7 +188,7 @@ def collect_stream(adapter, request, emit, stop_event=None, *, apps_response, he
             if not all(k in row for k in ('ProcCpuUsage','pss','timestamp')):
                 raise _Rejected('target_unresolved','native PID CPU/memory response schema incomplete')
             native = map_round(row, round_index=count, package=request.expected_name, source_version='unknown',
-                               source_version_reason='no version-matched stream implementation observed')
+                               source_version_reason='no version-matched stream implementation observed', include_fps=request.include_fps)
             stamp = native['ts']
             if stamp is None or (last_ts is not None and stamp <= last_ts):
                 raise _Rejected('invalid_batch','source timestamp missing or not strictly increasing')

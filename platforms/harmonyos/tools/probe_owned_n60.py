@@ -33,6 +33,13 @@ def synthetic_child(nonce,marker,scenario):
             return
         row={'timestamp':str(1000+i*1000),'ProcId':'123','ProcAppName':'org.example.probe',
             'ProcCpuUsage':'12.5','pss':'100000','TotalcpuUsage':'25','memTotal':'8000000','gpuPss':'10000'}
+        if scenario=='optional_metrics':
+            row.update(nativeHeapPss='4200',arktsHeapPss='800')
+            if i!=1:
+                row.update(fps='59',fpsJitters='16666666;;100000000;;300000000',refreshrate='120',
+                    soc_thermal='40',networkUp='210',networkDown='918',gpu='41',gpuLoad='32.5',gpuFrequency='1000')
+            else:
+                row.update(fps='NA',gpuFrequency='NA')
         if scenario=='missing_values' and i==3:row.update(ProcCpuUsage='NA',pss='NA')
         if scenario=='target_changed' and i==22:row['ProcId']='456'
         if scenario=='target_exited' and i==22:

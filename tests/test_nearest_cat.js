@@ -876,19 +876,23 @@ const actionChecks = [];
   eq(connection(null,'')['cp-usb'].disabled, true, '无设备时禁止继续');
   eq(connection('usb','usb',false,'android',null)['cp-usb'].disabled, true, '缺少声明时禁止继续');
   eq(connection('usb','usb',false,'android',{connection_modes:['usb']})['cp-mode-wifi'].disabled, true, 'USB-only禁止无线配置');
-  eq(connection('unknown','unknown',false,'android',{connection_modes:['existing']})['cp-connection-modes'].hidden, true, '已有连接展示由能力而非平台名决定');
+  eq(connection('unknown','unknown',false,'android',{connection_modes:['existing']})['cp-connection-modes'].hidden, false, '已有连接也保留统一连接卡片');
 
   nodes = connection('unknown', 'wifi', false, 'harmonyos');
   eq(nodes['cp-usb'].disabled, false, 'HDC已有连接允许继续');
   eq(nodes['cp-mode-wifi'].disabled, true, 'Harmony不提供ADB无线准备');
   eq(nodes['cp-wifi'].hidden, true, 'Harmony隐藏无线准备动作');
-  eq(nodes['cp-guide'].textContent.includes('HDC'), true, 'Harmony连接引导声明HDC');
+  eq(nodes['cp-guide'].textContent.includes('当前已授权连接'), true, 'Harmony继续复用已有连接');
   eq(nodes['cp-device-hint'].hidden, true, 'Harmony不显示ADB提示');
 
-  eq(nodes['cp-connection-modes'].hidden, true, 'Harmony不显示不可用的ADB连接方式卡片');
-  eq(nodes['cp-hdc-connection'].textContent.includes('A'), false, '已有连接提示不显示设备标识');
+  eq(nodes['cp-connection-modes'].hidden, false, 'Harmony保留统一USB和Wi-Fi卡片');
+  eq(nodes['cp-guide'].textContent.includes('A'), false, '已有连接提示不显示设备标识');
   eq(connection('usb','usb')['cp-connection-modes'].hidden, false, '切回Android恢复连接方式选择');
   eq(connection(null,'',false,'harmonyos')['cp-usb'].disabled, true, 'Harmony无在线设备不能继续');
+  eq(nodes['cp-mode-usb'].disabled, true, '未知HDC连接不冒充USB');
+  eq(connection('usb','usb',false,'harmonyos')['cp-mode-usb'].disabled, false, 'HDC明确USB时可选有线卡片');
+  eq(connection('usb','usb',false,'harmonyos')['cp-wifi-state'].textContent, '暂不支持', '鸿蒙无线禁用原因明确');
+  eq(connection('usb','usb',false,'ios',{connection_modes:['usb']})['cp-connection-modes'].hidden, false, 'iOS同样保留两张连接卡片');
 
   const groupCode = source.slice(source.indexOf('  function groupPreparationDevices('),source.indexOf('  function selectedPreparationGroup('));
   const group = new Function('devices', `${groupCode}; return groupPreparationDevices(devices);`);
@@ -1193,7 +1197,8 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(option('fps_object_aaaaaaaaaaaa').series[0].name,'对象A','对象标签进入共同图表');
     eq(option('fps_object_aaaaaaaaaaaa').series[1].data[0][1],window.PerfCharts.valueStats([60,59]).p95,'P95参考线与统计同口径');
     eq(option('fps_object_aaaaaaaaaaaa').xAxis.splitLine.show,false,'公共图表关闭固定竖向网格');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].name,'P95','公共P95图例不混入口径');
+    eq(option('fps_object_aaaaaaaaaaaa').series[1].name,'整段 P95','公共P95明确整段统计口径');
+    eq(option('fps_object_aaaaaaaaaaaa').series[1].lineStyle.type,'solid','P95保持用户要求的实线');
     window.PerfPlatformCards.dispose(root);
     window.PerfPlatformCards.render(root,objects,objectPoints,1,'s',[],false,'ios-help-test','ios');
     eq(option('fps_object_aaaaaaaaaaaa').series[1].name,'P95','iOS P95图例简洁');
@@ -1335,7 +1340,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
  eq(cards.metricName('fps',{scope:'display'}),'FPS（全屏）','Graphics FPS标签明确全屏');
  eq(cards.metricName('fps',{scope:'display',source:'pymobiledevice3.graphics.CoreAnimationFramesPerSecond'}),'CoreAnimation FPS（参考）','旧图形FPS不能直接标成面板刷新率');
  eq(cards.summaryItems({fps:{unit:'fps',scope:'display'}},[{values:{fps:60}}],[])[0].label,'平均帧率（全屏）','概览不冒称App帧率');
- eq(cards.metricName('fps',{scope:'unknown'}),'FPS（范围未确认）','未知归属明确标注');
+ eq(cards.metricName('fps',{scope:'unknown'}),'FPS','未知归属说明移入帮助');
  eq(cards.keys.includes('gpu.renderer_utilization'),true,'登记独立GPU候选字段，不合并成通用gpu_load');
  eq(cards.metricName('gpu.device_utilization',{unit:'%',statistic:'source_utilization_percent'}),'GPU设备利用率（整机）','GPU百分比保留整机归属');
  eq(cards.metricName('gpu.renderer_utilization',{unit:'%',statistic:'source_utilization_percent'}),'GPU Renderer（整机引擎）','Renderer不冒称App负载');
@@ -1374,8 +1379,8 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
  eq(view.desc.fps,undefined,'常规iOS看板移除旧CoreAnimation FPS');
  eq(Object.keys(view.desc).length,3,'保留应用FPS、GPU和其他来源');
  eq(!!desc.fps,true,'原始描述不被展示过滤修改');
- eq(deviceInfoLines({ram_total_bytes:null,ram_nominal_gb:8},null)[0].value,'8 GB（型号标称）','型号容量明确标为标称');
- eq(deviceInfoLines({ram_total_bytes:4*1073741824,ram_nominal_gb:8},null)[0].value,'4.0 GiB','设备读取值优先于标称容量');
+ eq(deviceInfoLines({ram_total_bytes:null,ram_nominal_gb:8},null)[0].value,'8G','设备栏简洁显示容量');
+ eq(deviceInfoLines({ram_total_bytes:4*1073741824,ram_nominal_gb:8},null)[0].value,'8G','设备栏使用标称容量而非内核容量');
 }
 {
  const cards=window.PerfPlatformCards;
@@ -1439,3 +1444,42 @@ Promise.all(actionChecks).then(() => {
   }
   console.log(`[+] 全部断言通过（${passed} 条）`);
 });
+
+// SmartPerf display conversion preserves raw report values and other platforms.
+{
+  const cards=window.PerfPlatformCards;
+  const d={mem_pss_kb:{unit:'kB',source:'SP_daemon.pss',value:2048}};
+  const points=[{values:{mem_pss_kb:2048}},{values:{mem_pss_kb:4096}}];
+  const items=cards.summaryItems(d,points,[]);
+  eq(items.find(x=>x.label==='平均内存（PSS）').value,'3','SmartPerf内存按1024显示MB');
+  eq(items.find(x=>x.label==='平均内存（PSS）').unit,'MB','SmartPerf历史与实时共用MB');
+  eq(cards.overviewItems(d,points,[],false)[0].value,'2','SmartPerf实时内存转换MB');
+  eq(points[0].values.mem_pss_kb,2048,'显示换算不修改原始导出值');
+}
+
+{
+ const state=window.PerfProcessObservation.state;
+ eq(state({platform_capture_route:'app_recording',running:true,platform_samples:65,platform_capture_window:{mode:'manual'}}).includes('点击停止'),true,'鸿蒙手动录制超过60点仍显示手动停止');
+ eq(state({platform_capture_route:'app_recording',running:false,platform_terminal_status:'cancelled',platform_samples:65,platform_capture_window:{mode:'manual'}}).includes('已停止'),true,'鸿蒙手动停止不显示短测自动结束');
+}
+
+{
+ const c=window.PerfPlatformCards;
+ const mem={unit:'kB',source:'SP_daemon.memAvailable'};
+ eq(c.displayText(512*1024,mem),'512 MB','系统内存小于1GB保留MB');
+ eq(c.displayText(1024*1024,mem),'1 GB','系统内存到1GB转换');
+ eq(c.displayText(null,mem),'—','系统内存缺数不补零');
+ eq(c.displayText(2048,{unit:'bytes/s',statistic:'native_rate',source:'SP_daemon.networkDown'}),'2 KB/s','网络原生速率只换算单位');
+ eq(c.displayText(897000000,{unit:'Hz',source:'SP_daemon.gpuFrequency'}),'897 MHz','GPU频率换算MHz');
+ eq(c.displayText(60,{unit:'Hz',source:'SP_daemon.refreshrate'}),'60 Hz','不改变刷新率单位');
+ eq(c.metricName('fps',{scope:'unknown'}),'FPS','FPS口径移入帮助说明');
+}
+
+{
+ const info=window.PerfCharts.deviceInfoLines;
+ const d={ram_total_bytes:null};
+ const m={sys_mem_total_kb:{unit:'kB',scope:'device',source:'SP_daemon.memTotal',value:8*1024*1024}};
+ eq(info(d,null,m).find(x=>x.label==='运行内存').value,'标称容量未确认','内核总内存不能冒充厂商标称');
+ eq(d.ram_total_bytes,null,'内存展示不修改原始设备证据');
+ eq(info(d,null,{sys_mem_total_kb:{...m.sys_mem_total_kb,source:'unknown'}}).find(x=>x.label==='运行内存').value,'标称容量未确认','未知来源不冒充设备运存');
+}

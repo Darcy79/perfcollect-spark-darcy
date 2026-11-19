@@ -24,6 +24,7 @@ import tempfile
 from datetime import datetime
 from html import escape
 
+from capture_storage import report_detail_path
 from data_health import scan_rows, health_summary
 from report_view import report_display_name
 from timeline_annotations import AnnotationStore
@@ -270,8 +271,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
         try:
             # 用 removesuffix 语义拼接：out_path 中若含其他 ".html" 段（如目录名）
             # replace(".html", ...) 会错替换，只剥末尾 5 字符（2026-08-21 修复）
-            ev_path = (out_path[:-len(".html")] + ".events.jsonl") \
-                if out_path.endswith(".html") else out_path + ".events.jsonl"
+            ev_path = report_detail_path(out_path, ".events.jsonl")
             with open(ev_path, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
@@ -285,7 +285,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
     events_json = script_safe_json(events, ensure_ascii=False)
     if annotations is None:
         annotations = AnnotationStore.load_path(
-            os.path.splitext(out_path)[0] + ".annotations.json")
+            AnnotationStore.sidecar_path(out_path))
     annotations_json = script_safe_json(annotations, ensure_ascii=False)
     cores_json = script_safe_json(cores)   # None → "null"，JS 侧 falsy
 
@@ -401,7 +401,7 @@ def main():
     else:
         # 事件文件跟随输入 jsonl 所在目录（<name>.events.jsonl），与输出路径无关
         events = []
-        ev_path = args.input.replace(".jsonl", ".events.jsonl")
+        ev_path = report_detail_path(args.input, ".events.jsonl")
         if os.path.isfile(ev_path):
             try:
                 with open(ev_path, encoding="utf-8") as f:
@@ -415,7 +415,7 @@ def main():
             except Exception:
                 pass
         annotations = AnnotationStore.load_path(
-            os.path.splitext(args.input)[0] + ".annotations.json")
+            AnnotationStore.sidecar_path(args.input))
         n = export_html(rows, out, events, annotations)
     print(f"[+] 已导出 {n} 个采样点 -> {os.path.abspath(out)}")
     if args.format == "html":

@@ -25,7 +25,7 @@ def default_harmony_backend():
     from harmony_backend import HarmonyBackend
     profile=os.environ.get('PERFCOLLECT_HARMONY_CAPTURE_PROFILE')
     if profile is None:
-        profile='app_window' if any(os.environ.get('PERFCOLLECT_HARMONY_'+k)=='1' for k in ('FPS','NETWORK','GPU','TEMPERATURE')) else 'owned_n60'
+        profile='app_recording'
     return HarmonyBackend(capture_profile=profile)
 
 def default_ios_backend():

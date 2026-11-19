@@ -20,11 +20,11 @@ class HarmonyBackend:
                  include_network=None, include_gpu=None, capture_profile=None):
         options={'temperature':include_temperature,'fps':include_fps,
                  'network':include_network,'gpu':include_gpu}
-        labels={'temperature':'设备温度','fps':'源FPS','network':'网络原值','gpu':'GPU原值'}
+        labels={'temperature':'设备温度','fps':'FPS / Jank / BigJank','network':'整机网络','gpu':'整机GPU'}
         for name,value in options.items():
             env_name='PERFCOLLECT_HARMONY_'+name.upper()
             if value is None:
-                setting=os.environ.get(env_name,'0')
+                setting=os.environ.get(env_name,'1')
                 if setting not in ('0','1'):
                     raise ValueError(env_name+' must be 0 or 1')
                 value=setting=='1'
@@ -34,16 +34,20 @@ class HarmonyBackend:
             setattr(self,'_include_'+name,value)
         if any(options.values()):
             self.default_capture_window = {'rounds':5, 'timeout_s':25,
-                'metrics':['CPU','PSS内存']+[labels[k]+'（组合待验证）' for k,v in options.items() if v]}
-        self.capture_profile = capture_profile or os.environ.get('PERFCOLLECT_HARMONY_CAPTURE_PROFILE','app_window')
-        if self.capture_profile not in ('app_window','owned_n60'):
+                'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v]}
+        self.capture_profile = capture_profile or os.environ.get('PERFCOLLECT_HARMONY_CAPTURE_PROFILE','app_recording')
+        if self.capture_profile not in ('app_window','owned_n60','app_recording'):
             raise ValueError('unsupported Harmony capture profile')
         if self.capture_profile == 'owned_n60':
-            if any(options.values()):
-                raise ValueError('受控N60仅支持同流CPU/内存；可选指标请使用app_window模式')
             self.default_capture_window = {'rounds':60,'timeout_s':90,'mode':'points',
-                'metrics':['CPU','PSS内存'],'start_label':'▶ 开始60轮受控验证'}
-            self.capture_notice = 'Harmony受控采集：最多60轮CPU/内存，超时上限90秒，可提前停止；单流跨30点与设备定向停止尚未经真机验收。'
+                'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v],'start_label':'▶ 开始采集'}
+            self.capture_notice = '最多采集60轮，超时上限90秒，可提前停止；指标来源与范围见图表说明。'
+        if self.capture_profile == 'app_recording':
+            self.default_capture_window = {'mode':'manual','rounds':None,'timeout_s':None,
+                'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v],
+                'start_label':'▶ 开始采集','max_duration_s':3600,'max_samples':3600,
+                'max_raw_bytes':64*1024*1024}
+            self.capture_notice = '手动开始与停止；安全上限为1小时、3600点或64 MiB原文，达到任一上限自动结束。'
         source = os.environ.get("PERFCOLLECT_HARMONY_SOURCE")
         if not source:
             # Development checkout discovery; no absolute machine path in product.
@@ -237,8 +241,10 @@ class HarmonyBackend:
         if target['connect_key'] != serial:
             raise RuntimeError('Harmony预检返回了不同设备')
         metadata = target.get('metadata') or {}
+        from device_specs import nominal_ram
         self._device_info[serial] = {
             'model': (metadata.get('model') or {}).get('value'),
+            **nominal_ram('harmonyos', (metadata.get('model') or {}).get('value')),
             'system_version': (metadata.get('os') or {}).get('value'),
             **{k:(metadata.get(k) or {}).get('value') for k in ('cpu_hardware','screen_resolution','ram_total_bytes')},
             'connection':{'label':(metadata.get('transport') or {}).get('value') or 'HDC'},
@@ -320,7 +326,9 @@ class HarmonyBackend:
         self._save_process_evidence(scope,'app-processes.json',native)
         self._save_process_evidence(scope,'help.json',asdict(help_response))
         prepared = self.adapter.prepare_app_owned(native,session_id,serial,package,
-            help_response=help_response,connection_generation=generation,timeout_s=90,idle_timeout_s=5)
+            help_response=help_response,connection_generation=generation,timeout_s=90,idle_timeout_s=5,
+            **{'include_'+name:True for name in ('temperature','fps','network','gpu')
+               if getattr(self,'_include_'+name,False)})
         self._save_process_evidence(scope,'prepared.json',prepared)
         def forward(event):
             self._require_single_point(event)
@@ -334,7 +342,39 @@ class HarmonyBackend:
             spool_directory=self._capture_path.parent/'owned-raw',apps_response=native,
             help_response=help_response,authorized=True,allow_unverified_remote_stop=True)
 
+    def _collect_recording(self, session_id, serial, package, emit, stop):
+        from dataclasses import asdict
+        if not hasattr(self, '_capture_path'):
+            raise RuntimeError('采集原文目录未配置。')
+        generation = str(uuid.uuid4())
+        native = self.adapter.apps(serial, stop_event=stop, include_labels=False)
+        if stop.is_set():
+            raise RuntimeError('采集已取消，未启动设备命令。')
+        help_response = self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
+        scope = {'folder':self._capture_path.parent / ('preparation-'+generation)}
+        scope['folder'].mkdir(exist_ok=False)
+        self._save_process_evidence(scope,'app-processes.json',native)
+        self._save_process_evidence(scope,'help.json',asdict(help_response))
+        prepared = self.adapter.prepare_app_recording(native,session_id,serial,package,
+            help_response=help_response,connection_generation=generation,
+            **{'include_'+name:True for name in ('temperature','fps','network','gpu')
+               if getattr(self,'_include_'+name,False)})
+        self._save_process_evidence(scope,'prepared.json',prepared)
+        def forward(event):
+            self._require_single_point(event)
+            if event['event'] == 'session_info':
+                event=deepcopy(event)
+                event['payload'].update(public_capture_route='app_recording',
+                    public_capture_window=self.default_capture_window,public_notice=self.capture_notice,
+                    host_selection_evidence=native,app_help_evidence=asdict(help_response))
+            return emit(event)
+        return self.adapter.collect_app_recording(prepared,forward,stop,
+            spool_directory=self._capture_path.parent/'owned-raw',apps_response=native,
+            help_response=help_response,authorized=True)
+
     def collect(self, session_id, serial, package, emit, stop):
+        if getattr(self,'capture_profile','app_window') == 'app_recording':
+            return self._collect_recording(session_id, serial, package, emit, stop)
         if getattr(self,'capture_profile','app_window') == 'owned_n60':
             return self._collect_owned(session_id, serial, package, emit, stop)
         from perfcollectharmony.app_window import prepare_app_window, collect_app_window

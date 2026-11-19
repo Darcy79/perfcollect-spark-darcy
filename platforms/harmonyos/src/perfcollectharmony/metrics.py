@@ -5,6 +5,8 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 import re
 
+from .frame_jank import frame_jank_metrics
+
 
 # Local metric name -> (SmartPerf field, unit, scope).
 SCALAR_FIELDS: dict[str, tuple[str, str, str]] = {
@@ -49,17 +51,19 @@ SCALAR_FIELDS: dict[str, tuple[str, str, str]] = {
     "sys_mem_total_kb": ("memTotal", "kB", "device"),
     "sys_mem_free_kb": ("memFree", "kB", "device"),
     "sys_mem_available_kb": ("memAvailable", "kB", "device"),
-    "net_up_delta": ("networkUp", "unknown", "unknown"),
-    "net_down_delta": ("networkDown", "unknown", "unknown"),
+    "net_up_delta": ("networkUp", "bytes/s", "device"),
+    "net_down_delta": ("networkDown", "bytes/s", "device"),
     "therm_soc_c": ("soc_thermal", "C", "device"),
     "therm_shell_front_c": ("shell_front", "C", "device"),
     "therm_shell_frame_c": ("shell_frame", "C", "device"),
     "therm_shell_back_c": ("shell_back", "C", "device"),
     "therm_system_h_c": ("system_h", "C", "device"),
     "therm_npu_c": ("npu_thermal", "C", "device"),
-    "power_battery_pct": ("Battery", "%", "device"),
-    "gpu_load": ("gpu", "unknown", "device"),
-    "cluster0": ("cluster0", "unknown", "device"),
+    "therm_battery_c": ("Battery", "C", "device"),
+    "gpu_load": ("gpuLoad", "%", "device"),
+    "gpu_cur_freq": ("gpuFrequency", "Hz", "device"),
+    "therm_gpu_c": ("gpu", "C", "device"),
+    "therm_cluster0_c": ("cluster0", "C", "device"),
 }
 
 CORE_FIELD = re.compile(
@@ -135,7 +139,7 @@ def _child_unit(name: str) -> str:
 def map_round(
     fields: dict[str, str], *, round_index: int, package: str,
     source_version: str = "unknown", package_provided: bool = True,
-    source_version_reason: str | None = None,
+    source_version_reason: str | None = None, include_fps: bool = False,
 ) -> dict[str, object]:
     """Keep every raw field; mapped values also retain exact source text."""
     metrics: dict[str, dict[str, object]] = {
@@ -181,7 +185,12 @@ def map_round(
 
     for name, item in metrics.items():
         item['source_version_reason'] = (source_version_reason or 'not_observed') if source_version == 'unknown' else None
-        if name in ('fps', 'frame_intervals_ns', 'net_up_delta', 'net_down_delta'):
+        if name in ('gpu_load', 'gpu_cur_freq', 'therm_gpu_c', 'net_up_delta', 'net_down_delta',
+                    'frame_intervals_ns', 'therm_battery_c', 'therm_cluster0_c'):
+            item['semantic_source'] = 'huawei_smartperf_guidelines'
+        if name in ('net_up_delta', 'net_down_delta'):
+            item['statistic'] = 'native_rate'
+        if name in ('fps', 'frame_intervals_ns'):
             item['scope_status'] = 'unverified'
             item['scope_reason'] = 'package_selection_is_not_ownership_proof'
         if name.startswith('cpu_') and item['unit'] == '%':
@@ -190,6 +199,9 @@ def map_round(
         if name.startswith('therm_'):
             item['reliability'] = 'unverified'
             item['reliability_reason'] = 'independent_sensor_check_unavailable'
+
+    if include_fps:
+        metrics.update(frame_jank_metrics(intervals))
 
     def positive_int(raw: str | None) -> int | None:
         if raw and raw.isdecimal() and int(raw) > 0:

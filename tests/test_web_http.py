@@ -238,6 +238,7 @@ class TestWebHttp(unittest.TestCase):
         return result
 
     def test_sample_detail_reads_sidecar_and_handles_legacy(self):
+        from pathlib import Path
         name, path = self.make_timestamp_run("20261008_100000")
         endpoint = "/api/sample-detail?" + urlencode({"name": name})
         code, result = self.request_json("GET", endpoint)
@@ -249,6 +250,17 @@ class TestWebHttp(unittest.TestCase):
         code, result = self.request_json("GET", endpoint)
         self.assertTrue(result["available"])
         self.assertEqual(result["cpu"][0]["cpu_proc_pct"], 9)
+        # Compact and legacy report folders use the same history actions.
+        details = Path(path).parent / "_details"
+        details.mkdir()
+        nested = details / Path(path).with_suffix(".samples.jsonl").name
+        Path(path).with_suffix(".samples.jsonl").rename(nested)
+        _, result = self.request_json("GET", endpoint)
+        self.assertEqual(result["cpu"][0]["cpu_proc_pct"], 9)
+        code, _, body = self.request("GET", "/api/zip?" + urlencode({"name": name}))
+        self.assertEqual(code, 200)
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertIn(Path(path).parent.name + "/_details/" + nested.name, archive.namelist())
         for bad in ("../outside.jsonl", name[:-6] + ".samples.jsonl", "C:/outside.jsonl"):
             _, result = self.request_json("GET", "/api/sample-detail?" + urlencode({"name": bad}))
             self.assertIn("error", result)
@@ -435,6 +447,7 @@ class TestWebHttp(unittest.TestCase):
         self.assertNotEqual(code,200)
 
     def test_platform_capture_history_counts_reads_and_downloads(self):
+        from pathlib import Path
         from platform_cli import main
         fixture = os.path.join(os.path.dirname(__file__), "fixtures", "harmony_adapter_synthetic.jsonl")
         self.assertEqual(main(["--replay", fixture, "--output", self.tempdir.name]), 0)
@@ -443,6 +456,16 @@ class TestWebHttp(unittest.TestCase):
         run = runs[0]
         self.assertEqual((run["platform"], run["points"], run["format"]),
                          ("harmonyos", 2, "perfcollect-platform-v1"))
+        primary = Path(self.tempdir.name) / run["name"]
+        self.assertTrue(primary.with_suffix(".csv").is_file())
+        html = primary.with_suffix(".html")
+        self.assertTrue(html.is_file())
+        html.unlink()  # An older report may have only some of its exports.
+        with patch("web.open_report_folder") as opener:
+            code, _ = self.request_json("POST", "/api/open-folder?" + urlencode({"name": run["name"]}))
+        self.assertEqual(code, 200)
+        opener.assert_called_once_with(str(primary.parent.resolve()))
+        self.assertTrue(html.is_file())
         _, rows = self.request_json("GET", "/api/report?" + urlencode({"name": run["name"]}))
         self.assertEqual(len([r for r in rows if r.get("event") == "sample_batch"]), 1)
         code, renamed = self.rename_run(run["name"], "Harmony离线联调")
@@ -450,7 +473,10 @@ class TestWebHttp(unittest.TestCase):
         code, _, body = self.request("GET", "/api/zip?" + urlencode({"name": renamed["name"]}))
         self.assertEqual(code, 200)
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
-            self.assertEqual(len(archive.namelist()), 1)
+            prefix = renamed["name"].split("/", 1)[1].removesuffix(".jsonl")
+            self.assertEqual(set(archive.namelist()), {prefix + ext for ext in (".jsonl", ".csv", ".html")})
+            self.assertIn(b"sample_id,source_time", archive.read(prefix + ".csv"))
+            self.assertIn(b'id="report-data"', archive.read(prefix + ".html"))
         _, updated = self.request_json("GET", "/api/runs")
         self.assertEqual(updated[0]["platform"], "harmonyos")
 

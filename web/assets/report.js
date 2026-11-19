@@ -6,10 +6,7 @@
   if (window.PerfHistorySession) window.PerfHistorySession.then(function (session) {
     if (!session || !session.managed) return;
     var back = document.querySelector('#status-bar a[href="/"]');
-    if (back) {
-      back.removeAttribute('href'); back.textContent = '历史看板独立运行';
-      back.title = '需要采集时，请重新打开 PerfCollect 采集窗口。';
-    }
+    if (back) back.closest('#status-bar').remove();
   }).catch(function () {});
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
   var selected = null;
@@ -350,39 +347,8 @@
         // v47：设备信息分行分字段显示（原为扎堆一行）。全部用 createElement +
         // textContent 构建——设备字段来自真机（型号/芯片名），textContent 天然
         // 免疫 HTML 注入，无需转义；老数据无 device → deviceInfoLines 返回 []，不渲染。
-        var devLines = window.PerfCharts.deviceInfoLines(device, cores);
-        if (devLines.length) {
-          var box = document.createElement('div');
-          box.className = 'dev-info';
-          devLines.forEach(function (ln) {
-            var line = document.createElement('div');
-            line.className = 'dev-info-line';
-            var lab = document.createElement('span');
-            lab.className = 'dev-info-label';
-            lab.textContent = ln.label + '：';
-            var val = document.createElement('span');
-            val.className = 'dev-info-value';
-            val.textContent = ln.value;
-            line.appendChild(lab);
-            line.appendChild(val);
-            box.appendChild(line);
-          });
-          metaEl.appendChild(box);
-        }
-        var actions = document.createElement('div');
-        actions.className = 'report-detail-actions';
-        [['folder', '📂 打开所在文件夹'], ['zip', '⬇ 下载 ZIP']].forEach(function (item) {
-          var button = document.createElement('button');
-          button.type = 'button';
-          button.textContent = item[1];
-          button.title = item[0] === 'folder' ? '在本机文件管理器中打开报告目录'
-                                               : '下载该报告的全部产物';
-          button.onclick = function () {
-            window.PerfReportActions.run(item[0], name, toast);
-          };
-          actions.appendChild(button);
-        });
-        metaEl.appendChild(actions);
+        window.PerfCharts.appendDeviceInfo(metaEl,device,cores);
+        appendReportActions(metaEl, name);
         if (!charts.fps) {
           charts.fps = window.PerfCharts.makeChart('chart-fps', 'report');
           charts.frametime = window.PerfCharts.makeChart('chart-frametime', 'report');
@@ -502,6 +468,23 @@
       });
   }
 
+  function appendReportActions(container, name) {
+    var actions = document.createElement('div');
+    actions.className = 'report-detail-actions';
+    [['folder', '📂 打开所在文件夹'], ['zip', '⬇ 下载 ZIP']].forEach(function (item) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = item[1];
+      button.title = item[0] === 'folder' ? '在本机文件管理器中打开报告目录'
+                                           : '下载该报告的全部产物';
+      button.onclick = function () {
+        window.PerfReportActions.run(item[0], name, toast);
+      };
+      actions.appendChild(button);
+    });
+    container.appendChild(actions);
+  }
+
   // ============ v49（需求 C）：双报告对比（轻量版：两列 KPI + 差值着色） ============
   // 轻量版只做并排 KPI 对比 + Δ 方向着色，不做曲线同图叠加（完整版后续再说）。
   // 排序约定：按采集时间戳排序，较旧 = "上次"（左列），较新 = "本次"（右列）。
@@ -514,65 +497,27 @@
     var title = document.createElement('h2');
     var record=allRuns.find(function(r){return r.name===name;});
     title.textContent = (record && record.remark || name.split('/')[0]) + ' · ' + (platformLabels[rows[0].platform] || '平台信息未记录');
-    box.appendChild(title);
-    if(rows[0].evidence_status){
-      var evidenceNote=document.createElement('p');evidenceNote.textContent=rows[0].evidence_status.reason;box.appendChild(evidenceNote);
-      if(rows[0].evidence_status.verification_pending){
-        var verify=document.createElement('button');verify.textContent='校验原始证据';box.appendChild(verify);
-        verify.onclick=function(){verify.disabled=true;evidenceNote.textContent='正在校验原始证据，图表可继续查看…';
-          fetch('/api/report-evidence?name='+encodeURIComponent(name)).then(function(r){return r.json();}).then(function(status){
-            evidenceNote.textContent=status.reason||status.error||'校验未返回结果';verify.disabled=false;
-          }).catch(function(){evidenceNote.textContent='校验请求失败，请重试';verify.disabled=false;});};
-      }
-    }
-    var attributionNote = document.createElement('p');
-    attributionNote.className = 'platform-chart-note';
-    attributionNote.textContent = '整份报告汇总：次数累计、占比按有效时长加权；缩放只改变曲线范围。' + (samples.length ? ' 时钟：' + Array.from(new Set(samples.map(function(s){return s.source_timestamp.clock_domain;}))).join(' / ') : '');
-    box.appendChild(attributionNote);
-    if(samples.length){var target=samples[samples.length-1].target||{},targetLine=document.createElement('p');targetLine.textContent='后端报告目标：'+(target.app_id||'未提供')+ (rows[0].platform==='ios'?'':' · PID '+(target.process_id==null?'未提供':target.process_id))+'（进程/小程序归属以原始证据为准）';box.appendChild(targetLine);
-      var selected=(samples[samples.length-1].hosted_target||{}).user_selection;
-      if(selected){var selectionLine=document.createElement('p');selectionLine.textContent='用户选择进程：'+selected.process_name+ (rows[0].platform==='ios'?'':' · PID '+selected.pid)+'；小游戏归属未自动确认，FPS渲染目标需另行验证。';box.appendChild(selectionLine);}}
-    var probeInfo=rows.find(function(r){return r.event==='session_info' && r.payload && r.payload.public_notice;});if(probeInfo){var notice=document.createElement('p');notice.className='platform-chart-note';notice.textContent='采集模式：'+probeInfo.payload.public_notice;box.appendChild(notice);}
-    var hostedEvent = rows.find(function(r){return r.payload && r.payload.hosted_target;});
-    if (hostedEvent) {
-      var sceneLine = document.createElement('p');
-      sceneLine.textContent = '场景备注：' + (hostedEvent.payload.hosted_target.requested_scene_ref || '未填写') + '（用户声明；小程序归属未知）';
-      box.appendChild(sceneLine);
-    }
+    var header=document.createElement('div');header.className='report-meta platform-report-meta';
+    box.appendChild(header);header.appendChild(title);
+    var reportDetails=document.createElement('div');reportDetails.className='meta-secondary';
+    var secondsPerUnit={ns:1e-9,us:1e-6,ms:.001,s:1}[model.unit];
+    var duration=model.points.length>1&&secondsPerUnit?(model.points[model.points.length-1].time-model.points[0].time)*secondsPerUnit:0;
+    var reportTarget=samples.length?(samples[samples.length-1].target||{}).app_id:null;
+    reportDetails.textContent=(reportTarget?'被测 '+reportTarget+' · ':'')+'时长 '+fmtDuration(duration)+' · '+samples.length+' 点';
+    header.appendChild(reportDetails);
+    var reportPath=document.createElement('div');reportPath.className='meta-secondary';reportPath.textContent=name;header.appendChild(reportPath);
     var device = rows[0].device_info;
-    if (device && typeof device === 'object') {
-      var deviceLine = document.createElement('p');
-      deviceLine.textContent = window.PerfCharts.deviceInfoLines(device).filter(function(row){return row.label!=='网络';}).map(function(row){return row.label+'：'+row.value;}).join(' · ');
-      box.appendChild(deviceLine);
-      if(device.network_state){var networkBadge=document.createElement('span');window.PerfNetworkStatus.update(networkBadge,device.network_state,false);box.appendChild(networkBadge);}
-    }
-    var state = document.createElement('p');
-    state.className='report-session-state'+(end&&end.status==='failed'?' is-failure':'');
-    state.textContent = end ? ('采集状态：' + ({complete:'完成',failed:'失败',cancelled:'已取消'}[end.status] || end.status) + ' · ' + end.reason) : '不完整：未收到采集终态';
-    box.appendChild(state);
+    window.PerfCharts.appendDeviceInfo(header,device);
+    appendReportActions(header, name);
     if (!samples.length) {
       var emptyReason = document.createElement('p'); emptyReason.className = 'platform-chart-note';
-      emptyReason.textContent = '没有有效采集样本，无法绘图。' + (end && end.status === 'failed' ? '采集失败：' + ((end.failure || {}).reason || end.reason || '请展开原始诊断') : '请检查采集状态及原始诊断。');
+      emptyReason.textContent = '没有有效采集样本，无法绘图。' + (end && end.status === 'failed' ? '采集失败：' + ((end.failure || {}).reason || end.reason || '请查看原始证据 ZIP') : '请查看原始证据 ZIP。');
       box.appendChild(emptyReason);
     }
-    var audit=document.createElement('div');box.appendChild(audit);window.PerfPlatformSummary.render(audit,samples);
     var descriptors=model.descriptors,changed=model.changed,cardPoints=model.points;
     var cards=document.createElement('div');cards.className='platform-metric-grid';box.appendChild(cards);
-    var cardNote=document.createElement('p');cardNote.className='platform-chart-note';cardNote.textContent='折线连接相邻观测，缺数与明显时间间隙断开；范围未确认的指标不作应用归因。';box.appendChild(cardNote);
     if(samples.length)window.PerfPlatformCards.render(cards,descriptors,cardPoints,model.origin,model.unit,changed,true,name,rows[0].platform,true,model.networkObservations);
 
-    if(end){var offline=document.createElement('a');offline.href='/api/platform-html?name='+encodeURIComponent(name);offline.download='perfcollect-platform-report.html';offline.textContent='下载离线HTML报告';offline.style.display='block';offline.style.margin='12px 0';box.appendChild(offline);}
-    if(end){var csv=document.createElement('a');csv.href='/api/platform-csv?name='+encodeURIComponent(name);csv.download='perfcollect-platform-observations.csv';csv.textContent='下载原始指标CSV';csv.style.display='block';box.appendChild(csv);}
-    var download = document.createElement('a');
-    download.href = '/api/zip?name=' + encodeURIComponent(name); download.textContent = '下载报告原始证据 ZIP';
-    download.style.display = 'block'; download.style.margin = '12px 0'; box.appendChild(download);
-    var actions=document.createElement('div');actions.className='report-actions-row';
-    Array.from(box.children).filter(function(e){return e.tagName==='A';}).forEach(function(e){actions.appendChild(e);});
-    box.insertBefore(actions,title.nextSibling);
-    var context=document.createElement('details');context.className='report-context';
-    var contextTitle=document.createElement('summary');contextTitle.textContent='设备、来源与原始证据 · '+samples.length+' 个样本';context.appendChild(contextTitle);
-    Array.from(box.children).filter(function(e){return e!==title&&e!==actions&&e!==cards&&e!==state;}).forEach(function(e){context.appendChild(e);});
-    box.insertBefore(context,cards);
     if(rows[0].platform==='ios')return;
     var raw=document.createElement('details');raw.className='platform-raw';var rawTitle=document.createElement('summary');rawTitle.textContent='原始指标与诊断详情';raw.appendChild(rawTitle);box.appendChild(raw);
     var select = document.createElement('select'); select.className = 'filter-input'; select.style.maxWidth = '360px'; select.setAttribute('aria-label', '指标选择');
@@ -864,7 +809,9 @@
       if (body) body.style.setProperty('--snap-h', snapshot ? (bar.offsetHeight + 10) + 'px' : '0px');
       if (anchor) {
         var delta = anchor.getBoundingClientRect().top - before;
-        if (delta) window.scrollBy({top:delta, left:0, behavior:'instant'});
+        var scroller = window.matchMedia && window.matchMedia('(min-width:901px)').matches
+          ? document.querySelector('.report-main') : window;
+        if (delta) scroller.scrollBy({top:delta, left:0, behavior:'instant'});
       }
     });
   })();

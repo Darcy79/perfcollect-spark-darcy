@@ -12,6 +12,47 @@ from platform_cli import main
 FIXTURE = Path(__file__).parent / "fixtures" / "harmony_adapter_synthetic.jsonl"
 
 class TestPlatformCapture(unittest.TestCase):
+    def test_harmony_compressed_roundtrip_and_exports(self):
+        from platform_export import render_platform_csv, render_platform_html, export_model
+        from platform_capture import history_sample_count
+        for event in self.events:
+            self.receiver.emit(event)
+        rows = list(read_events(self.path))
+        self.assertEqual(rows[1:], self.events)
+        self.assertIn(b'compressed_event', self.path.read_bytes())
+        legacy = Path(self.temp.name) / 'legacy.jsonl'
+        legacy.write_text('\n'.join(json.dumps(row) for row in rows) + '\n', encoding='utf-8')
+        self.assertEqual(read_report_rows(legacy), read_report_rows(self.path))
+        self.assertEqual(render_platform_csv(rows), render_platform_csv(list(read_events(legacy))))
+        self.assertEqual(export_model(rows), export_model(list(read_events(legacy))))
+        self.assertEqual(render_platform_html(rows), render_platform_html(list(read_events(legacy))))
+        self.assertEqual(history_sample_count(self.path, self.receiver.session_id), self.receiver.count)
+
+    def test_compressed_record_corruption_and_expansion_bounds(self):
+        from platform_capture import storage_record, restore_record, encoded
+        event = {'event':'sample_batch','payload':{'text':'x'*10000}}
+        record = json.loads(storage_record(event, encoded(event)))
+        self.assertEqual(restore_record(record, MAX_BYTES, True), event)
+        for replacement in ({'size':1}, {'size':MAX_BYTES+1}, {'data':'!invalid'},
+                            {'data':record['data'][:-4]}, {'encoding':'unknown'}):
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                restore_record(dict(record, **replacement), MAX_BYTES, True)
+        with self.assertRaises(ValueError):
+            restore_record(record, MAX_BYTES, False)
+
+    def test_compressed_truncated_tail_preserves_prefix(self):
+        for event in self.events:
+            self.receiver.emit(event)
+        lines = self.path.read_bytes().splitlines(keepends=True)
+        index = next(i for i,line in enumerate(lines) if b'compressed_event' in line)
+        broken = Path(self.temp.name) / 'broken.jsonl'
+        broken.write_bytes(b''.join(lines[:index]) + lines[index][:-5])
+        reader = read_events(broken)
+        for expected in list(read_events(self.path))[:index]:
+            self.assertEqual(next(reader), expected)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            next(reader)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.events = list(read_events(FIXTURE))

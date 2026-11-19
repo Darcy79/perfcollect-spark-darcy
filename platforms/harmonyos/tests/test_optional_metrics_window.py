@@ -20,14 +20,14 @@ from test_native_stream_capture import prepared,NativeProducer,PACKAGE
 
 OPTIONS=('include_temperature','include_fps','include_network','include_gpu')
 FIELDS={'fps':'59','fpsJitters':'16666666;;33333333','refreshrate':'120','networkUp':'210',
-    'networkDown':'918','gpu':'32.5','gpuPss':'250','memAvailable':'3000','memFree':'100',
+    'networkDown':'918','gpu':'41','gpuLoad':'32.5','gpuFrequency':'279000000','gpuPss':'250','memAvailable':'3000','memFree':'100',
     'memTotal':'16000','TotalcpuUsage':'38.5','cpu0Usage':'50','cpu0Frequency':'749000'}
 
 
 class OptionalMetricsWindowTests(unittest.TestCase):
     def setUp(self):
         self.adapter=HarmonyAdapter.bounded('synthetic-no-hdc');self.apps,self.help=prepared()
-        self.help=replace(self.help,stdout=self.help.stdout+'-PKG package\n-f frames\n-t sensors\n-net network\n-g gpu\n')
+        self.help=replace(self.help,stdout=self.help.stdout+'-f frames\n-t sensors\n-net network\n-g gpu\n')
         self.request=self.adapter.prepare_app_window(self.apps,'options','PHONE',PACKAGE,
             connection_generation='g1',rounds=5,**dict.fromkeys(OPTIONS,True))
 
@@ -56,17 +56,18 @@ class OptionalMetricsWindowTests(unittest.TestCase):
             flags=dict(zip(OPTIONS,bits));cmd=build_pid_stream_command(123,5,package=PACKAGE,**flags)
             commands.add(cmd)
             for flag,enabled in zip(('-t','-f','-net','-g'),bits):self.assertEqual(enabled,flag in cmd.split())
-            self.assertEqual(bits[1],'-PKG' in cmd.split())
+            self.assertNotIn('-PKG',cmd.split())
         self.assertEqual(16,len(commands))
         self.assertEqual('SP_daemon -N 5 -PID 123 -c -r',build_pid_stream_command(123,5))
-        for bad in (None,'com.example.app;id','bad name'):
+        self.assertEqual('SP_daemon -N 5 -PID 123 -c -r -f',build_pid_stream_command(123,5,include_fps=True))
+        for bad in ('com.example.app;id','bad name'):
             with self.assertRaises(ValueError):build_pid_stream_command(123,5,include_fps=True,package=bad)
         for option in OPTIONS:
             with self.assertRaises(ValueError):build_pid_stream_command(123,5,**{option:1})
 
     def test_each_requested_help_flag_required_before_launch(self):
         runner=Mock()
-        for flag in ('-PKG','-f','-t','-net','-g'):
+        for flag in ('-f','-t','-net','-g'):
             help_response=replace(self.help,stdout='\n'.join(line for line in self.help.stdout.splitlines()
                 if not line.startswith(flag+' ')))
             with self.assertRaises(ValueError):
@@ -87,22 +88,27 @@ class OptionalMetricsWindowTests(unittest.TestCase):
 
     def test_all_reported_fields_keep_scopes_units_and_same_round_delivery(self):
         result=self.collect();self.assertEqual(('complete',5),(result.status,result.sample_count))
-        self.assertEqual(f'SP_daemon -N 5 -PID 123 -c -r -PKG {PACKAGE} -f -t -net -g',self.command)
+        self.assertEqual('SP_daemon -N 5 -PID 123 -c -r -f -t -net -g',self.command)
         m=self.samples()[0]['metrics']
         for key,value,unit,scope in (('cpu_total_pct',38.5,'%','device'),('sys_mem_available_kb',3000,'kB','device'),
                 ('sys_mem_total_kb',16000,'kB','device'),('sys_mem_free_kb',100,'kB','device'),
                 ('mem_gpu_kb',250,'kB','process'),('cpu_0_usage_pct',50,'%','device'),
-                ('fps',59,'fps','unknown'),('gpu_load',32.5,'unknown','device'),
-                ('net_up_delta',210,'unknown','unknown'),('net_down_delta',918,'unknown','unknown')):
+                ('fps',59,'fps','unknown'),('gpu_load',32.5,'%','device'),
+                ('gpu_cur_freq',279000000,'Hz','device'),('therm_gpu_c',41,'C','device'),
+                ('net_up_delta',210,'bytes/s','device'),('net_down_delta',918,'bytes/s','device')):
             self.assertEqual((value,unit,scope),tuple(m[key][f] for f in ('value','unit','scope')))
             self.assertEqual('unverified',m[key]['semantic_status'])
         self.assertEqual([16666666,33333333],m['frame_intervals_ns']['value'])
         self.assertEqual('unknown',m['frame_intervals_ns']['scope'])
+        self.assertEqual('native_rate',m['net_up_delta']['statistic'])
+        for key in ('jank.sp_frame_intervals','jank.sp_frame_intervals_big'):
+            self.assertEqual((0,'count','unknown','window_count',['sum']),
+                tuple(m[key][field] for field in ('value','unit','scope','statistic'))+(m[key]['view']['summary'],))
         self.assertEqual('unverified',self.events[0]['payload']['optional_metric_request']['combination_validation'])
 
     def test_missing_na_invalid_optional_metrics_do_not_zero_or_drop_cpu_pss(self):
-        for fields,reason in (({},'missing_field'),(dict.fromkeys(('fps','fpsJitters','networkUp','gpu'),'NA'),'unknown_na'),
-                (dict.fromkeys(('fps','fpsJitters','networkUp','gpu'),'NaN'),'invalid_value')):
+        for fields,reason in (({},'missing_field'),(dict.fromkeys(('fps','fpsJitters','networkUp','gpuLoad'),'NA'),'unknown_na'),
+                (dict.fromkeys(('fps','fpsJitters','networkUp','gpuLoad'),'NaN'),'invalid_value')):
             self.assertEqual('complete',self.collect(self.producer(fields=fields)).status)
             m=self.samples()[0]['metrics']
             for key in ('fps','frame_intervals_ns','net_up_delta','gpu_load','sys_mem_available_kb','mem_gpu_kb'):
@@ -111,9 +117,10 @@ class OptionalMetricsWindowTests(unittest.TestCase):
             self.assertEqual(12.5,m['cpu_process_pct']['value']);self.assertEqual(100000,m['mem_pss_kb']['value'])
 
     def test_real_zero_stays_zero_separate_gpu_memory_and_load(self):
-        self.collect(self.producer(fields={'gpu':'0','gpuPss':'250','networkUp':'0','fps':'0'}))
+        self.collect(self.producer(fields={'gpu':'42','gpuLoad':'0','gpuPss':'250','networkUp':'0','fps':'0'}))
         m=self.samples()[0]['metrics']
         self.assertEqual((0,250),(m['gpu_load']['value'],m['mem_gpu_kb']['value']))
+        self.assertEqual(42,m['therm_gpu_c']['value'])
         self.assertEqual(0,m['net_up_delta']['value']);self.assertIsNone(m['net_up_delta']['reason_code'])
 
     def test_stop_timeout_target_failure_keep_acknowledged_optional_values(self):

@@ -895,16 +895,51 @@
         var value=network[key];
         if(typeof value==='string' && value.trim() && value.length<=64 && !networkParts.includes(value.trim())) networkParts.push(value.trim());
       });
+      if(!networkParts.length && network.state)networkParts.push(window.PerfNetworkStatus.normalize(network).label);
       if(networkParts.length)lines.push({label:'网络',value:networkParts.join(' · ')});
     }
     // ③ 分辨率行
     if (device.screen_resolution) lines.push({ label: '分辨率', value: device.screen_resolution });
-    if(Number.isFinite(device.ram_total_bytes)&&device.ram_total_bytes>0)
-      lines.push({label:'运行内存',value:(device.ram_total_bytes/1073741824).toFixed(1)+' GiB'});
-    else if(Number.isFinite(device.ram_nominal_gb)&&device.ram_nominal_gb>0)
-      lines.push({label:'运行内存',value:device.ram_nominal_gb+' GB（型号标称）'});
-    else if(Object.prototype.hasOwnProperty.call(device,'ram_total_bytes'))lines.push({label:'运行内存',value:'未获取'});
+    // Device specifications use nominal capacity; kernel totals stay in metrics.
+    if(Number.isFinite(device.ram_nominal_gb)&&device.ram_nominal_gb>0)
+      lines.push({label:'运行内存',value:device.ram_nominal_gb+'G'});
+    else if(Object.prototype.hasOwnProperty.call(device,'ram_total_bytes'))lines.push({label:'运行内存',value:'标称容量未确认'});
     return lines;
+  }
+
+  function showConnection(root, value, disconnected) {
+    var raw = String(value || '未记录');
+    var kind = /^(usb|USB 有线|有线USB)$/i.test(raw) ? 'usb' :
+      /^(wifi|wi-fi|wireless|network|无线ADB|Wi-Fi 无线)$/i.test(raw) ? 'wifi' : '';
+    var text = kind === 'usb' ? 'USB' : kind === 'wifi' ? 'Wi-Fi' : raw;
+    root.replaceChildren();
+    if (kind) {
+      var ns = 'http://www.w3.org/2000/svg';
+      var icon = document.createElementNS(ns, 'svg');
+      var use = document.createElementNS(ns, 'use');
+      use.setAttribute('href', '#icon-' + kind);
+      icon.setAttribute('class', 'transport-glyph');
+      icon.setAttribute('aria-hidden', 'true');
+      icon.appendChild(use);
+      root.appendChild(icon);
+    }
+    root.append(document.createTextNode(text + (disconnected ? '（已断开）' : '')));
+  }
+
+  function appendDeviceInfo(parent, device, cores) {
+    var rows=deviceInfoLines(device,cores);
+    if(!rows.length)return null;
+    var box=document.createElement('div');box.className='dev-info';
+    rows.forEach(function(row){
+      var line=document.createElement('div');line.className='dev-info-line';
+      var label=document.createElement('span');label.className='dev-info-label';label.textContent=row.label+'：';
+      var value=document.createElement('span');value.className='dev-info-value';value.textContent=row.value;
+      if(row.label==='设备')value.textContent=device.market_name || device.model_code || device.model;
+      if(row.label==='连接')showConnection(value,row.value);
+      if(row.label==='网络' && window.PerfNetworkStatus.normalize(device.network_state).kind!=='unknown')window.PerfNetworkStatus.update(value,device.network_state,false);
+      line.appendChild(label);line.appendChild(value);box.appendChild(line);
+    });
+    parent.appendChild(box);return box;
   }
 
   // 一行版（index.html 状态栏 / 老调用兼容）：基于 deviceInfoLines 重组，不重复逻辑。
@@ -1148,7 +1183,7 @@
         if (s.missingLabel) items.push({name:s.name||'',value:null,color:s.color||'#aaa',missingLabel:s.missingLabel});
         return;
       }
-      items.push({ name: s.name || '', value: value, color: s.color || (s.lineStyle && s.lineStyle.color) || '#aaa' });
+      items.push({ name: s.name || '', value: value, valueFormatter:s.valueFormatter, color: s.color || (s.lineStyle && s.lineStyle.color) || '#aaa' });
     });
     items.sort(function (a, b) { return b.value - a.value; });
     var html = '<div>' + _tooltipEscape(axisLabel) + '</div>';
@@ -1156,7 +1191,7 @@
       html += '<div style="display:flex;align-items:center;gap:7px;min-width:150px">' +
         '<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' +
         _tooltipEscape(item.color) + '"></span><span style="flex:1">' +
-        _tooltipEscape(item.name) + '</span><b>' + (item.value===null?_tooltipEscape(item.missingLabel):item.value.toFixed(2)) + '</b></div>';
+        _tooltipEscape(item.name) + '</span><b>' + (item.value===null?_tooltipEscape(item.missingLabel):_tooltipEscape(item.valueFormatter?item.valueFormatter(item.value):item.value.toFixed(2))) + '</b></div>';
     });
     return html;
   }
@@ -1351,6 +1386,9 @@
           },
         },
       };
+      // Category coordinates change separately from the series. The glow must
+      // be repainted against this new axis, including when switching reports.
+      if (c.__perfGlowBound) c.__perfGlowRevision++;
       c.setOption(xo);
     });
   }
@@ -2366,6 +2404,8 @@
     metricIsFresh: metricIsFresh, // v79：重复 latest 快照不重复进入统计
     setCores: setCores,       // 注入核数（实时看板 /api/status；历史报告 meta 行）
     prepareRows: prepareRows, // 清洗 event 行 + 抽取核数/设备信息（历史报告/导出 HTML 用）
+    showConnection: showConnection,
+    appendDeviceInfo: appendDeviceInfo,
     deviceInfoLines: deviceInfoLines,   // 设备信息 → 结构化行数组（历史看板分行渲染）
     formatDeviceInfo: formatDeviceInfo, // 设备信息 → 一行小字（状态栏；基于 deviceInfoLines）
     setPinData: setPinData,
@@ -2551,6 +2591,8 @@
     mem_gpu_kb:'进程 GPU 内存',mem_graphic_kb:'进程图形内存',
     mem_native_heap_kb:'Native 堆 PSS',mem_arkts_heap_kb:'ArkTS 堆 PSS',
     mem_swap_pss_kb:'Swap PSS',mem_swap_kb:'Swap',
+    mem_heap_size_kb:'堆容量',mem_heap_alloc_kb:'堆已分配',mem_heap_free_kb:'堆空闲',
+    gpu_cur_freq:'GPU 频率',therm_gpu_c:'GPU 温度',therm_battery_c:'电池温度',therm_cluster0_c:'CPU 温度（Cluster0）',
     net_down_delta:'网络接收增量', net_up_delta:'网络发送增量',
     'network.process_rx_bytes':'进程网络累计接收', 'network.process_tx_bytes':'进程网络累计发送',
     'temperature.battery_c':'电池温度', therm_soc_c:'SoC 温度', therm_shell_back_c:'机身背面温度',
@@ -2616,7 +2658,8 @@
     if(key.indexOf('gpu.')===0&&m&&m.unit==='%'&&m.statistic==='source_utilization_percent')
       return {'gpu.device_utilization':'GPU设备利用率（整机）','gpu.renderer_utilization':'GPU Renderer（整机引擎）','gpu.tiler_utilization':'GPU Tiler（整机引擎）'}[key]||key;
     if(key==='fps'&&m&&m.scope==='display')return String(m.source||'').includes('CoreAnimationFramesPerSecond')?'CoreAnimation FPS（参考）':'FPS（全屏）';
-    if(key==='fps'&&m&&m.scope==='unknown')return 'FPS（范围未确认）';
+    if(key==='fps'&&m&&m.scope==='unknown')return 'FPS';
+    if(m&&m.statistic==='native_rate'&&m.unit==='bytes/s')return key==='net_down_delta'?'网络下行':'网络上行';
     if(m&&m.statistic==='counter_rate')return key==='network.process_rx_bytes'?'下行':'上行';
     return titles[key]||key;
   }
@@ -2649,17 +2692,23 @@
     ['系统内存', ['sys_mem_available_kb','sys_mem_free_kb','sys_mem_total_kb'], ['#81c784','#4fc3f7','#b39ddb']],
     ['图形内存', ['mem_gpu_kb','mem_graphic_kb'], ['#ce93d8','#80deea']],
     ['堆内存', ['mem_native_heap_kb','mem_arkts_heap_kb'], ['#ffab40','#80cbc4']],
+    ['堆分配', ['mem_heap_size_kb','mem_heap_alloc_kb','mem_heap_free_kb'], ['#b39ddb','#ffab40','#80cbc4']],
     ['交换内存', ['mem_swap_pss_kb','mem_swap_kb'], ['#f48fb1','#b39ddb']],
     ['进程网络累计字节（非速率）', ['network.process_rx_bytes','network.process_tx_bytes'], ['#4dd0e1','#f06292']],
     ['网络流量', ['net_down_delta','net_up_delta'], ['#4dd0e1','#f06292']],
-    ['温度', ['therm_soc_c','therm_shell_back_c','therm_shell_front_c','temperature.battery_c'], ['#ff7043','#aed581','#4fc3f7','#ffab40']],
-    ['其他温度传感器', ['therm_shell_frame_c','therm_system_h_c','therm_npu_c'], ['#ffab40','#80cbc4','#b39ddb']],
+    ['温度', ['therm_soc_c','therm_shell_back_c','therm_shell_front_c','therm_battery_c','temperature.battery_c'], ['#ff7043','#aed581','#4fc3f7','#ffab40','#ffab40']],
+    ['其他温度传感器', ['therm_shell_frame_c','therm_system_h_c','therm_npu_c','therm_gpu_c','therm_cluster0_c'], ['#ffab40','#80cbc4','#b39ddb','#ef9a9a','#90caf9']],
+    ['GPU 频率', ['gpu_cur_freq'], ['#80cbc4']],
     ['GPU 负载', ['gpu_load','gpu.device_utilization','gpu.renderer_utilization','gpu.tiler_utilization'], ['#b39ddb','#80cbc4','#ffab40','#f48fb1']]
   ];
   function finite(v) { return typeof v==='number' && isFinite(v); }
-  function displayUnit(m) { return m.unit==='ratio' ? '%' : m.unit==='c' ? '°C' : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 'bytes' : m.unit==='KiB' || m.unit==='bytes' ? 'MiB' : m.unit; }
-  function factor(m) { return m.unit==='ratio' ? .01 : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 1 : m.unit==='KiB' ? 1024 : m.unit==='bytes' ? 1048576 : 1; }
+  function smartPerfMemory(m) { return m.unit==='kB' && String(m.source||'').indexOf('SP_daemon.')===0; }
+  function displayUnit(m) { return m.unit==='Hz'&&m.source==='SP_daemon.gpuFrequency' ? 'MHz' : m.unit==='bytes/s'&&m.statistic==='native_rate' ? 'KB/s' : smartPerfMemory(m) ? 'MB' : m.unit==='ratio' ? '%' : (m.unit==='c'||m.unit==='C') ? '°C' : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 'bytes' : m.unit==='KiB' || m.unit==='bytes' ? 'MiB' : m.unit; }
+  function factor(m) { return m.unit==='Hz'&&m.source==='SP_daemon.gpuFrequency' ? 1000000 : m.unit==='bytes/s'&&m.statistic==='native_rate' ? 1024 : smartPerfMemory(m) ? 1024 : m.unit==='ratio' ? .01 : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 1 : m.unit==='KiB' ? 1024 : m.unit==='bytes' ? 1048576 : 1; }
   function fmt(v) { return finite(v) ? Number(v.toFixed(2)).toLocaleString() : '—'; }
+  function systemMemory(m) { return smartPerfMemory(m)&&/^SP_daemon\.mem(Total|Free|Available)$/.test(m.source); }
+  function memoryText(mb) { return finite(mb) ? fmt(mb>=1024?mb/1024:mb)+' '+(mb>=1024?'GB':'MB') : '—'; }
+  function displayText(v,m) { var value=finite(v)?v/factor(m):null;return systemMemory(m)?memoryText(value):fmt(value)+(finite(value)?' '+displayUnit(m):''); }
   function summaryItems(descriptors,points,changed) {
     var cache={},items=[];changed=changed||[];
     function stats(key) {
@@ -2689,7 +2738,7 @@
       add(key,'min',label+' · 最低观测');
 
     });
-    var fpsScope=descriptors.fps&&descriptors.fps.scope, fpsSuffix=fpsScope==='display'?(String(descriptors.fps.source||'').includes('CoreAnimationFramesPerSecond')?'（CoreAnimation参考）':'（全屏）'):fpsScope==='unknown'?'（范围未确认）':'';
+    var fpsScope=descriptors.fps&&descriptors.fps.scope, fpsSuffix=fpsScope==='display'?(String(descriptors.fps.source||'').includes('CoreAnimationFramesPerSecond')?'（CoreAnimation参考）':'（全屏）'):'';
     add('fps','mean','平均帧率'+fpsSuffix,true);
     add('fps','min',fpsScope==='display'?'最低帧率（全屏观测）':'最低帧率（观测）'+fpsSuffix);add('fps','p95',fpsScope==='display'?'P95 帧率（全屏观测）':'P95 帧率（观测）'+fpsSuffix);
     if(cpu)add(cpu,'mean',cpu==='cpu.process_percent_of_core'?'平均进程CPU（单核100%）':'平均进程CPU',true);
@@ -2738,10 +2787,15 @@
       objectKeys(descriptors).slice(0,1).forEach(function(k){add(k);});
       if(!objectKeys(descriptors).length)add('fps');
     }
+    ['jank.sp_frame_intervals','jank.sp_frame_intervals_big'].forEach(function(k){add(k);});
     add(descriptors['cpu.process_percent_of_core']?'cpu.process_percent_of_core':'cpu_process_pct','进程 CPU');
     add('cpu_total_pct','系统 CPU');
     add(descriptors['memory.phys_footprint_bytes']?'memory.phys_footprint_bytes':descriptors.mem_pss_kb?'mem_pss_kb':'memory.resident_bytes');
     add('network.process_rx_bytes','网络接收');
+    add('gpu_load','GPU');
+    var thermal=['therm_shell_front_c','therm_shell_back_c','therm_soc_c'].find(function(k){return descriptors[k]&&finite(descriptors[k].value);});
+    if(thermal)add(thermal);
+    ['net_down_delta','net_up_delta'].forEach(function(k){if(descriptors[k]&&descriptors[k].statistic==='native_rate')add(k);});
     if(!result.length)return summaryItems(descriptors,points,changed);
     return result;
   }
@@ -2770,10 +2824,9 @@
       },
       onRename:function(item,text){saveLabel(state,{action:'rename',id:item.id,text:text});}
     });
+    // Labels belong only to the timeline; clear any previously merged chart bands.
     state.cards.forEach(function(c){if(!c.chart||!c.drawable.length)return;
-      c.chart.setOption({series:[{id:c.drawable[0].key,markArea:{silent:true,label:{show:false},data:(state.annotations||[]).map(function(a){
-        return [{xAxis:a.start_ms/1000,itemStyle:{color:a.color,opacity:.10}},{xAxis:(a.end_ms==null?(rows.length?rows[rows.length-1].t_ms:0):a.end_ms)/1000}];
-      })}}]});
+      c.chart.setOption({series:c.drawable.map(function(item){return {id:item.key,markArea:{data:[]}};})});
     });
   }
   function saveLabel(state,params) {
@@ -2804,7 +2857,7 @@
     var groups=[];
     if(point)state.cards.forEach(function(c){if(c.card.hidden)return;
       groups.push({name:c.title,text:c.drawable.map(function(item){var m=state.descriptors[item.key],v=point.values[item.key];
-        return metricName(item.key,m,state.descriptors)+' '+(point.observation_mode==='metric_update'&&!Object.prototype.hasOwnProperty.call(point.values,item.key)?'本事件未采样':fmt(finite(v)?v/factor(m):null)+(finite(v)?' '+displayUnit(m):''));}).join(' · ')});});
+        return metricName(item.key,m,state.descriptors)+' '+(point.observation_mode==='metric_update'&&!Object.prototype.hasOwnProperty.call(point.values,item.key)?'本事件未采样':displayText(v,m));}).join(' · ')});});
     state.snapshot.className='pin-snapshot platform-pin-snapshot'+(point?' show':'');
     state.snapshot.hidden=!point;
     state.snapshot.innerHTML=window.PerfCharts.pinSnapshotHtml(point?{t:fmt((point.time-state.origin)/state.scale)+' '+state.timeLabel,groups:groups}:null);
@@ -2932,11 +2985,12 @@
           '<b>P95</b>：逐采样窗口的 FPS 第 95 百分位，历史点不随后续数据变化。当前输入没有窗内帧分布或原生 P95，显示“—”；不以平均 FPS 或全程百分位代替。<br>'+
           '<b>系统图形事件 Jank / BigJank</b>：间隔同时超过前三间隔均值的 2 倍与 83.33ms 计 Jank；进一步超过 3 倍与 125ms 计 BigJank。均为严格大于，BigJank 已包含在 Jank 中。<br>'+
           '<b>Stutter</b>：Jank 间隔时长占观测间隔总时长的比例；图表显示百分比，原始导出保留 0～1 比例。无有效间隔时显示缺测，不显示 0。<br>':
-          '<b>FPS</b>：使用采集端提供的原始帧率，范围以该指标的采集口径为准。<br>'+
-          '<b>P95</b>：当前保留数据（历史报告为全程）中有效 FPS 观测值的第 95 百分位，不代表逐帧耗时。<br>')+
+          '<b>FPS</b>：使用采集端提供的原始帧率。鸿蒙来自 SmartPerf 的 fps 字段；当前尚未完成具体渲染层归属验证，不能据此保证只统计目标 App 或实际上屏帧。<br>'+ 
+          '<b>P95</b>：当前保留数据（历史报告为全程）中有效 FPS 观测值的第 95 百分位，不代表逐帧耗时，也不是每个采样窗口的 P95；切到低帧后仍可能保持高值。该线仅作整段统计参考。<br>')+
         '<b>CPU</b>：进程 CPU 以单核 100% 计；进程占整机为核数归一化占用，整机 CPU 为全设备占用。<br>'+
         '<b>内存</b>：物理占用、驻留内存与 PSS 是不同指标，按各自名称区分，不混合统计。<br>'+
         '<b>网络</b>：速率按图中单位显示，累计量不当作速率；进程与整机范围按指标区分。<br>'+
+        (platform==='harmonyos'?'<b>鸿蒙内存</b>：SmartPerf 原始 kB ÷ 1024 显示为 MB，堆内存分别展示，原始导出保留源值与单位。<br><b>鸿蒙 Jank / BigJank</b>：当前有效帧间隔 ≥100ms 计 Jank，≥300ms 同时计 BigJank；与 Android/iOS 算法不同。缺失或无效间隔不计为零。<br><b>鸿蒙网络 / GPU / 温度</b>：整机来源；网络原生 bytes/s ÷ 1024 显示为 KB/s，不重复差分；GPU 频率 Hz ÷ 1000000 显示为 MHz。系统内存读数达到1024 MB显示为GB。Cluster0 是官方 CPU 温度字段；持续为0°C时不能视为有效温度。GPU 温度与 GPU 负载分开展示。<br>':'')+
         '<b>顶部读数</b>：实时 FPS、CPU、内存为当前观测；Jank/BigJank 为本次会话累计次数，Stutter 为本次有效观测的时长加权占比。新卡顿窗口到达时短暂高亮，累计值不归零。BigJank 已包含在 Jank 中；缺测不补零。刷新和重连保留累计，新会话重新计数。历史概览统计整份报告，缩放只改变曲线范围。<br>'+
         '<b>曲线断开 / —</b>：对应时刻没有有效观测，不补零、不插值。';
       var plotRoot=node('div','platform-chart-stack',null,root);
@@ -2987,6 +3041,8 @@
         }
         var values=points.map(function(p){var v=p.values[item.key];return finite(v)?v/factor(m):null;});
         var statsText=window.PerfCharts.metricStatsText(values,' '+displayUnit(m),1);
+        if(item.key==='therm_cluster0_c'&&values.filter(finite).length&&values.filter(finite).every(function(v){return v===0;}))statsText='源持续返回 0°C · 有效性未确认';
+        if(systemMemory(m)){var st=window.PerfCharts.valueStats(values);statsText='平均 '+memoryText(st.mean)+' · 最低 '+memoryText(st.min)+' · 最高 '+memoryText(st.max);}
         if(platform==='ios'&&m.unit==='fps')statsText=statsText.split(' · P95')[0];
         return metricName(item.key,m,descriptors)+' '+statsText;}).join('  /  ');
       c.value.title='统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
@@ -3002,9 +3058,9 @@
       window.PerfCharts.renderMetric(c.chart, {
         zoom: history,
         xAxis: {type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1},
-        yAxis: {type:'value',name:c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10}},
+        yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10,formatter:c.title==='系统内存'?memoryText:undefined}},
         series: drawable.flatMap(function(item){var m=descriptors[item.key];var line={
-          id:item.key,name:metricName(item.key,m,descriptors),
+          id:item.key,name:metricName(item.key,m,descriptors),valueFormatter:systemMemory(m)?memoryText:undefined,
           showSymbol:points.filter(function(p){return finite(p.values[item.key]);}).length===1,symbolSize:6,
           color:item.color,
           data:data(points,item.key,origin,unit).map(function(row){return [row[0],finite(row[1])?row[1]/factor(m):null];})
@@ -3016,8 +3072,8 @@
             data:line.data.map(function(row){return [row[0],null];})}];
           var valid=line.data.filter(function(row){return finite(row[1]);});
           var percentile=window.PerfCharts.valueStats(valid.map(function(row){return row[1];})).p95;
-          return [line,{id:item.key+'-p95',name:'P95',color:'#ffab40',lineStyle:{type:'solid'},showSymbol:valid.length===1,
-            data:[valid[0],valid[valid.length-1]].map(function(row){return [row[0],percentile];})}];
+          return [line,{id:item.key+'-p95',name:'整段 P95',color:'#ffab40',lineStyle:{type:'solid'},showSymbol:valid.length===1,
+            data:line.data.map(function(row){return [row[0],finite(row[1])?percentile:null];})}];
         })
       }, {replaceMerge:['series']});
       c.chart.resize();
@@ -3030,7 +3086,7 @@
   }
   if(window.addEventListener)window.addEventListener('resize',function(){owners.forEach(function(state){drawWave(state);setPin(state,state.pinTime);drawLabels(state);});});
   if(window.addEventListener)window.addEventListener('keydown',function(e){if(e.key==='Escape')owners.forEach(function(s){if(s.pinTime!==null)setPin(s,null);});});
-  window.PerfPlatformCards={metricView:metricView,viewGroups:viewGroups,labelRows:labelRows,iosChartData:iosChartData,keys:keys,requestKeys:requestKeys,render:render,dispose:dispose,data:data,summaryItems:summaryItems,overviewItems:overviewItems,metricName:metricName};
+  window.PerfPlatformCards={displayText:displayText,displayUnit:displayUnit,factor:factor,metricView:metricView,viewGroups:viewGroups,labelRows:labelRows,iosChartData:iosChartData,keys:keys,requestKeys:requestKeys,render:render,dispose:dispose,data:data,summaryItems:summaryItems,overviewItems:overviewItems,metricName:metricName};
 })();
 // One projection for historical rows and embedded offline samples. Legacy
 // auxiliary envelopes are handled here, never by individual report pages.
@@ -3080,14 +3136,15 @@
   }
   function state(s) {
     var continuous=s.platform_capture_route==='ios_continuous';
+    var manualApp=s.platform_capture_route==='app_recording';
     var ios=s.platform_capture_route==='ios_stream'||s.platform_capture_route==='ios_graphics'||s.platform_capture_route==='ios_combined'||s.platform_capture_route==='ios_network'||s.platform_capture_route==='ios_app_frames'||continuous;
     var owned=s.platform_capture_route==='controlled_app_owned_n60';
-    var app=s.platform_capture_route==='ordinary_app_window'||ios||owned;
+    var app=s.platform_capture_route==='ordinary_app_window'||ios||owned||manualApp;
     if(s.platform_capture_route!=='finite_stream_probe'&&!app)return null;
     var count=s.platform_samples||0;
     var plan=s.platform_capture_window||{}, total=app?(plan.rounds||(ios?3:30)):5;
     var timed=plan.mode==='duration';
-    var title=continuous?'多指标连续采集':timed?'受控连续采集':owned?'受控采集':app?'应用短测':'5轮验证', progress=count+'/'+total;
+    var title=continuous||manualApp?'多指标连续采集':timed?'受控连续采集':owned?'受控采集':app?'应用短测':'5轮验证', progress=count+'/'+total;
     if(plan.mode==='manual'){
       var saved='已保存 '+count+' 个样本';
       if(s.platform_failure_reason)return title+'失败 · '+saved+' · '+s.platform_failure_reason;

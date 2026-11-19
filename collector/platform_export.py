@@ -4,7 +4,48 @@ from pathlib import Path
 import re
 import csv
 import io
+import os
+import tempfile
 from metric_registry import event_samples
+
+
+def ensure_report_exports(report):
+    """Publish missing sibling exports for a finished batch report, including older captures."""
+    from platform_capture import FORMAT, MAX_BYTES, read_report_rows
+    report = Path(report)
+    missing = [(report.with_suffix(ext), render) for ext, render in
+               (('.csv', render_platform_csv), ('.html', render_platform_html))
+               if not report.with_suffix(ext).is_file()]
+    if not missing:
+        return
+    with report.open('rb') as stream:
+        first = stream.readline(MAX_BYTES + 2)
+    if len(first) > MAX_BYTES + 1 or not first.strip():
+        return
+    meta = json.loads(first)
+    if not isinstance(meta, dict) or meta.get('format') != FORMAT:
+        return
+    # Offline charts and CSV are derived from normalized observations. The ZIP
+    # export independently verifies the raw evidence before including it.
+    rows = read_report_rows(report, verify_evidence=False)
+    if not rows or rows[-1].get('event') != 'session_end':
+        return
+    for dest, render in missing:
+        with tempfile.NamedTemporaryFile(dir=report.parent, delete=False, suffix='.tmp') as tmp:
+            temporary = Path(tmp.name)
+        try:
+            temporary.write_bytes(render(rows).encode('utf-8'))
+            try:
+                # Both operations publish a complete file and refuse to overwrite an existing export.
+                if os.name == 'nt':
+                    os.rename(temporary, dest)
+                else:
+                    os.link(temporary, dest)
+            except FileExistsError:
+                if not dest.is_file():
+                    raise
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def render_platform_csv(rows):

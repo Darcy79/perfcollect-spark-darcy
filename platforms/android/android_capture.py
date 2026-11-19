@@ -23,6 +23,7 @@ from capture_session import CaptureSession
 from capture_outcome import CaptureOutcome
 from console_output import format_sample_status
 from event_sink import JsonlEventSink
+from capture_storage import DETAILS_DIRECTORY, report_detail_path
 from capture_output_scope import CaptureOutputScope
 from android_report_outputs import export_android_outputs as finalize_capture_outputs
 from runtime_config import load_config, persist_runtime_target
@@ -337,6 +338,11 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
     if _cancel_before_capture():
         return
 
+    if ui:
+        # 确认目标后不再排队解析应用名，避免与正式准备/采样争抢ADB。
+        # 已在途的名称查询结束后才会检查取消；这里不等待，也不强杀查询。
+        ui.abort_label_resolve()
+
     # 确认后的目标交给Android准备边界；保留原提示时机及固定PID语义。
     def show_resolved(resolver, pid):
         if chosen_pid:
@@ -390,14 +396,14 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
             "schema_version": 3,
             "platform": paths.platform,
             "sampling": sampling_info,
-            "sample_recording": {"schema_version": 1, "suffix": ".samples.jsonl"},
+            "sample_recording": {"schema_version": 1, "directory": DETAILS_DIRECTORY, "suffix": ".samples.jsonl"},
             "fps_window_mode": "preserved",
             "metric_freshness_mode": "sampled_at",
             "cores": cores,
             "proc_name": target_context.state().proc_name or package,
             "device": device_info,
         }, flush=True)
-        samples_file = out_file[:-len(".jsonl")] + ".samples.jsonl"
+        samples_file = report_detail_path(out_file, ".samples.jsonl", create_directory=True)
         sample_recording = SampleRecording(samples_file, sampling_info=sampling_info).start()
         outputs.own(sample_recording.writer.close)
         target_context.set_record_sink(sample_recording.record)
@@ -406,8 +412,8 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
         print(f"[*] 开始采集（间隔 {args.interval}s，{'Ctrl+C 停止' if not args.duration else f'{args.duration}s'}）")
         print(f"[*] 数据目录: {run_dir}")
 
-        events_file = os.path.join(run_dir, f"perfcollect_{run_id}.events.jsonl")
-        diagnostic_file = os.path.join(run_dir, f"perfcollect_{run_id}.crash.log")
+        events_file = report_detail_path(out_file, ".events.jsonl")
+        diagnostic_file = report_detail_path(out_file, ".crash.log")
         # 公共主流程拥有路径和sink；Android只接收事件投递接口，不创建报告文件。
         events_sink = JsonlEventSink(events_file, diagnostic_file)
         close_events = outputs.own(events_sink.close)

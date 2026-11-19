@@ -213,9 +213,11 @@ class PlatformWorkspaceTests(unittest.TestCase):
             return original_take()
         original_take = self.web.take_start_request
         self.web.take_start_request = choose
-        with patch('platform_workspace.BatchReceiver', return_value=receiver) as factory:
+        with patch('platform_workspace.BatchReceiver', return_value=receiver) as factory, \
+                patch('platform_export.ensure_report_exports') as export:
             result = run_platform_capture(self.web, 'FAKE-HARMONY', self.backend,
                                           platform='ios', policy=policy)
+        export.assert_called_once_with(factory.call_args.args[0])
         self.assertEqual(result.status, 'complete')
         self.assertEqual(factory.call_args.args[2], 'ios')
         self.assertEqual(self.backend.collect.call_args.args[2], 'fixture:application')

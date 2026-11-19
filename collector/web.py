@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
 from workspace_targets import DirectApplicationTargets
-from capture_storage import report_partition
+from capture_storage import DETAILS_DIRECTORY, DETAIL_SUFFIXES, report_detail_path, report_partition
 from timeline_annotations import AnnotationStore
 from run_lock import is_run_active
 from report_view import enhance_served_report
@@ -66,6 +66,7 @@ def _is_report_sidecar(name):
     return (normalized.endswith(('.events.jsonl','.samples.jsonl','.native.jsonl'))
             or normalized.endswith('/owned-raw/segments.jsonl')
             or '/ios-fps-native/' in '/' + normalized
+            or '/' + DETAILS_DIRECTORY + '/' in '/' + normalized
             or '/ios-continuous/' in '/' + normalized
             or '/_preparation/' in '/' + normalized)
 
@@ -73,7 +74,8 @@ def _is_report_sidecar(name):
 def open_report_folder(folder):
     """只将已校验的绝对目录路径交给系统文件管理器。"""
     if os.name == "nt":
-        os.startfile(folder)
+        from windows_report_folder import open_in_foreground
+        open_in_foreground(folder)
     else:
         command = "open" if sys.platform == "darwin" else "xdg-open"
         subprocess.run([command, folder], check=True, timeout=10)
@@ -1013,7 +1015,7 @@ class WebServer:
                     for root, directories, names in os.walk(base):
                         # Native segmented archives are sidecars, not reports;
                         # avoid walking thousands of raw files every history poll.
-                        directories[:]=[name for name in directories if name not in ('ios-fps-native','ios-continuous','_preparation')]
+                        directories[:]=[name for name in directories if name not in ('ios-fps-native','ios-continuous','_preparation',DETAILS_DIRECTORY)]
                         for fn in names:
                             # *.events.jsonl 是 logcat 事件旁车文件，不是独立
                             # 性能报告；列出它会让用户看到伪造的“2 个采样点”记录。
@@ -1128,12 +1130,12 @@ class WebServer:
                 if (not name or not name.endswith(".jsonl")
                         or _is_report_sidecar(name)):
                     return []
-                base = os.path.realpath(server.output_dir)
-                fp = os.path.realpath(os.path.join(base, name.replace(".jsonl", ".events.jsonl")))
-                if not fp.startswith(base + os.sep):
+                code, report = self._report_path(name)
+                if code != 200:
                     return []
                 events = []
                 try:
+                    fp = report_detail_path(report, ".events.jsonl")
                     with open(fp, encoding="utf-8") as f:
                         for line in f:
                             line = line.strip()
@@ -1154,10 +1156,13 @@ class WebServer:
                 code, report = self._report_path(name)
                 if code != 200 or not os.path.isfile(report):
                     return {"error": "report unavailable or invalid path"}
-                code, sample = self._report_path(name[:-6] + ".samples.jsonl")
-                if code == 404:
+                try:
+                    sample = report_detail_path(report, ".samples.jsonl")
+                except ValueError:
+                    return {"error": "invalid sample path"}
+                if not os.path.exists(sample):
                     return {"available": False}
-                if code != 200 or not os.path.isfile(sample):
+                if not os.path.isfile(sample):
                     return {"error": "invalid sample path"}
                 return load_diagnostics(report, sample)
 
@@ -1190,6 +1195,17 @@ class WebServer:
                     return
                 try:
                     open_report_folder(folder)
+                    primary = Path(path).with_suffix('.jsonl') if Path(path).suffix in ('.jsonl', '.html') else None
+                    run_id = report_run_id(name)
+                    active = run_id and is_run_active(server.output_dir, run_id, report_partition(name))
+                    if (not active and primary and primary.is_file() and primary.resolve() == primary
+                            and not _is_report_sidecar(name)):
+                        from platform_export import ensure_report_exports
+                        try:
+                            ensure_report_exports(primary)
+                        except (OSError, ValueError) as exc:
+                            self._send(500, json.dumps({"ok": False, "error": f"目录已打开，报告导出失败：{exc}"}, ensure_ascii=False))
+                            return
                 except (OSError, subprocess.SubprocessError) as exc:
                     self._send(500, json.dumps(
                         {"ok": False, "error": f"无法打开报告目录: {exc}"}, ensure_ascii=False))
@@ -1233,12 +1249,24 @@ class WebServer:
                         with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED,
                                              allowZip64=True) as archive:
                             for suffix in _REPORT_ARTIFACT_SUFFIXES:
-                                candidate = os.path.join(folder, stem + suffix)
+                                if suffix in DETAIL_SUFFIXES:
+                                    try:
+                                        candidate = report_detail_path(primary, suffix)
+                                    except ValueError:
+                                        continue
+                                else:
+                                    candidate = os.path.join(folder, stem + suffix)
                                 if (os.path.islink(candidate) or not os.path.isfile(candidate)
                                         or os.path.realpath(candidate) != candidate):
                                     continue
                                 archive.write(candidate, arcname=archive_dir + "/" +
-                                              os.path.basename(candidate))
+                                              Path(candidate).relative_to(folder).as_posix())
+                            if any(row.get('event') == 'session_end' for row in report_rows):
+                                from platform_export import render_platform_csv, render_platform_html
+                                for suffix, render in (('.html', render_platform_html), ('.csv', render_platform_csv)):
+                                    member = archive_dir + '/' + stem + suffix
+                                    if member not in archive.namelist():
+                                        archive.writestr(member, render(report_rows))
                             for candidate in stream_artifacts:
                                 if candidate.name != Path(primary).with_suffix('.evidence.json').name:
                                     archive.write(candidate, arcname=archive_dir+'/'+candidate.relative_to(Path(folder).resolve()).as_posix())

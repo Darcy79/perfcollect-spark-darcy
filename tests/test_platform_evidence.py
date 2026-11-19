@@ -23,6 +23,7 @@ class StreamArchiveTests(unittest.TestCase):
         self.save()
 
     def save(self):
+        manifest_path(self.report).parent.mkdir(exist_ok=True)
         manifest_path(self.report).write_text(json.dumps(self.manifest),encoding='utf-8')
 
     def tearDown(self):
@@ -75,6 +76,11 @@ class OwnedArchiveTests(unittest.TestCase):
 
     def test_portable_three_files_and_changed_reference(self):
         import shutil
+        from platform_evidence import requires_archive
+        for mode in ('controlled_app_owned_n60','app_recording'):
+            self.rows[1]['payload']['capture_mode']=mode
+            self.assertTrue(requires_archive(self.rows))
+            self.assertEqual(len(archive_files(self.report,self.rows)),3)
         self.assertEqual(len(archive_files(self.report,self.rows)),3)
         moved=Path(self.temp.name)/'history'
         shutil.copytree(self.report.parent/'owned-raw',moved/'owned-raw')

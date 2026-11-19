@@ -1,5 +1,6 @@
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,9 +12,27 @@ except importlib.metadata.PackageNotFoundError: AVAILABLE=False
 
 @unittest.skipUnless(AVAILABLE,"Pinned SDK unavailable")
 class ActualReaderFairnessTests(unittest.TestCase):
+    def test_coreprofile_serial_reader_drains_burst_and_bounds_stalled_consumer(self):
+        burst=self.fixture("frame_burst")
+        self.assertTrue(burst["ordered_exact"])
+        self.assertEqual(burst["code"],"complete")
+        resumed=self.fixture("frame_pause")
+        self.assertTrue(resumed["ordered_exact"])
+        waits=resumed["dtx"]["frame_channel_backpressure"]
+        self.assertGreater(waits["waits"],0)
+        self.assertEqual(waits["waits"],waits["completed"])
+        blocked=self.fixture("frame_stalled")
+        self.assertEqual(blocked["code"],"budget_exceeded")
+        self.assertEqual(blocked["dtx"]["budget_rejection"]["limit"],8)
+        self.assertEqual(blocked["dtx"]["budget_rejection"]["wait_cap_s"],1.0)
+        cancelled=self.fixture("frame_cancel")
+        self.assertEqual(cancelled["code"],"cancelled")
+        self.assertIsNone(cancelled["dtx"]["budget_error"])
+
     def fixture(self,mode):
         child=subprocess.run([sys.executable,"-B",str(ROOT/"tests/dtx_fairness_worker.py"),mode],
-                             cwd=ROOT,capture_output=True,text=True,encoding="utf-8",timeout=30)
+                             cwd=ROOT,capture_output=True,text=True,encoding="utf-8",timeout=30,
+                             env={**os.environ,"PYTHONIOENCODING":"utf-8"})
         self.assertEqual(child.returncode,0,child.stderr[:8000])
         result=json.loads(child.stdout)
         self.assertFalse(result["device_commands"])

@@ -327,6 +327,11 @@ class TestMainAndroidRuntimeCleanup(unittest.TestCase):
                 adb=Mock(serial="USB"), info={"label":"USB", "network_note":None}, close=Mock())
             preparation.prepare_target.return_value = SimpleNamespace(resolver=resolver, pid=42,
                 collectors={key:Mock() for key in ("fps","cpu","mem","net","therm")})
+            if callback_ui is not None:
+                def prepare_after_label_abort(*args, **kwargs):
+                    callback_ui.abort_label_resolve.assert_called_once_with()
+                    return preparation.prepare_target.return_value
+                preparation.prepare_target.side_effect = prepare_after_label_abort
             preparation.probe_device.return_value = SimpleNamespace(cores=8, device_info={})
             date.now.return_value.strftime.return_value = "20261014_190000"
             if failure or ui_failure or output_failure:
@@ -351,9 +356,9 @@ class TestMainAndroidRuntimeCleanup(unittest.TestCase):
         self.assertFalse(is_run_active(folder, "20261014_190000", platform="android"))
         self.assertFalse(writers[0]._thread.is_alive())
         if output_failure == 'meta':
-            self.assertFalse(list(Path(folder).glob('android/*/*.samples.jsonl')))
+            self.assertFalse(list(Path(folder).glob('android/*/_details/*.samples.jsonl')))
             return trace, None, monitor, monitor_factory, scheduler_factory, finalize
-        sidecar = next(Path(folder).glob("android/*/*.samples.jsonl"))
+        sidecar = next(Path(folder).glob("android/*/_details/*.samples.jsonl"))
         rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["event"], "capture_end")
         return trace, runtimes[0], monitor, monitor_factory, scheduler_factory, finalize

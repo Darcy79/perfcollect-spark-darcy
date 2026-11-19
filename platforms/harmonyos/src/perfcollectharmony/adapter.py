@@ -31,7 +31,8 @@ def _metric(item, key):
     reasons = [item.get(field) for field in ('source_version_reason','scope_reason',
                'normalization_reason','reliability_reason') if item.get(field)]
     return {**deepcopy(item), 'key':key, 'display_name':key,
-            'statistic':'raw_reported_value','window':{'value':None,'unit':None,'reason':'source_window_unconfirmed'},
+            'statistic':item.get('statistic','raw_reported_value'),
+            'window':item.get('window',{'value':None,'unit':None,'reason':'source_window_unconfirmed'}),
             'availability':'supported' if value is not None else 'unknown',
             'availability_reason':'observed_this_batch_only' if value is not None else item.get('reason_code') or 'not_observed',
             'semantic_status':'unverified','reason':reasons or ['no_independent_accuracy_or_ownership_confirmation'],
@@ -319,6 +320,14 @@ class HarmonyAdapter:
     def plan_manual_recording(self, request, limits=None):
         from .recording_lifecycle import manual_recording_plan
         return manual_recording_plan(request,limits)
+
+    def prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs):
+        from .app_recording import prepare_app_recording
+        return prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs)
+
+    def collect_app_recording(self, preparation, emit, stop_event=None, **kwargs):
+        from .app_recording import collect_app_recording
+        return collect_app_recording(self, preparation, emit, stop_event, **kwargs)
 
     def prepare_app_owned(self, apps_response, session_id, connect_key, package, **kwargs):
         from .app_owned import prepare_app_owned

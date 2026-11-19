@@ -106,7 +106,7 @@ def replay_one(modules, directory, definition):
     if optional:
         from dataclasses import replace
         help_response = replace(help_response, stdout=help_response.stdout +
-                                '-PKG package\n-f fps\n-t temperature\n-net network\n-g gpu\n')
+                                '-f fps\n-t temperature\n-net network\n-g gpu\n')
     with patch('perfcollectharmony.hdc.find_hdc', return_value='synthetic-never-executed'):
         backend = backend_module.HarmonyBackend(capture_profile=profile,
             include_fps=optional, include_temperature=optional, include_network=optional, include_gpu=optional)
@@ -148,7 +148,7 @@ def replay_one(modules, directory, definition):
     def window_transport(argv, timeout_s, budget, **kwargs):
         expected = f'SP_daemon -N {expected_rounds} -PID 123 -c -r'
         if optional:
-            expected += ' -PKG org.example.probe -f -t -net -g'
+            expected += ' -f -t -net -g'
         assert argv[-1] == expected and budget == 2*1024*1024
         assert timeout_s == (25 if optional else 45)
         calls.append(argv[-1])

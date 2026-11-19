@@ -130,5 +130,5 @@ class BatchProfileCaptureTests(unittest.TestCase):
         self.assertFalse(catalog['android_numeric_equivalence'])
         self.assertTrue(all(not group['ownership_proven'] for group in catalog['groups'].values()))
         catalog['groups']['network']['mapped_units'].append('made-up')
-        self.assertEqual(['unknown'], metric_assurance_catalog()['groups']['network']['mapped_units'])
+        self.assertEqual(['bytes/s'], metric_assurance_catalog()['groups']['network']['mapped_units'])
         self.assertFalse(HarmonyAdapter(object()).describe()['metric_assurance']['android_numeric_equivalence'])

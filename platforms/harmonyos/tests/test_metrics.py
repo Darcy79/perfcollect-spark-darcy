@@ -27,7 +27,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(345, row["metrics"]["mem_ttf_kb"]["value"])
         self.assertEqual("345", row["metrics"]["mem_ttf_kb"]["raw"])
         self.assertEqual("not_applicable", row["metrics"]["child_pss"]["reason_code"])
-        self.assertEqual("unknown", row["metrics"]["net_up_delta"]["unit"])
+        self.assertEqual("bytes/s", row["metrics"]["net_up_delta"]["unit"])
 
     def test_na_reasons_and_missing_fields(self):
         fields = {"fps": "NA", "fpsJitters": "NA", "childPss": "NA", "networkUp": "NA"}
@@ -59,11 +59,21 @@ class MetricsTests(unittest.TestCase):
         self.assertIsNone(result["cpu_per_core"][1]["idle_pct"])
         self.assertEqual("unknown_na", metrics["cpu_2_idle_pct"]["reason_code"])
         self.assertEqual("unknown", metrics["cpu_0_cur_freq"]["unit"])
-        self.assertEqual("unknown", metrics["net_down_delta"]["unit"])
+        self.assertEqual("bytes/s", metrics["net_down_delta"]["unit"])
         self.assertEqual("C", metrics["therm_soc_c"]["unit"])
         self.assertEqual("60.000000", metrics["therm_soc_c"]["raw"])
         self.assertEqual("SP_daemon.fps", metrics["fps"]["source"])
         self.assertEqual("unknown", metrics["fps"]["source_version"])
+
+    def test_battery_and_cluster_are_temperatures_with_na_preserved(self):
+        for raw, value, reason in (('32', 32, None), ('NA', None, 'unknown_na')):
+            m = map_round({'Battery': raw, 'cluster0': raw}, round_index=0,
+                          package='org.example.test')['metrics']
+            for key, field in (('therm_battery_c', 'Battery'), ('therm_cluster0_c', 'cluster0')):
+                self.assertEqual((value, reason, 'C', 'device', 'SP_daemon.' + field),
+                                 tuple(m[key][k] for k in ('value','reason_code','unit','scope','source')))
+            self.assertNotIn('power_battery_pct', m)
+            self.assertNotIn('cluster0', m)
 
     def test_unmapped_na_is_retained(self):
         result = map_round({"newField": "NA"}, round_index=0, package="com.example.app")

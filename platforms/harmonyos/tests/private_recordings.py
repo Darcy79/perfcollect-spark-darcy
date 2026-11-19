@@ -37,3 +37,35 @@ def fixture_pid_text(template):
     for role in ('host','worker_a','worker_b','other'):
         template = template.replace('<'+role+'>', str(fixture_pid(role)))
     return template
+
+
+def assert_updated_smartperf_mapping(test, historical, current):
+    """Keep the original fixture intact and check only the explicit migration."""
+    new_fields = {
+        'gpu_load': ('gpuLoad', '%'),
+        'gpu_cur_freq': ('gpuFrequency', 'Hz'),
+        'therm_gpu_c': ('gpu', 'C'),
+        'therm_battery_c': ('Battery', 'C'),
+        'therm_cluster0_c': ('cluster0', 'C'),
+        'net_up_delta': ('networkUp', 'bytes/s'),
+        'net_down_delta': ('networkDown', 'bytes/s'),
+    }
+    changed = new_fields.keys() | {'frame_intervals_ns', 'power_battery_pct', 'cluster0'}
+    before = historical['metrics']
+    actual = current['metrics']
+    test.assertEqual({k: v for k, v in before.items() if k not in changed},
+                     {k: v for k, v in actual.items() if k not in changed})
+    test.assertNotIn('power_battery_pct', actual)
+    test.assertNotIn('cluster0', actual)
+    source = historical['raw_fields']
+    for key, (field, unit) in new_fields.items():
+        metric = actual[key]
+        text = source.get(field)
+        value = (float(text) if text is not None and text != 'NA' else None)
+        test.assertEqual((value, text, 'SP_daemon.' + field, unit, 'device', 'unknown'),
+                         tuple(metric[k] for k in ('value', 'raw', 'source', 'unit', 'scope', 'source_version')))
+        test.assertEqual('huawei_smartperf_guidelines', metric['semantic_source'])
+        if key in ('net_up_delta', 'net_down_delta'):
+            test.assertEqual('native_rate', metric['statistic'])
+    test.assertEqual({**before['frame_intervals_ns'], 'semantic_source': 'huawei_smartperf_guidelines'},
+                     actual['frame_intervals_ns'])

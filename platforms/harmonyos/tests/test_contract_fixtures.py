@@ -34,7 +34,7 @@ class ContractFixtureTests(unittest.TestCase):
             self.assertTrue(all(e['execution'] == case['execution'] for e in events))
 
     def test_real_values_match_independent_existing_golden(self):
-        from private_recordings import local_recording
+        from private_recordings import local_recording, assert_updated_smartperf_mapping
         local_recording('real_adapter_last2_expected.json')
         local_recording('real_sp_daemon_last2.txt')
         self.files = fixture_files(include_private=True)
@@ -44,9 +44,9 @@ class ContractFixtureTests(unittest.TestCase):
         self.assertEqual((ROOT / 'tests/fixtures/real_sp_daemon_last2.txt').read_bytes(), self.files['real/source.txt'])
         batch = next(e['payload'] for e in self.events('last2') if e['event'] == 'sample_batch')
         self.assertEqual([1790211570447, 1790211571445], [s['source_timestamp']['value'] for s in batch['samples']])
-        self.assertEqual([193, 193], self.manifest['real_expectations']['metric_counts'])
+        self.assertEqual([195, 195], self.manifest['real_expectations']['metric_counts'])
         for sample, expected in zip(batch['samples'], golden['samples']):
-            self.assertEqual(expected['metrics'], sample['metrics'])
+            assert_updated_smartperf_mapping(self,expected,sample)
             self.assertEqual(expected['raw_fields'], sample['native']['raw_fields'])
         self.assertEqual(7, len(self.events('last2')))
         self.assertIsNone(self.manifest['source']['original_transport_returncode'])

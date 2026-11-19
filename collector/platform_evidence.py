@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 
+from capture_storage import report_detail_path
+
 
 def manifest_path(report):
-    return Path(report).with_suffix('.evidence.json')
+    return Path(report_detail_path(report, '.evidence.json'))
 
 
 def publish_archive(report, session_id, references, summary, incomplete=False):
@@ -22,6 +24,7 @@ def publish_archive(report, session_id, references, summary, incomplete=False):
                     'error':type(exc).__name__+': '+str(exc)[:1024]}
         incomplete = True
     target = manifest_path(report)
+    target.parent.mkdir(parents=True, exist_ok=True)
     temp = target.with_suffix('.tmp')
     with temp.open('x', encoding='utf-8') as stream:
         json.dump(manifest, stream, ensure_ascii=False, allow_nan=False)
@@ -37,7 +40,7 @@ def requires_archive(rows):
     if not rows:
         return False
     return rows[0].get('event_capacity_profile') in ('continuous_metrics_v1','ios_app_frames_receive_25s','ios_app_frames_180s','sdk_standard_paced_stream','sdk_graphics_controlled','sdk_sysmon_graphics_combined_30s','sdk_sysmon_graphics_network_15s','sdk_sysmon_graphics_network_30s') or any(
-        r.get('event') == 'session_info' and r.get('payload', {}).get('capture_mode') == 'controlled_app_owned_n60'
+        r.get('event') == 'session_info' and r.get('payload', {}).get('capture_mode') in ('controlled_app_owned_n60','app_recording')
         for r in rows)
 
 
@@ -171,6 +174,9 @@ def evidence_status(report, rows):
         if rows[0].get('platform') == 'harmonyos':
             terminal=next((r['payload'] for r in reversed(rows) if r.get('event')=='session_end'),{})
             if terminal.get('spool_archive',{}).get('raw_complete') is not True:
+                if (terminal.get('capture_mode') == 'app_recording' and terminal.get('reason') == 'user_stop'
+                        and terminal.get('status') == 'cancelled' and terminal.get('remote_cleanup') == 'owned_exit_observed'):
+                    return {'complete':False,'files_verified':True,'reason':'手动停止已确认；原始文件与已确认点校验通过，停止边界后的未完成数据不计入样本'}
                 return {'complete':False,'files_verified':True,'reason':'原始文件校验通过；原始流不完整，保留已确认前缀'}
         return {'complete':True, 'reason':'原始证据校验通过'}
     except (OSError,ValueError,KeyError,TypeError) as exc:

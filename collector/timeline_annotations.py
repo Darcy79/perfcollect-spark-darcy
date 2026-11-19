@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 
+from capture_storage import report_detail_path
+
 
 MAX_ANNOTATIONS = 200
 MAX_TEXT_LENGTH = 120
@@ -38,7 +40,7 @@ class AnnotationStore:
 
     @staticmethod
     def sidecar_path(report_path):
-        return os.path.splitext(report_path)[0] + ".annotations.json"
+        return report_detail_path(report_path, ".annotations.json")
 
     @staticmethod
     def load_path(path):
@@ -192,6 +194,7 @@ class AnnotationStore:
 
     @staticmethod
     def _write(path, items):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as stream:
