@@ -1,7 +1,7 @@
 """Pinned SDK calls, executed only inside the isolated worker.
 
 No SDK import or device I/O at module import. Fake SDKs exercise the same call path.
-Only USB discovery, existing pairing validation and read-only app Lookup are used.
+Workspace preparation can confirm device network state once on paired USB before app Lookup.
 """
 import asyncio
 import importlib.metadata
@@ -127,6 +127,35 @@ async def _workspace_catalog(client, sdk):
     return {"apps_error": error} if error is not None else {"app_catalog": catalog}
 
 
+def _wifi_unassociated(network):
+    if network.get('cleanup') == 'unconfirmed':
+        return False
+    value = network['value']
+    association = network.get('wifi_association_indicators', {}).get('association_status')
+    return value == 'wifi_not_associated' or (
+        value == 'wifi_link_inactive' and association == 'wifi_not_associated')
+
+
+async def _confirm_workspace_cellular(client, diagnostics, wifi):
+    if not _wifi_unassociated(wifi):
+        return wifi
+    from .device_network import prepare_network
+    from .network_state_sidecar import CELLULAR_BASIS, CELLULAR_SOURCE, _probe_cellular
+    try:
+        unsettled = []
+        outcome, _ = await _probe_cellular(client, None, unsettled, prioritize=True)
+        if outcome != 'cellular_observed' or unsettled:
+            return wifi
+        checked = await prepare_network(client, diagnostics)
+    except Exception:
+        return wifi
+    if not _wifi_unassociated(checked):
+        return wifi
+    return {**checked, 'value': 'cellular', 'source': CELLULAR_SOURCE, 'semantics': CELLULAR_BASIS,
+            'availability': 'supported', 'reason': None,
+            'observed_at': {'value': time.perf_counter_ns(), 'unit': 'ns', 'clock_domain': 'host.perf_counter'}}
+
+
 async def perform_operation(request, sdk):
     """One SDK context per operation. All open resources close even on Lookup failure."""
     operation = request.get("operation")
@@ -171,6 +200,7 @@ async def perform_operation(request, sdk):
         mux_device = getattr(getattr(client, "service", None), "mux_device", None)
         if getattr(mux_device, "connection_type", None) != connection_type:
             raise TransportError("device_unavailable", "Observed transport differs from explicitly selected USB/Network route")
+        connection_confirmed = time.perf_counter_ns()
         values = client.all_values
         if not isinstance(values, dict):
             raise TransportError("protocol_error", "Lockdown device values are not a mapping")
@@ -181,7 +211,16 @@ async def perform_operation(request, sdk):
             ram=await prepare_ram(client,sdk.diagnostics)
             device['ram_total_bytes']=ram['value']
             device['fields']['ram_total_bytes']=ram
-            network=await prepare_network(client,sdk.diagnostics)
+            if connection_type == "Network":
+                network = {'value': 'wifi', 'source': 'pymobiledevice3.usbmux.connection_type',
+                           'scope': 'device', 'availability': 'supported', 'reason': None,
+                           'semantics': 'paired_usbmux_network_transport',
+                           'observed_at': {'value': connection_confirmed, 'unit': 'ns',
+                                           'clock_domain': 'host.perf_counter'}}
+            else:
+                network = await prepare_network(client, sdk.diagnostics)
+                if operation == "prepare_workspace":
+                    network = await _confirm_workspace_cellular(client, sdk.diagnostics, network)
             device['network_status']=network['value']
             device['fields']['network_status']=network
             await prepare_screen(client, device)

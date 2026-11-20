@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from .activity_stages import StageTimings
 
 from .continuous_codec import packed,RECORD_BYTES
-from .continuous_contract import PROJECTION_REF_ENCODING
+from .continuous_contract import COREPROFILE_FRAME_SOURCE,PROJECTION_REF_ENCODING
 
 SOURCES=('app_frames','sysmon','network','graphics')
 DERIVED={'app_frames':'frame-windows.jsonl','sysmon':'process-observations.jsonl',
@@ -304,15 +304,25 @@ class DeliveryArchive:
         self.cursors=[ProjectionCursor(archive.sources[source]) for source in SOURCES];self.round_robin=0
         self.ACKs_by_source={s:0 for s in SOURCES};self.latencies=StageTimings();self.first_ACK_perf_ns=None
         self.reference_delivery=archive.config.get('delivery_encoding')==PROJECTION_REF_ENCODING
+        self.prioritize_frames=(self.reference_delivery and archive.config.get('schema_version')==2
+                                and archive.config.get('frame_source')==COREPROFILE_FRAME_SOURCE)
+        self.last_was_frame=False
     def _open(self):
         self.archive.budget.segment();self.segment+=1
         if self.segment>999999:raise ValueError('Delivery segment width')
         directory=self.archive.root/'delivery'/f'{self.segment:06d}';directory.mkdir(parents=True,exist_ok=False)
         self.files={name:ConfirmedFile(directory/name,self.archive.budget) for name in ('points.jsonl','acknowledgements.jsonl')}
         self.segment_points=self.segment_bytes=0;self.started=time.perf_counter_ns()
+    def _candidate_order(self):
+        order=tuple((self.round_robin+shift)%len(SOURCES) for shift in range(len(SOURCES)))
+        if not self.prioritize_frames:return order
+        frame=SOURCES.index('app_frames')
+        others=tuple(index for index in order if index!=frame)
+        return (*others,frame) if self.last_was_frame else (frame,*others)
+
     def deliver_next(self):
-        for shift in range(4):
-            index=(self.round_robin+shift)%4;cursor=self.cursors[index];candidate=cursor.next()
+        for index in self._candidate_order():
+            cursor=self.cursors[index];candidate=cursor.next()
             if candidate is None:continue
             if cursor.source.source=='network' and self.ACKs_by_source['sysmon']==0:continue
             item,end=candidate;seq=self.count;reference=item['evidence_refs']['projection']
@@ -334,7 +344,9 @@ class DeliveryArchive:
                 seq=seq,start=self.pending_observed)
             if self.first_ACK_perf_ns is None:self.first_ACK_perf_ns=ack_time
             self.files['acknowledgements.jsonl'].append(packed({'seq':seq,'ack_observed_host_perf_ns':time.perf_counter_ns()}))
-            self.ACKs+=1;self.ACKs_by_source[point['source']]+=1;self.pending_observed=None;cursor.commit(end);self.round_robin=(index+1)%4
+            self.ACKs+=1;self.ACKs_by_source[point['source']]+=1;self.pending_observed=None;cursor.commit(end)
+            self.last_was_frame=point['source']=='app_frames'
+            if not self.prioritize_frames or not self.last_was_frame:self.round_robin=(index+1)%len(SOURCES)
             return envelope
         return None
     def seal(self):

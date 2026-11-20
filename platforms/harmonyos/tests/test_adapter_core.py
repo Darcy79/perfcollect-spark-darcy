@@ -13,6 +13,7 @@ sys.path.insert(0,str(ROOT/'src'))
 from perfcollectharmony.core import CaptureRequest,CaptureHooks,collect_core
 from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.replay import replay_raw
+from perfcollectharmony.provenance import process_identity, session_provenance
 from test_session import FakeClient,chunk,ok_result
 
 
@@ -43,6 +44,27 @@ class AdapterCoreTests(unittest.TestCase):
         self.assertTrue(events[-1]['payload']['local_core_finally_completed'])
         self.assertEqual(chunk(1000,10),batches[0]['payload']['raw_evidence']['result']['stdout'])
         self.assertEqual(1000,batches[0]['payload']['source_origin']['value'])
+
+    def test_formal_batch_projects_each_round_but_offline_replay_keeps_legacy_fields(self):
+        first = chunk(1000, 2).replace('order:4 pss=100000', 'order:4 pss=100000\norder:5 fpsJitters=98;;120', 1)
+        raw = first.replace('order:4 pss=100000\ncommand exec finished!',
+                            'order:4 pss=100000\norder:5 fpsJitters=80;;80;;95\ncommand exec finished!')
+        adapter = HarmonyAdapter.bounded('never-launch-hdc')
+        adapter.client.shell = FakeClient([ok_result(raw)]).shell
+        adapter.hooks = CaptureHooks(provenance=lambda c, k, stop: session_provenance(object(), k, stop),
+                                     identity=lambda c, k, pid: process_identity(object(), k, pid))
+        live, replay = [], []
+        self.assertEqual(2, adapter.collect(self.request(max_batches=1), live.append).sample_count)
+        self.assertEqual(2, replay_raw(raw, 'com.example.app', 'replay', replay.append).sample_count)
+        live_samples = next(event['payload']['samples'] for event in live if event['event'] == 'sample_batch')
+        replay_batch = next(event for event in replay if event['event'] == 'sample_batch')
+        self.assertEqual('offline_replay', replay_batch['execution'])
+        for original, replayed, expected in zip(live_samples, replay_batch['payload']['samples'],
+                                                ([98, 120], [80, 80, 95])):
+            self.assertEqual(expected, original['frame_intervals_ns'])
+            self.assertNotIn('frame_intervals_ns', replayed)
+            self.assertEqual(expected, replayed['metrics']['frame_intervals_ns']['value'])
+            self.assertEqual(expected, replayed['native']['frame_intervals_ns'])
 
     def test_late_invalid_round_rejects_entire_first_batch_and_keeps_raw(self):
         raw=chunk(1000,2).replace('timestamp=2000','timestamp=1000');events=[]

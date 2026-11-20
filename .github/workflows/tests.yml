@@ -122,4 +122,4 @@ jobs:
           $env:PYTHONPATH = @("collector","platforms/ios/src","platforms/ios/tests") | ForEach-Object {(Resolve-Path $_).Path} | Join-String -Separator ';'
           python -B -c "from platform_paths import platform_root; from ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B -m unittest test_core test_ios_target_preparation test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests
+          python -B -m unittest test_core test_workspace_apps test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests test_sysmon_compact test_coreprofile_graphics.NativeRecordFilterTests test_coreprofile_graphics.OwnedCaptureTests.test_manual_entry_calls_native_batch_and_preserves_logical_record_positions

@@ -500,9 +500,9 @@ class SDKRawTap:
         from .frame_trace_runtime import frame_fault_for
         self.fault=frame_fault_for(dvt) if fault is None else fault
 
-    async def start(self, *, confirm_commands=False):
+    async def start(self, *, confirm_commands=False, ingress=None, gap_marker=None):
         from .frame_trace_runtime import serial_frame_dispatch
-        with serial_frame_dispatch(self.provider,self.fault):
+        with serial_frame_dispatch(self.provider,self.fault, ingress=ingress, gap_marker=gap_marker):
             self.service = await self.tap._service_ref()
         # Bounded SDK receive queue. New channel is not started until after replacement.
         from pymobiledevice3.dtx import DTXQueue
@@ -527,6 +527,9 @@ class SDKRawTap:
                 return await super().get()
 
         self.service.messages = RawQueue(maxsize=2)
+        if ingress is not None:
+            self.service._channel._perfcollect_coreprofile_ingress = ingress
+            ingress.gap_sink = self.service.messages.put
         if confirm_commands:
             channel = self.service._channel
             await channel.invoke('setConfig:', self.tap._config, expects_reply=True)

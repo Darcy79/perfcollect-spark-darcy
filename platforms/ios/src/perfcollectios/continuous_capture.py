@@ -1,5 +1,6 @@
 """Explicit continuous multi-source capture on the caller-owned SDK/DVT."""
 import asyncio
+from collections import deque
 import time
 import types
 import importlib
@@ -16,6 +17,9 @@ from .continuous_storage import Archive,DeliveryArchive,SOURCES
 from .continuous_projection import Projector,Binding
 from .continuous_sources import TapSource,ServiceSource
 
+_TARGET_REVALIDATION_INTERVAL_S = 5
+_TARGET_REVALIDATION_TIMEOUT_S = 2
+
 
 def configure_wire(sdk,config,*,connection=None,coreprofile=False):
     from .capacity import BOUNDED_CAPACITY
@@ -31,8 +35,10 @@ def configure_wire(sdk,config,*,connection=None,coreprofile=False):
     bindings=types.SimpleNamespace(**{key:importlib.import_module('pymobiledevice3.dtx.'+module)
         for key,module in [('reader','_reader'),('fragmenter','fragmenter'),('structs','structs')]})
     configure_dtx_capacity(bindings,state)
-    def charge(self,size):
-        self.fragments+=1;self.wire_bytes+=size;self.progress_wire_bytes+=size;self.progress_fragments+=1
+    def charge(self,size,*,progress=True):
+        self.fragments+=1;self.wire_bytes+=size
+        if progress:
+            self.progress_wire_bytes+=size;self.progress_fragments+=1
         self.check_wire_limits(limits['max_wire_bytes'],limits['max_wire_fragments'])
     def snapshot():
         result=original();result['stream_budget'].update(profile='continuous_metrics_v1',
@@ -41,8 +47,38 @@ def configure_wire(sdk,config,*,connection=None,coreprofile=False):
     state.charge=types.MethodType(charge,state);state.snapshot=snapshot
 
 
+class _CompactFreshnessWatch:
+    """A queued point needs ACK progress even when its observation is recent."""
+    def __init__(self, policy):
+        self.byte_limit = policy['max_backlog_data_bytes']
+        self.grace_ns = policy['violation_grace_s'] * 1e9
+        self.ack_limit_ns = min(policy['max_oldest_pending_age_s'], policy['max_observation_to_ack_s']) * 1e9
+        self.last_ack_seq = -1
+        self.ack_wait_since = None
+        self.byte_violation_since = None
+
+    def check(self, now, *, published, ack_seq, backlog):
+        if backlog > self.byte_limit:
+            if self.byte_violation_since is None:
+                self.byte_violation_since = now
+            elif now - self.byte_violation_since >= self.grace_ns:
+                return 'backlog_bytes'
+        else:
+            self.byte_violation_since = None
+
+        if published <= ack_seq + 1:
+            self.ack_wait_since = None
+        elif self.ack_wait_since is None or ack_seq > self.last_ack_seq:
+            self.ack_wait_since = now
+        self.last_ack_seq = ack_seq
+        if self.ack_wait_since is not None and now - self.ack_wait_since >= self.ack_limit_ns + self.grace_ns:
+            return 'ack_stall'
+        return None
+
+
 async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,stop_event=None,
-                                      on_ready=None,_adapters=None,overhead_bindings=(),diagnostics_lockdown=None):
+                                      on_ready=None,_adapters=None,overhead_bindings=(),diagnostics_lockdown=None,
+                                      network_confirmation=None):
     """Source owners remain alive through stop-tail drain. emit ACKs one point.
 
     Public worker owns the deadline/reap and DVT/RSD/USB teardown. An opt-in
@@ -113,10 +149,16 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     loop=asyncio.get_running_loop();source_ready={s:asyncio.Event() for s in SOURCES};projection_ready=asyncio.Event()
     archive.budget.wall_timings=meter.wall;archive.budget.cpu_timings=meter.thread_cpu
     binding=Binding(target);delivery=DeliveryArchive(archive,emit);projectors={};owners={};adapters={};tasks=[]
+    formal_compact=manual and lean and policy.get('stop_policy')=='manual' and delivery.reference_delivery
+    compact_watch=_CompactFreshnessWatch(policy['freshness']) if formal_compact else None
     statuses={s:{'required':policy['sources'][s]['required'] and not (coreprofile_enabled and s=='app_frames'),
         'enabled':policy['sources'][s]['enabled'],
         'status':'not_started'} for s in SOURCES}
-    source_received={s:0 for s in SOURCES};last_read={s:None for s in SOURCES};raw_pending={s:None for s in SOURCES}
+    source_received={s:0 for s in SOURCES}
+    data_flow={s:{'enqueue_bytes':0,'consume_bytes':0,'max_queue_age_ns':0,
+                  'handoff_high_water':0,'buckets':deque(maxlen=24)} for s in SOURCES}
+    flow_origin=time.perf_counter_ns()
+    last_read={s:None for s in SOURCES};raw_pending={s:None for s in SOURCES}
     first_error=None;started=time.perf_counter_ns();source_started=None
     freshness={'warned':False,'maximum_oldest_pending_age_s':0,'backlog_data_bytes_peak':0,'public_render_latency':'not_measured_by_worker'}
     receipt={'format':'ios-continuous-receipt-v2' if lean else 'ios-continuous-receipt-v1','run_id':policy['run_id'],'profile':request['profile'],
@@ -124,23 +166,27 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     if lean:
         receipt.update(schema_version=2,raw_retention={'capacity_bytes':policy['raw_retention_bytes'],'raw_history_complete':False,
             'index_file':'raw-window-index.json','raw_file':'raw-window.bin'})
+    revalidation={'query_timeouts':0, 'first_query_timeout':None, 'last_query_timeout':None}
+    if formal_compact:
+        receipt['target_revalidation']=revalidation
+        freshness['age_limit_exceeded']=False
     if manual:
         receipt['end_condition']=MANUAL_END_CONDITION
         if 'stop_policy' in policy:receipt['stop_policy']=policy['stop_policy']
     if coreprofile_enabled:
-        from .coreprofile_graphics import (SOURCE as coreprofile_source,SCOPE as coreprofile_scope,
+        from .coreprofile_graphics import (INGRESS_GAP, SOURCE as coreprofile_source,SCOPE as coreprofile_scope,
             STATUS_FORMAT as coreprofile_status_format,IDLE_NS as coreprofile_idle_ns,CoreProfileProjector)
         receipt['coreprofile_graphics']={'status':'not_started','source':coreprofile_source,'scope':coreprofile_scope,
             'remote_tail':'unknown','emitted_windows':0,'missing_points':0}
     startup_done=False
     if hasattr(validate_target,'set_stage_worker'):validate_target.set_stage_worker(workers['metadata'],meter.wall)
 
-    def fail(exc,stage):
+    def fail(exc,stage,*,default_reason=''):
         nonlocal first_error
         observed=getattr(exc,'_probe_observed_perf_ns',time.perf_counter_ns())
-        error={'type':type(exc).__name__,'reason':str(exc)[:512],'stage':stage,'observed_host_perf_ns':observed}
+        reason=str(exc) or default_reason
+        error={'type':type(exc).__name__,'reason':reason[:512],'stage':stage,'observed_host_perf_ns':observed}
         if first_error is None or observed<first_error['observed_host_perf_ns']:first_error=error
-        reason=str(exc)
         category='storage_budget_exhausted' if reason.startswith('storage_budget_exhausted') else 'storage_low_space' if reason.startswith('storage_low_space') else 'source_error'
         if manual:
             gate=(getattr(exc,'evidence',None) or {}).get('gate')
@@ -187,24 +233,52 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             received_bytes=state.total_native_bytes,archived_bytes=state.total_native_bytes,derived_bytes=state.derived_native_bytes,
             observed_host_perf_ns=last_read[source],oldest_pending_age_ns=max(0,time.perf_counter_ns()-pending) if pending is not None else 0)
 
+    def account_data(counters,key,size,stamp):
+        counters[key]+=size
+        second=max(0,stamp-flow_origin)//1_000_000_000
+        buckets=counters['buckets']
+        if buckets and second<buckets[-1]['second']:
+            # A prefetched status packet can commit after the preceding DATA
+            # packet's consume bucket. Keep the observation bucket chronological.
+            for bucket in reversed(buckets):
+                if bucket['second']==second:
+                    bucket[key]+=size
+                    return
+            if len(buckets)==buckets.maxlen and second<buckets[0]['second']:return
+            entry={'second':second,'enqueue_bytes':0,'consume_bytes':0}
+            entry[key]=size
+            ordered=sorted((*buckets,entry),key=lambda row:row['second'])
+            buckets.clear();buckets.extend(ordered)
+            return
+        if not buckets or buckets[-1]['second']!=second:
+            buckets.append({'second':second,'enqueue_bytes':0,'consume_bytes':0})
+        buckets[-1][key]+=size
+
     async def receiver(source,adapter):
+        coreprofile=coreprofile_enabled and source=='app_frames'
+        overlap=coreprofile and lean
         async def read():
             item=await adapter.read()
             kind,payload=item[:2];observed=item[2] if len(item)==3 else time.perf_counter_ns()
             source_received[source]+=1;last_read[source]=observed
-            return kind,payload
+            counters=data_flow[source]
+            held=2 if owner.ahead is asyncio.current_task() else 1
+            counters['handoff_high_water']=max(counters['handoff_high_water'],held)
+            if overlap and kind=='data':account_data(counters,'enqueue_bytes',len(payload),observed)
+            return kind,payload,observed
         owner=ActivityReadOwner(read,budget=sdk.budget);owners[source]=owner
         closing=None
-        coreprofile=coreprofile_enabled and source=='app_frames'
         idle_reported_at=None
         async def check_coreprofile_idle():
             nonlocal idle_reported_at
             if closing is not None or stop.is_set() or source_stop[source].is_set():return
+            if owner.pending and owner.task.done():return
             projector=projectors[source];state=archive.sources[source]
             if state.confirmed_seq==0:
                 await record_coreprofile_status('awaiting_complete_native_window')
             elif state.derived_seq==state.confirmed_seq:
-                observed=projector.last_event_host_ns or startup_timing['source_ready_host_perf_ns'][source]
+                observed=(projector.last_event_host_ns or startup_timing.get('coreprofile_resubscribed_host_perf_ns')
+                          or startup_timing['source_ready_host_perf_ns'][source])
                 if observed!=idle_reported_at and time.perf_counter_ns()-observed>=coreprofile_idle_ns:
                     await record_coreprofile_status('no_recent_graphics_events')
                     idle_reported_at=observed
@@ -221,14 +295,36 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                     if coreprofile:await check_coreprofile_idle()
                     if closing is not None and closing.done() and not owner.pending and not adapter.pending():await closing;break
                     continue
-                kind,payload=item;observed=last_read[source]
+                kind,payload,observed=item
                 raw_pending[source]=observed
-                try:await workers[source+'.raw'].run(archive_item,source,kind,payload,observed,seq=archive.sources[source].confirmed_seq+1)
+                state=archive.sources[source]
+                before=state.total_native_bytes
+                if (overlap and kind=='data' and closing is None and not stop.is_set()
+                        and not source_stop[source].is_set() and not (stop_event and stop_event.is_set())):
+                    owner.start_read_ahead()
+                try:await workers[source+'.raw'].run(archive_item,source,kind,payload,observed,seq=state.confirmed_seq+1)
                 except BaseException as exc:owner.reject_delivery(exc);raise
-                owner.commit();raw_pending[source]=None;source_ready[source].set();progress(source);sdk.budget.mark_durable_progress()
+                owner.commit();raw_pending[source]=None;source_ready[source].set();progress(source)
+                finished=time.perf_counter_ns()
+                counters=data_flow[source]
+                size=state.total_native_bytes-before
+                if not (overlap and kind=='data'):account_data(counters,'enqueue_bytes',size,observed)
+                account_data(counters,'consume_bytes',size,finished)
+                counters['max_queue_age_ns']=max(counters['max_queue_age_ns'],finished-observed)
+                if not coreprofile:sdk.budget.mark_durable_progress()
                 if coreprofile:
                     if lean and projectors[source].source_unavailable:
-                        coreprofile_unavailable(projectors[source].source_unavailable['reason'])
+                        projector=projectors[source]
+                        reason=projector.source_unavailable['reason']
+                        if (reason==INGRESS_GAP and closing is None and not stop.is_set()
+                                and not (stop_event and stop_event.is_set())
+                                and callable(getattr(adapter,'reopen_after_gap',None))
+                                and await adapter.reopen_after_gap(
+                                    lambda: stop.is_set() or bool(stop_event and stop_event.is_set()))):
+                            await workers[source+'.raw'].run(projector.resume_after_gap)
+                            startup_timing['coreprofile_resubscribed_host_perf_ns']=time.perf_counter_ns()
+                        else:
+                            coreprofile_unavailable(reason)
                     await check_coreprofile_idle()
         except Exception as exc:
             normal_end=closing is not None and (isinstance(exc,EOFError) or type(exc).__name__ in ('QueueShutDown','QueueShutDownError'))
@@ -322,24 +418,50 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     async def validate_loop():
         initial=checked
         while not stop.is_set():
-            try:await asyncio.wait_for(stop.wait(),5)
+            try:await asyncio.wait_for(stop.wait(),_TARGET_REVALIDATION_INTERVAL_S)
             except TimeoutError:
                 now=time.perf_counter_ns()
                 selected_fresh=(binding.native_instance is not None and binding.last_process_observed is not None
-                                and now-binding.last_process_observed<5_000_000_000)
+                                and now-binding.last_process_observed<_TARGET_REVALIDATION_INTERVAL_S*1e9)
                 app_frames=projectors.get('app_frames')
                 reference=app_frames.frame.wechat_queue_reference if app_frames is not None and app_frames.frame is not None else None
                 refresh=reference is not None and reference.error is None and now-reference.verified_ns>=8_000_000_000
                 if selected_fresh and not refresh:continue
-                try:
-                    current=await asyncio.wait_for(validate_target(),2)
-                except TimeoutError:
-                    if selected_fresh and refresh:
-                        reference.refresh_roles(None)
-                        continue
-                    raise
-                if current.get('pid')!=config['pid'] or current.get('instance_key')!=initial.get('instance_key'):raise ValueError('Selected process identity changed')
-                if reference is not None:reference.refresh_roles(current.get('wechat_queue_roles'))
+                for _ in range(2 if formal_compact else 1):
+                    # A cancelled metadata decode can still own its executor slot.
+                    if formal_compact and workers['metadata'].unsettled:break
+                    try:
+                        current=await asyncio.wait_for(validate_target(),_TARGET_REVALIDATION_TIMEOUT_S)
+                    except TimeoutError as exc:
+                        if formal_compact:
+                            detail={'type':type(exc).__name__, 'stage':'target_revalidation.query',
+                                    'reason':str(exc)[:512] or
+                                        f'Selected process revalidation exceeded {_TARGET_REVALIDATION_TIMEOUT_S:g} s',
+                                    'observed_host_perf_ns':getattr(exc,'_probe_observed_perf_ns',time.perf_counter_ns())}
+                            revalidation['query_timeouts']+=1
+                            if revalidation['first_query_timeout'] is None:
+                                revalidation['first_query_timeout']=detail
+                            revalidation['last_query_timeout']=detail
+                            if sdk.budget.failed.is_set():
+                                fail(exc,detail['stage'],default_reason=detail['reason']);return
+                            if stop.is_set() or stop_event.is_set():return
+                        if selected_fresh and refresh:
+                            reference.refresh_roles(None)
+                            break
+                        if formal_compact:
+                            # The elected Sysmon row must still advance within its
+                            # existing deadline. A missing RPC reply proves no change.
+                            continue
+                        raise
+                    except Exception as exc:
+                        if not formal_compact:raise
+                        fail(exc,'target_revalidation.query');return
+                    if current.get('pid')!=config['pid'] or current.get('instance_key')!=initial.get('instance_key'):
+                        exc=ValueError('Selected process identity changed')
+                        if not formal_compact:raise exc
+                        fail(exc,'target_revalidation.identity');return
+                    if reference is not None:reference.refresh_roles(current.get('wechat_queue_roles'))
+                    break
 
     async def watch():
         expected=time.perf_counter_ns()+20_000_000;violation=None
@@ -352,16 +474,31 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 if now-last>=policy['progress_timeout_s']*1_000_000_000:
                     receipt['stop_reason']='required_source_idle'
                     fail(TimeoutError('Selected Sysmon observations stopped progressing'),'sysmon.progress');return
-            pending=[p.oldest_pending for p in projectors.values() if p.oldest_pending is not None]
-            pending.extend(t for t in raw_pending.values() if t is not None)
+            watched=[name for name in SOURCES if not (coreprofile_enabled and name=='app_frames')]
+            pending=[projectors[name].oldest_pending for name in watched
+                     if name in projectors and projectors[name].oldest_pending is not None]
+            pending.extend(raw_pending[name] for name in watched if raw_pending[name] is not None)
             if delivery.pending_observed is not None:pending.append(delivery.pending_observed)
             age=(now-min(pending))/1e9 if pending else 0
-            backlog=sum(s.total_native_bytes-s.derived_native_bytes for s in archive.sources.values())
+            backlog=sum(archive.sources[name].total_native_bytes-archive.sources[name].derived_native_bytes
+                        for name in watched)
             fresh=policy['freshness']
             freshness['maximum_oldest_pending_age_s']=max(freshness['maximum_oldest_pending_age_s'],age)
             freshness['backlog_data_bytes_peak']=max(freshness['backlog_data_bytes_peak'],backlog)
             if age>fresh['warn_observation_to_ack_s']:freshness['warned']=True
-            bad=age>min(fresh['max_oldest_pending_age_s'],fresh['max_observation_to_ack_s']) or backlog>fresh['max_backlog_data_bytes']
+            age_exceeded=age>min(fresh['max_oldest_pending_age_s'],fresh['max_observation_to_ack_s'])
+            if compact_watch is not None:
+                if age_exceeded:freshness['age_limit_exceeded']=True
+                published=sum(state.observations for state in archive.sources.values())
+                failure=compact_watch.check(now,published=published,ack_seq=delivery.ACKs-1,backlog=backlog)
+                if failure is not None:
+                    freshness['failure']=failure
+                    if first_error is None:
+                        receipt['stop_reason']='freshness_budget_exceeded'
+                        fail(ValueError('freshness_budget_exceeded'),'freshness')
+                    return
+                continue
+            bad=age_exceeded or backlog>fresh['max_backlog_data_bytes']
             if bad:
                 if violation is None:violation=now
                 elif (now-violation)/1e9>=fresh['violation_grace_s']:
@@ -450,7 +587,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
 
         if not delayed_activity and not await start_adapter():return
         projector=Projector(archive.sources[source],binding,process_attrs=getattr(adapter,'process_attrs',()),
-            overhead=SysmonOverhead(overhead_bindings) if source=='sysmon' else None,meter=meter,synthetic=config.get('synthetic') is True)
+            overhead=SysmonOverhead(overhead_bindings) if source=='sysmon' else None,meter=meter,
+            synthetic=config.get('synthetic') is True,native_sysmon=formal_compact)
         if source=='app_frames' and host_enqueue_enabled:
             from .host_enqueue_source import DIRECTORY,descriptor
             from .fps_candidates import decode_snapshot,process_fields
@@ -484,9 +622,17 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         startup_timing['source_ready_host_perf_ns'][source]=time.perf_counter_ns()
         tasks.extend([asyncio.create_task(receiver(source,adapter)),asyncio.create_task(derive(source,projector))])
 
-    delivery_task=watch_task=validation_task=temperature_task=network_state_task=None
+    delivery_task=watch_task=validation_task=temperature_task=None
     manual_ready=None
     try:
+        if network_state_enabled:
+            if network_confirmation is None:
+                from .network_state_sidecar import DIRECTORY, SessionConfirmation
+                client = diagnostics_lockdown if diagnostics_lockdown is not None else getattr(dvt, 'lockdown', None)
+                network_confirmation = SessionConfirmation(config, client, getattr(sdk, 'diagnostics', None),
+                    output=Path(config['output']).parent/DIRECTORY)
+                network_confirmation.allow_publication()
+            startup_timing['network_state_scheduled_host_perf_ns'] = network_confirmation.scheduled_host_perf_ns
         async with asyncio.timeout(max(0,startup_remaining())):
             checked=await validate_target()
             if checked.get('pid')!=config['pid']:raise ValueError('Selected PID changed before start')
@@ -539,22 +685,6 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                         output,config['transport']['serial'],stop,**temperature_options))
                 except Exception as exc:
                     receipt['temperature_source']={'status':'start_failed','scope':'device','error_type':type(exc).__name__}
-        if network_state_enabled:
-            from . import network_state_sidecar
-            try:
-                transport=config['transport']
-                client=diagnostics_lockdown if diagnostics_lockdown is not None else getattr(dvt,'lockdown',None)
-                if (config.get('synthetic') is True or transport['kind']!='usb' or
-                        not network_state_sidecar.paired_usb(client,transport['serial'])):
-                    receipt['network_state_source']=network_state_sidecar.descriptor('no_owned_paired_usb')
-                else:
-                    output=Path(config['output']).parent/network_state_sidecar.DIRECTORY
-                    receipt['network_state_source']=network_state_sidecar.descriptor('not_started')
-                    network_state_task=asyncio.create_task(network_state_sidecar.capture(
-                        output,client,sdk.diagnostics,stop,wire_counter=lambda: sdk.budget.wire_bytes))
-            except Exception as exc:
-                receipt['network_state_source']={**network_state_sidecar.descriptor('start_failed'),
-                                                 'error_type':type(exc).__name__}
         if delivery_task is None:delivery_task=asyncio.create_task(deliver())
         watch_task=asyncio.create_task(watch());validation_task=asyncio.create_task(validate_loop())
         deadline=None if manual else source_started+policy['duration_s']*1_000_000_000
@@ -570,6 +700,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     finally:
         shutdown_started=loop.time()
         stop.set()
+        if network_confirmation is not None:
+            network_confirmation.request_stop()
         receivers=tasks[::2];derivers=tasks[1::2]
         try:
             async with asyncio.timeout(policy['stop_grace_s']):await asyncio.gather(*receivers,return_exceptions=True)
@@ -605,6 +737,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                     elif first_error is None or observed<first_error['observed_host_perf_ns']:
                         first_error={**source_error,'observed_host_perf_ns':observed,'stage':source+'.source'}
             except Exception as exc:fail(exc,source+'.observer_cleanup')
+        sysmon_projector=projectors.get('sysmon')
+        if sysmon_projector is not None and sysmon_projector.sysmon_decoder is not None:
+            statuses['sysmon']['decoder']=sysmon_projector.sysmon_decoder.receipt()
         for source,state in archive.sources.items():
             statuses[source].update(source_messages_received=source_received[source],source_messages_archived=state.confirmed_seq,
                 source_messages_fully_derived=state.derived_seq,source_observations=state.observations,
@@ -621,14 +756,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 receipt['temperature_source'].update(status='stop_budget_exhausted')
             except Exception as exc:
                 receipt['temperature_source'].update(status='supervision_failed',error_type=type(exc).__name__)
-        if network_state_task is not None:
-            try:
-                async with asyncio.timeout_at(shutdown_started+policy['stop_grace_s']+policy['derive_grace_s']):
-                    receipt['network_state_source']=await network_state_task
-            except TimeoutError:
-                receipt['network_state_source'].update(status='stop_budget_exhausted')
-            except Exception as exc:
-                receipt['network_state_source'].update(status='source_failed',error_type=type(exc).__name__)
+        if network_confirmation is not None:
+            receipt['network_state_source'] = await network_confirmation.finish(
+                shutdown_started + policy['stop_grace_s'] + policy['derive_grace_s'])
         unknown_tails=[]
         for source,status in statuses.items():
             handoff=status.get('read_handoff')
@@ -656,15 +786,25 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             if source=='network':complete=complete and isinstance(network,dict) and (
                 network['RPC_started']==network['RPC_completed']==network['responses_returned']==status['source_messages_archived']
                 and network['RPC_cancelled']==0 and network['RPC_inflight'] is False)
+            if coreprofile_enabled and source=='app_frames':
+                ingress=termination.get('ingress') or {}
+                gap_archived=projectors[source].terminal_reason==INGRESS_GAP
+                if ingress.get('dropped_data_messages') and not gap_archived:complete=False
             status['tail_integrity']={'status':'confirmed_drained' if complete else 'unknown',
                 'terminal_error_accepted':bool(complete and handoff.get('terminal_error')),
-                'basis':'owned cancel reply + empty payload queues + no retained/cancelled read + archived observed replies'}
+                'basis':'owned cancel reply + empty payload queues + no retained/cancelled read + archived accepted prefix'}
             if not complete:unknown_tails.append(source)
         rejection=sdk.budget.rejection
         if first_error is not None and isinstance(rejection,dict) and rejection.get('origin') is not None:
             first_error={**first_error,'transport_origin':rejection['origin'],'failure_domain':'shared_dtx',
                 'observer_stage':first_error['stage']}
         first_ack=delivery.first_ACK_perf_ns
+        ack_latencies=delivery.latencies.snapshot()
+        if formal_compact:
+            max_ack_age=max((stage['max_ns'] for stage in ack_latencies['stages'].values()),default=0)/1e9
+            fresh=policy['freshness']
+            freshness['warned'] |= max_ack_age>fresh['warn_observation_to_ack_s']
+            freshness['age_limit_exceeded'] |= max_ack_age>min(fresh['max_oldest_pending_age_s'],fresh['max_observation_to_ack_s'])
         startup_timing['first_receiver_ACK_host_perf_ns']=first_ack
         receipt.update(error=first_error,sources=statuses,elapsed_s=(time.perf_counter_ns()-started)/1e9,
             startup_timing=startup_timing,
@@ -672,9 +812,13 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 'ack_observed_not_locally_confirmed':delivery.observed_ACKs-delivery.ACKs,'last_confirmed_point_seq':delivery.count-1,
                 'last_confirmed_ACK_seq':delivery.ACKs-1},archive=archive.budget.snapshot(),collector_overhead=meter.snapshot(),
                 wire_budget=sdk.budget.snapshot(),unsettled_io_requires_parent_reap=unsettled,
-                freshness={**freshness,'observation_to_ACK':delivery.latencies.snapshot(),
+                freshness={**freshness,'observation_to_ACK':ack_latencies,
                     'first_metric_start_to_ACK_s':(first_ack-source_started)/1e9
                         if first_ack is not None and source_started is not None and first_ack>=source_started else None})
+        receipt['source_data_flow']={'basis':'admitted native bytes; enqueue at owned read, consume after source executor',
+            'clock_domain':'host.perf_counter','origin_host_perf_ns':flow_origin,
+            'bucket_width_s':1,'recent_bucket_limit':24,'sources':{
+                name:{**flow,'buckets':list(flow['buckets'])} for name,flow in data_flow.items()}}
         if coreprofile_enabled and 'app_frames' in projectors:
             if unsettled:
                 receipt['coreprofile_graphics'].update(status='unsealed',reason='unsettled_capture_worker')
@@ -687,7 +831,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                     statuses['app_frames'].update(availability='unavailable',reason=core['reason'])
                 elif 'app_frames' in unknown_tails:
                     core.update(status='partial',reason='coreprofile_local_tail_unconfirmed')
-                receipt['coreprofile_graphics'].update(core,remote_tail='unknown')
+                receipt['coreprofile_graphics'].update(core,remote_tail='unknown',
+                    ingress=(statuses['app_frames'].get('termination') or {}).get('ingress'),
+                    recovery=(statuses['app_frames'].get('termination') or {}).get('recovery'))
         if not coreprofile_enabled and 'app_frames' in projectors and not unsettled:
             frame=projectors['app_frames'].frame
             receipt['native_activity']={'stream_ABI':2,'protocol_resets':0,'metrics':frame.decoder.metrics(),

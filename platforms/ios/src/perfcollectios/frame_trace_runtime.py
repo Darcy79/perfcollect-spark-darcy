@@ -71,12 +71,12 @@ def frame_fault_for(provider):
 
 
 @contextmanager
-def serial_frame_dispatch(provider,fault):
+def serial_frame_dispatch(provider,fault,*,ingress=None,gap_marker=None):
     """Only a newly opened CoreProfile channel on this connection uses sequential dispatch.
 
-    Channel queue8, shared handler8 guard, receive queue2 and wire guards remain.
-    The class hook is restored immediately after acquisition. Created coroutine
-    captures the per-connection branch; all other channels use the old SDK loop.
+    Formal capture has its own ingress budget. The standalone tap retains the
+    shared queue guard. Both keep the two-slot SDK receive queue and wire guards.
+    The installed coroutine is scoped to the newly acquired channel.
     """
     from pymobiledevice3.dtx.channel import DTXChannel
     try:connection=provider.dtx
@@ -93,7 +93,18 @@ def serial_frame_dispatch(provider,fault):
                 # This channel is sequential. Handling inline lets a ready handler
                 # drain messages on its reader's turn. SDK shutdown cancels that
                 # reader, including any await inside the handler.
-                await channel._handle_message(message)
+                if ingress is not None:
+                    ingress.dequeue(message)
+                    ingress.active = True
+                try:
+                    await channel._handle_message(message)
+                    if (ingress is not None and ingress.first_drop is not None and
+                            not ingress.marker_sent and channel._queue.empty()):
+                        await ingress.gap_sink(gap_marker)
+                        ingress.marker_sent = True
+                finally:
+                    if ingress is not None:
+                        ingress.active = False
                 if fault.check() is not None:break
         except asyncio.CancelledError:
             pass

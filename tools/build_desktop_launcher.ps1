@@ -48,8 +48,7 @@ try {
     if (Test-Path -LiteralPath $resolvedBuild) { Remove-Item -LiteralPath $resolvedBuild -Recurse -Force }
 }
 
-# 重建后把下面三个哈希同步进 tools/desktop_launcher/artifact-pins.json，
-# 否则 tests/test_public_launcher.py 与 tools/make_zip.py 都会拦下这次改动。
+# Synchronize these three digests with tools/desktop_launcher/artifact-pins.json.
 $pinSources = [ordered]@{
     'PerfCollect.exe' = $OutputPath
     'launcher.c'      = (Join-Path $PSScriptRoot 'desktop_launcher\launcher.c')

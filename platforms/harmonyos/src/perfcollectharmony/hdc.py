@@ -152,11 +152,20 @@ def _available_pipe_bytes(pipe):
     return 65536 if ready else 0
 
 
+@dataclass
+class _RecordingStartupTiming:
+    preflight_completed_host_monotonic_ns: int | None = None
+    popen_call_host_monotonic_ns: int | None = None
+    popen_return_host_monotonic_ns: int | None = None
+    first_stdout_read_host_monotonic_ns: int | None = None
+    first_sample_validated_host_monotonic_ns: int | None = None
+
+
 def bounded_runner(argv: Sequence[str], timeout_s: float,
                    output_budget_bytes: int = 2 * 1024 * 1024, *,
                    on_chunk=None, stop_event=None, idle_timeout_s=None, on_chunk_state=None,
                    _spool=None,_prefix_limit=65536,_stop_intent_event=None,_on_stop=None,_stop_grace_s=3,_on_poll=None,
-                   _drain_on_stop=False):
+                   _drain_on_stop=False, _before_launch=None, _startup_timing=None):
     """Bound retained combined bytes without reader threads or an unbounded queue.
 
     Timeout/budget terminates only the local child. Descendants/remote processes
@@ -176,15 +185,21 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
         raise ValueError('idle_timeout_s must be finite and positive')
     if _drain_on_stop and _on_poll is not None:
         _on_poll()
+    if _before_launch is not None and (stop_event is None or not stop_event.is_set()):
+        _before_launch()
     if stop_event is not None and stop_event.is_set():
         if _spool is not None:
             return _spool.result(argv,-1,stop_requested=True,reason='stop_requested_before_launch')
         return CommandResult(tuple(argv), -1, '', '', output_complete=False,
             output_budget_bytes=output_budget_bytes, observed_output_bytes=0,
             output_omission_reason='stop_requested_before_launch')
+    if _startup_timing is not None:
+        _startup_timing.popen_call_host_monotonic_ns = time.monotonic_ns()
     process = subprocess.Popen(list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL, bufsize=0,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if _startup_timing is not None:
+        _startup_timing.popen_return_host_monotonic_ns = time.monotonic_ns()
     streams = [process.stdout, process.stderr]
     if _spool is not None:_spool.owner_pid=process.pid
     output = [bytearray(), bytearray()]
@@ -237,6 +252,9 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                     progress = True
                     observed += len(data)
                     chunk_stamp=time.monotonic_ns();reference=None
+                    if (index == 0 and _startup_timing is not None
+                            and _startup_timing.first_stdout_read_host_monotonic_ns is None):
+                        _startup_timing.first_stdout_read_host_monotonic_ns = chunk_stamp
                     if _spool is not None:
                         from .raw_spool import SpoolQuotaExceeded
                         try:reference=_spool.append('stdout' if index==0 else 'stderr',data,chunk_stamp)
@@ -325,7 +343,8 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
 
 def spooled_runner(argv,timeout_s,spool_directory,*,max_raw_bytes=8*1024*1024,prefix_bytes=65536,
         on_chunk=None,on_chunk_state=None,stop_event=None,idle_timeout_s=5,
-        stop_intent_event=None,on_stop=None,stop_grace_s=3,on_poll=None,drain_on_stop=False):
+        stop_intent_event=None,on_stop=None,stop_grace_s=3,on_poll=None,drain_on_stop=False,
+        before_launch=None,startup_timing=None):
     """Opt-in disk-backed owned local transport. Remote ownership is unverified.
 
     on_stop sends a caller-owned graceful request once; its return is NOT exit
@@ -347,7 +366,7 @@ def spooled_runner(argv,timeout_s,spool_directory,*,max_raw_bytes=8*1024*1024,pr
             result=bounded_runner(argv,timeout_s,max_raw_bytes,on_chunk=on_chunk,on_chunk_state=on_chunk_state,
                 stop_event=stop_event,idle_timeout_s=idle_timeout_s,_spool=spool,_prefix_limit=prefix_bytes,
                 _stop_intent_event=stop_intent_event,_on_stop=on_stop,_stop_grace_s=stop_grace_s,_on_poll=on_poll,
-                _drain_on_stop=drain_on_stop)
+                _drain_on_stop=drain_on_stop,_before_launch=before_launch,_startup_timing=startup_timing)
     except BaseException as exc:
         try:spool.finish({'raw_complete':False,'exception_type':type(exc).__name__})
         except OSError:pass  # Preserve the original failure; never return success.
@@ -705,6 +724,9 @@ class HdcClient:
         if not isinstance(endpoint, TcpEndpoint):
             raise ValueError('validated explicit TcpEndpoint required')
         return self.run('tconn', endpoint.connect_key, timeout_s=timeout_s)
+
+    def device_network_routes(self, connect_key):
+        return self._inspection(lambda: self.shell(connect_key, 'ip route show table all', timeout_s=2))
 
     def device_metadata(self, connect_key, stop_event=None):
         """Optional display metadata; one bounded hardware batch, no sampling/dumps.

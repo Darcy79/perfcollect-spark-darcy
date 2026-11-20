@@ -15,6 +15,15 @@ class ActivityReadOwner:
         self.calls=self.delivered=self.timeouts=self.cancel_requests=0
         self.terminal=None;self.delivery_failure=None;self.closed=False;self.unsettled=False
         self.polling=False
+        self.ahead=None
+
+    def start_read_ahead(self):
+        """Overlap one adapter read with durable processing of the delivered result."""
+        if self.closed or self.polling or self.task is None or not self.task.done() or self.ahead is not None:
+            raise RuntimeError('Read-ahead requires one completed, uncommitted delivery')
+        if self.budget is not None and self.budget.failed.is_set():return
+        self.ahead=asyncio.create_task(self.read(),name='CoreProfileReadAhead')
+        self.calls+=1
 
     @property
     def pending(self):return self.task is not None
@@ -61,32 +70,38 @@ class ActivityReadOwner:
         if self.polling:raise RuntimeError('Cannot commit while Activity poll is active')
         if self.task is None or not self.task.done() or self.task.cancelled() or self.task.exception() is not None:
             raise RuntimeError('No completed Activity result to commit')
-        self.task=None;self.delivered+=1
+        self.task,self.ahead=self.ahead,None
+        self.delivered+=1
+
+    @staticmethod
+    def _retained(task):
+        if task is None:return None
+        if task.cancelled():return {'state':'cancelled_consumption_unknown'}
+        if not task.done():return {'state':'pending'}
+        if task.exception() is not None:return {'state':'error','type':type(task.exception()).__name__}
+        item=task.result();result={'state':'completed_not_delivered'}
+        if isinstance(item,tuple) and len(item) in (2,3):
+            kind,payload=item[:2];result['kind']=kind
+            if isinstance(payload,bytes):result.update(length=len(payload),sha256=hashlib.sha256(payload).hexdigest())
+        return result
 
     def snapshot(self):
-        pending=None
-        if self.task is not None:
-            pending={'state':'pending'}
-            if self.task.cancelled():pending={'state':'cancelled_consumption_unknown'}
-            elif self.task.done():
-                if self.task.exception() is not None:pending={'state':'error','type':type(self.task.exception()).__name__}
-                else:
-                    item=self.task.result();pending={'state':'completed_not_delivered'}
-                    if isinstance(item,tuple) and len(item)==2:
-                        kind,payload=item;pending['kind']=kind
-                        if isinstance(payload,bytes):pending.update(length=len(payload),sha256=hashlib.sha256(payload).hexdigest())
-        return {'read_calls':self.calls,'delivered_results':self.delivered,'poll_timeouts':self.timeouts,
-            'cancel_requests':self.cancel_requests,'retained_result':pending,'delivery_failure':self.delivery_failure,
+        result={'read_calls':self.calls,'delivered_results':self.delivered,'poll_timeouts':self.timeouts,
+            'cancel_requests':self.cancel_requests,'retained_result':self._retained(self.task),'delivery_failure':self.delivery_failure,
             'terminal_error':type(self.terminal).__name__ if self.terminal else None,
             'maximum_read_tasks':1,'unsettled':self.unsettled,'closed':self.closed}
+        if self.ahead is not None:result['retained_read_ahead']=self._retained(self.ahead)
+        return result
 
     async def close(self,timeout=.1):
         if self.closed:return self.snapshot()
         if self.polling:raise RuntimeError('Settle Activity poll caller before closing its owner')
-        if self.task is not None and not self.task.done():
-            self.cancel_requests+=1;self.task.cancel()
-            await asyncio.wait([self.task],timeout=timeout)
-            self.unsettled=not self.task.done()
+        reads=[task for task in (self.task,self.ahead) if task is not None and not task.done()]
+        if reads:
+            for task in reads:
+                self.cancel_requests+=1;task.cancel()
+            _,outstanding=await asyncio.wait(reads,timeout=timeout)
+            self.unsettled=bool(outstanding)
             # If cancellation raced with a returned result, keep that result;
             # never clear a successful task merely because cancel was requested.
         if self.budget_task is not None:

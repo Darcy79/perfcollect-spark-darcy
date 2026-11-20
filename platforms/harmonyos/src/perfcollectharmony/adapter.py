@@ -4,17 +4,19 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from copy import deepcopy
 import json
+import threading
 import time
 
 from . import __version__
-from .core import CaptureRequest, CaptureHooks, collect_core
+from .core import CaptureRequest, CaptureHooks, collect_core, parse_complete_chunk, read_chunk
+from .frame_jank import frame_interval_fields
 from .metrics import SCALAR_FIELDS
 from .provenance import CONTRACT_VERSION, METRIC_CONTRACT, TIMING_CONTRACT
 from .failures import FAILURE_CODES, classify_failure, stop_state
 from .hdc import HdcClient, HdcError, HdcTarget
 from .app_discovery import parse_running_apps
 from .observability import CURRENT_OBSERVATION, ObservedStop
-from .device_info import target_metadata, resolve_metadata, OPTIONAL_METADATA_FIELDS
+from .device_info import OPTIONAL_METADATA_FIELDS, network_state_from_routes, resolve_metadata, target_metadata
 from .app_labels import label_projection, diagnose_label_response
 from .sampling_rates import metric_timing
 from .battery_power import chip_power_capability
@@ -57,6 +59,8 @@ class HarmonyAdapter:
     def __init__(self, client, *, hooks: CaptureHooks | None = None):
         self.client = client
         self.hooks = hooks
+        self._recording_snapshot_lock = threading.Lock()
+        self._recording_snapshot = None
 
     @classmethod
     def bounded(cls, executable, *, output_budget_bytes=2 * 1024 * 1024):
@@ -122,6 +126,14 @@ class HarmonyAdapter:
                     for name in OPTIONAL_METADATA_FIELDS:
                         metadata[name]['reason'] = failure['code']
                     metadata['warning'] = failure
+            # Static display metadata can be cached. Routes describe this preparation.
+            if (native_target.transport == 'usb' and hasattr(self.client, 'device_network_routes')
+                    and (stop_event is None or not stop_event.is_set())):
+                routes = self.client.device_network_routes(connect_key)
+                if routes.ok and (stop_event is None or not stop_event.is_set()):
+                    network_state = network_state_from_routes(routes.stdout)
+                    if network_state is not None:
+                        metadata['network_state'] = network_state
         if stop_event is not None and stop_event.is_set():
             return {'status': 'cancelled', 'target': {**target, 'metadata': metadata},
                     'evidence': evidence, 'stop': stop_state(stop_event)}
@@ -321,6 +333,55 @@ class HarmonyAdapter:
         from .recording_lifecycle import manual_recording_plan
         return manual_recording_plan(request,limits)
 
+    def recording_target_snapshot(self, connect_key, stop_event=None):
+        """Fresh exact-process evidence for ordinary App recording on the selected device."""
+        if not isinstance(connect_key, str) or not connect_key.strip():
+            raise ValueError('explicit device connection key required')
+        snapshot = {'connect_key': connect_key, 'apps': [], 'evidence': {}}
+        # Every new attempt invalidates the previous receipt, even on failure.
+        with self._recording_snapshot_lock:
+            self._recording_snapshot = (snapshot, None, None)
+        if stop_event is not None and stop_event.is_set():
+            return {**snapshot, 'status': 'cancelled', 'stop': stop_state(stop_event)}
+        try:
+            result = self.client.shell(connect_key, 'ps -ef', timeout_s=10)
+        except (OSError, HdcError) as exc:
+            return {**snapshot, 'status': 'failed', 'failure': classify_failure(exception=exc)}
+        snapshot['evidence']['processes'] = asdict(result)
+        if stop_event is not None and stop_event.is_set():
+            return {**snapshot, 'status': 'cancelled', 'stop': stop_state(stop_event)}
+        if not result.ok:
+            return {**snapshot, 'status': 'failed', 'failure': classify_failure(result=result)}
+        if tuple(result.argv[1:]) != ('-t', connect_key, 'shell', 'ps -ef'):
+            failure = classify_failure(reason='process response does not match the explicit device query')
+            return {**snapshot, 'status': 'failed', 'failure': failure}
+        apps = parse_running_apps(result.stdout, '')
+        snapshot.update(status='complete', apps=[{**app, 'source': 'ps -ef'} for app in apps])
+        with self._recording_snapshot_lock:
+            if self._recording_snapshot is not None and self._recording_snapshot[0] is snapshot:
+                self._recording_snapshot = (snapshot, result, stop_event)
+        return snapshot
+
+    def _consume_recording_target_snapshot(self, snapshot, connect_key, stop_event):
+        with self._recording_snapshot_lock:
+            entry = self._recording_snapshot
+            if entry is None or entry[0] is not snapshot:
+                return None
+            self._recording_snapshot = None
+        _, result, snapshot_stop = entry
+        if (result is None or (snapshot_stop is not None and (snapshot_stop is not stop_event or snapshot_stop.is_set()))
+                or (stop_event is not None and stop_event.is_set())
+                or snapshot.get('connect_key') != connect_key
+                or (snapshot.get('evidence') or {}).get('processes') != asdict(result)):
+            return None
+        if tuple(result.argv) != (self.client.executable, '-t', connect_key, 'shell', 'ps -ef'):
+            return None
+        return result
+
+    def open_app_help_session(self, connect_key):
+        from .app_help import AppHelpSession
+        return AppHelpSession(self.client, connect_key)
+
     def prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs):
         from .app_recording import prepare_app_recording
         return prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs)
@@ -383,6 +444,8 @@ class HarmonyAdapter:
         terminal = None
         last_failure = None
         last_metric_seen = {}
+        live_capture = (isinstance(self.client, HdcClient)
+                        and hooks.read_chunk is read_chunk and hooks.parse is parse_complete_chunk)
         def send(kind, payload):
             nonlocal seq
             event = {'contract_version':ADAPTER_CONTRACT,'session_id':request.session_id,
@@ -429,13 +492,16 @@ class HarmonyAdapter:
                 batch_id = f'{request.session_id}:batch:{p["chunk"]}'
                 samples=[]
                 for index,sample in enumerate(p['samples']):
-                    samples.append({'sample_id':f'{batch_id}:sample:{index}','seq':sample['round'],'index':index,
+                    public_sample = {'sample_id':f'{batch_id}:sample:{index}','seq':sample['round'],'index':index,
                         'target':_target(request,sample,p['identity']),
                         'source_timestamp':{'value':sample['ts'],'unit':'ms',
                             'clock_domain':'SP_daemon_timestamp_epoch_unverified','reason':'no_device_host_clock_mapping'},
                         'metrics':{key:_metric(item,key) for key,item in sample['metrics'].items()},
                         'metric_timing': metric_timing(sample['metrics'], sample['ts'], last_metric_seen),
-                        'native':sample})
+                        'native':sample}
+                    if live_capture:
+                        public_sample.update(frame_interval_fields(public_sample['metrics']))
+                    samples.append(public_sample)
                 send('sample_batch',{'batch_id':batch_id,'samples':samples,'validation':p['validation'],
                     'target':_target(request,identity=p['identity']),
                     'source_origin':{'value':p['source_origin'],'unit':'ms','clock_domain':'SP_daemon_timestamp_epoch_unverified'},

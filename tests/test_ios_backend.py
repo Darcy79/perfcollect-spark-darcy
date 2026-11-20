@@ -33,7 +33,7 @@ class IOSBridgeTests(unittest.TestCase):
         self.adapter.discover.assert_not_called()
         self.adapter.apps.assert_not_called()
         self.adapter.collect.assert_not_called()
-        with self.assertRaisesRegex(RuntimeError, 'start_perfcollect.bat'):
+        with self.assertRaisesRegex(RuntimeError, 'PerfCollect.exe'):
             backend.devices()
         snapshot = backend.environment_info()
         snapshot['ok'] = True
@@ -140,13 +140,16 @@ class IOSBridgeTests(unittest.TestCase):
             self.assertEqual(self.backend.device_info('example')['ram_nominal_gb'],8)
             self.assertEqual(self.backend.device_info('example')['cpu_count'],6)
             self.assertEqual(self.backend.device_info('example')['screen_resolution'],'1000x2000')
-            self.assertEqual('network_state' in self.backend.device_info('example'),bool(size))
+            self.assertEqual(self.backend.device_info('example')['network_state']['state'],
+                             'wifi_link_active' if size else 'unknown')
             if size:self.assertEqual(self.backend.device_info('example')['network_state']['display_label'],'Wi-Fi 链路已连接')
         self.assertEqual(prepare.call_count,2)
         for value,semantics,expected in (
+                ('cellular','cellular_traffic_with_wifi_unassociated','移动网络'),
                 ('wifi_associated','wifi_association_only','Wi-Fi 已连接'),
                 ('wifi_not_associated','wifi_association_only','Wi-Fi 未连接'),
-                ('wifi_associated','driver_properties_only',None)):
+                ('wifi','paired_usbmux_network_transport','Wi-Fi'),
+                ('wifi_associated','driver_properties_only','网络未获取')):
             device['fields']['network_status']={'value':value,'semantics':semantics,'availability':'supported'}
             with patch.object(self.backend,'_check_environment'):
                 self.backend.prepare('example')

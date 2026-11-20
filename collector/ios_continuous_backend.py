@@ -146,6 +146,9 @@ class IOSContinuousBackend(IOSBackend):
                     callbacks['warmup'] = lease
             if self._continuous_worker is run_worker and connection_type not in (None, 'USB'):
                 raise ValueError('正式 iOS 采集当前需要显式 USB 连接')
+            if serial in self._device_info:
+                # Network type is a connection snapshot, including an inconclusive read.
+                callbacks['on_network_state']=None
             return self._continuous_worker(self._ios_source, serial, package, folder, stop, **callbacks)
         finally:
             try:
@@ -312,8 +315,13 @@ class IOSContinuousBackend(IOSBackend):
             core=source.get('coreprofile_graphics')
             if (not isinstance(core,dict) or core.get('source')!='CoreProfile.KDebug.0x31800318' or
                     core.get('scope')!='system_graphics' or
-                    core.get('status') not in ('windows_emitted','unavailable')):
+                    core.get('status') not in ('windows_emitted','unavailable','partial')):
                 failure=failure or 'CoreProfile 图形源未完整封口'
+            elif core['status']=='partial' and not (
+                    source.get('status')=='degraded' and core.get('reason')=='coreprofile_ingress_overflow'
+                    and type(core.get('emitted_windows')) is int and core['emitted_windows']>0
+                    and type(core.get('missing_points')) is int and core['missing_points']>0):
+                failure=failure or 'CoreProfile 图形缺口未完整记录'
             elif core['status']=='unavailable' and not core.get('reason'):
                 failure=failure or 'CoreProfile 不可用原因缺失'
             if (source.get('outer_owner_audit') or {}).get('status')!='closed':
@@ -333,6 +341,8 @@ class IOSContinuousBackend(IOSBackend):
         core=source.get('coreprofile_graphics') or {}
         if core.get('status')=='unavailable':
             reason+=' · FPS/Jank/BigJank/Stutter不可用：'+str(core.get('reason') or 'unknown')[:256]
+        elif core.get('status')=='partial':
+            reason+=' · 图形源过载，已保留缺口前的有效帧数据'
         status='failed' if failure else 'cancelled' if stop_reason=='user_requested' else 'complete'
         if source.get('status')=='degraded':
             unavailable=[name+': '+str(state.get('reason') or '不可用')[:256]

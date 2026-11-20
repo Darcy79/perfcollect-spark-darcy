@@ -2,17 +2,27 @@
 import asyncio
 import json
 import threading
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+from perfcollectios import network_state_sidecar, pcapd_sample
 from perfcollectios.pmd_api import APP_ATTRIBUTES, MAX_IPC_BYTES, perform_operation
 from perfcollectios.pmd_transport import PymobiledeviceTransport
 from perfcollectios.pmd_worker import response_bytes
+from test_pcapd_cellular_probe import Connection, framed, packet
 from test_pmd_transport import APP, APPS, SERIAL, FakeSDK
 
 
+UNASSOCIATED = {'IO80211InterfaceRole': 'Infrastructure', 'IO80211RSNDone': False}
+
+
 class WorkspaceSDK(FakeSDK):
+    def __init__(self, *, wifi_replies=None, **options):
+        super().__init__(**options)
+        self.wifi_replies = iter(wifi_replies) if wifi_replies is not None else None
+
     def diagnostics(self, client):
         assert client is self.client
         owner = self
@@ -27,7 +37,7 @@ class WorkspaceSDK(FakeSDK):
 
             async def get_wifi(self):
                 owner.calls.append('wifi_read')
-                return {'IOLinkStatus': 3}
+                return next(owner.wifi_replies) if owner.wifi_replies is not None else {'IOLinkStatus': 3}
 
             async def close(self):
                 owner.calls.append('diagnostics_close')
@@ -40,8 +50,9 @@ class WorkspaceSDK(FakeSDK):
 
 
 class WorkspaceOperationTests(unittest.IsolatedAsyncioTestCase):
-    async def run_prepare(self, sdk, operation='prepare_workspace'):
-        return await perform_operation({'operation': operation, 'device_id': SERIAL}, sdk)
+    async def run_prepare(self, sdk, operation='prepare_workspace', connection_type='USB'):
+        return await perform_operation({'operation': operation, 'device_id': SERIAL,
+                                        'connection_type': connection_type}, sdk)
 
     async def test_metadata_and_user_lookup_share_one_owned_lockdown(self):
         sdk = WorkspaceSDK()
@@ -62,6 +73,92 @@ class WorkspaceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('app_catalog', previous)
         self.assertNotIn('service_connect', metadata_only.calls)
         self.assertEqual(metadata_only.calls[-1], 'client_close')
+
+    async def test_paired_usb_cellular_is_confirmed_before_application_lookup(self):
+        sdk = WorkspaceSDK(wifi_replies=[UNASSOCIATED, UNASSOCIATED])
+        stamps = {}
+        proxy = sdk.proxy
+
+        def proxy_after_confirmation(client):
+            stamps['apps_start'] = time.perf_counter_ns()
+            return proxy(client)
+
+        class Pcap:
+            def __init__(self, client):
+                assert client is sdk.client
+                self.service = Connection(framed(packet(255)))
+
+            async def connect(self):
+                sdk.calls.append('pcap_open')
+
+            async def close(self):
+                sdk.calls.append('pcap_close')
+                stamps['pcap_closed'] = time.perf_counter_ns()
+
+        with patch.object(pcapd_sample, 'preflight', return_value=Pcap), patch.object(
+                sdk, 'proxy', proxy_after_confirmation):
+            result = await self.run_prepare(sdk)
+        field = result['device']['fields']['network_status']
+        self.assertEqual((field['value'], field['semantics'], field['availability']),
+                         ('cellular', network_state_sidecar.CELLULAR_BASIS, 'supported'))
+        self.assertEqual(result['device']['network_status'], 'cellular')
+        clock = field['observed_at']
+        self.assertEqual((clock['clock_domain'], clock['unit']), ('host.perf_counter', 'ns'))
+        self.assertLess(stamps['pcap_closed'], clock['value'])
+        self.assertLess(clock['value'], stamps['apps_start'])
+        self.assertEqual([call for call in sdk.calls if isinstance(call, str) and
+                          call in {'wifi_read', 'pcap_open', 'pcap_close', 'service_connect'}],
+                         ['wifi_read', 'pcap_open', 'pcap_close', 'wifi_read', 'service_connect'])
+        self.assertEqual(result['app_catalog']['lookup_result'], APPS)
+
+    async def test_cellular_miss_failure_or_wifi_reassociation_preserves_first_wifi_fact(self):
+        for probe_options, wifi in [
+                ({'return_value': ('cellular_probe_scan_packet_limit', {})}, [UNASSOCIATED]),
+                ({'side_effect': TimeoutError}, [UNASSOCIATED]),
+                ({'return_value': ('cellular_observed', {})}, [UNASSOCIATED, {'IOLinkStatus': 3}])]:
+            with self.subTest(probe_options=probe_options):
+                sdk = WorkspaceSDK(wifi_replies=wifi)
+                with patch.object(network_state_sidecar, '_probe_cellular', new_callable=AsyncMock,
+                                  **probe_options) as probe:
+                    result = await self.run_prepare(sdk)
+                probe.assert_awaited_once_with(sdk.client, None, [], prioritize=True)
+                self.assertEqual(result['device']['network_status'], 'wifi_not_associated')
+                field = result['device']['fields']['network_status']
+                self.assertEqual(field['semantics'], 'wifi_association_only')
+                self.assertEqual(result['app_catalog']['lookup_result'], APPS)
+                self.assertEqual(sdk.calls[-2:], ['service_close', 'client_close'])
+
+    async def test_workspace_pcap_requires_explicit_usb_and_unassociated_wifi(self):
+        for operation, route, wifi in [
+                ('prepare_device', 'USB', UNASSOCIATED),
+                ('prepare_workspace', 'USB', {'IOLinkStatus': 1}),
+                ('prepare_workspace', 'USB', {'IOLinkStatus': 3, **UNASSOCIATED})]:
+            with self.subTest(operation=operation, route=route, wifi=wifi):
+                sdk = WorkspaceSDK(wifi_replies=[wifi])
+                sdk.client.service.mux_device.connection_type = route
+                with patch.object(network_state_sidecar, '_probe_cellular', new_callable=AsyncMock) as probe:
+                    result = await self.run_prepare(sdk, operation, route)
+                probe.assert_not_awaited()
+                self.assertNotEqual(result['device']['network_status'], 'cellular')
+
+    async def test_verified_network_route_reports_wifi_without_wifi_or_pcap_queries(self):
+        for operation in ('prepare_device', 'prepare_workspace'):
+            with self.subTest(operation=operation):
+                sdk = WorkspaceSDK()
+                sdk.client.service.mux_device.connection_type = 'Network'
+                with patch('perfcollectios.device_network.prepare_network', new_callable=AsyncMock) as wifi, patch.object(
+                        network_state_sidecar, '_probe_cellular', new_callable=AsyncMock) as cellular:
+                    result = await self.run_prepare(sdk, operation, 'Network')
+                wifi.assert_not_awaited()
+                cellular.assert_not_awaited()
+                self.assertFalse(result['performance_ready'])
+                field = result['device']['fields']['network_status']
+                self.assertEqual((field['value'], field['semantics'], field['availability']),
+                                 ('wifi', 'paired_usbmux_network_transport', 'supported'))
+                self.assertEqual(field['observed_at']['clock_domain'], 'host.perf_counter')
+                self.assertEqual(result['device']['network_status'], 'wifi')
+                self.assertEqual('app_catalog' in result, operation == 'prepare_workspace')
+                self.assertIn('ram_read', sdk.calls)
 
     async def test_directory_open_lookup_or_close_failure_keeps_device_success(self):
         for options in ({'fail': 'connect'}, {'fail': 'lookup'}, {'close_fail': True}):

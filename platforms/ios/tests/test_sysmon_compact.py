@@ -1,0 +1,234 @@
+"""Native Sysmon equivalence on synthetic DATA, with opt-in local replay."""
+import base64
+import json
+import os
+from pathlib import Path
+import plistlib
+import random
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from perfcollectios.app_sync_diagnostic import _decode_packet
+from perfcollectios.capture_overhead import SysmonOverhead
+from bpylist2 import archiver
+from perfcollectios.continuous_codec import encode
+from perfcollectios.continuous_contract import (
+    DEFAULT_RAW_RETENTION_BYTES, MANUAL_END_CONDITION, PROJECTION_REF_ENCODING, validate_request,
+)
+from perfcollectios.continuous_lean import LeanArchive
+from perfcollectios.continuous_projection import Binding, Projector
+from perfcollectios.sysmon_compact import CompactSysmon
+from pymobiledevice3.dtx.ns_types import NSMutableArray
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL_REPLAY = 'PERFCOLLECT_IOS_LOCAL_SYSMON_FIXTURE'
+SELECTED_PID, SERVICE_PID = 42, 84
+SERVICE_IDENTITY = {'uniqueID': 601, 'startAbsTime': 120}
+PROCESS_ATTRIBUTES = ('pid', 'uniqueID', 'startAbsTime', 'cpuUsage', 'physFootprint', 'memResidentSize',
+                      'cpuTotalUser', 'cpuTotalSystem', 'procAge', 'fixtureFlag', 'fixtureText', 'fixtureData')
+NULL_PLACEHOLDER = '<synthetic Foundation NSNull>'
+FIELDS = {'Processes', 'SystemCPUUsage', 'CPUCount', 'EnabledCPUs', 'StartMachAbsTime', 'EndMachAbsTime'}
+
+
+def reduced(packet, pids):
+    def row(source):
+        result = {key: value for key, value in source.items() if key in FIELDS}
+        if 'Processes' in result:
+            keep = set(pids) | {str(pid) for pid in pids}
+            result['Processes'] = {key: value for key, value in result['Processes'].items() if key in keep}
+        return result
+    return type(packet)(row(v) for v in packet) if isinstance(packet, list) else row(packet)
+
+
+def synthetic_rows(index):
+    start = 1_000_000_000 * (index + 1)
+    window = {'StartMachAbsTime': start, 'EndMachAbsTime': start + 1_000_000_000}
+
+    def process(pid, identity, birth, load):
+        return NSMutableArray([pid, identity, birth, load, 1024 + pid, 512 + pid,
+                               125_000_000 * index, 5_000_000 * index, start,
+                               index % 2 == 0, 'fixture 样本', b'\x00\xff'])
+
+    processes = {pid: process(pid, pid * 13, 0, 0) for pid in range(100, 164)}
+    target_key = str(SELECTED_PID) if index % 2 else SELECTED_PID
+    processes[target_key] = process(SELECTED_PID, 2**63 + 18, 35,
+                                    NULL_PLACEHOLDER if index == 0 else 12.5 + index)
+    processes[SERVICE_PID] = process(SERVICE_PID, SERVICE_IDENTITY['uniqueID'],
+                                     SERVICE_IDENTITY['startAbsTime'], 1.0)
+    return [
+        {**window, 'CPUCount': 6, 'EnabledCPUs': 6, 'SystemCPUUsage': {
+            'CPU_TotalLoad': 13.25 + index, 'CPU_UserLoad': 10, 'CPU_SystemLoad': -1, 'CPU_NiceLoad': None},
+         'PerCPUUsage': NSMutableArray([0.5, 1.25]), 'Type': 0},
+        {**window, 'Processes': processes, 'Type': 1},
+    ]
+
+
+def synthetic_wires():
+    initial = plistlib.loads(archiver.archive(synthetic_rows(0)))
+    objects = initial['$objects']
+    null_index = objects.index(NULL_PLACEHOLDER)
+    objects[null_index] = {'$class': plistlib.UID(len(objects))}
+    objects.append({'$classname': 'NSNull', '$classes': ['NSNull', 'NSObject']})
+    for obj in objects:
+        if type(obj) is dict and obj.get('$classname') == 'NSDictionary':
+            obj.update({'$classname': 'NSMutableDictionary',
+                        '$classes': ['NSMutableDictionary', 'NSDictionary', 'NSObject']})
+    batch = NSMutableArray(row for i in range(1, 4) for row in synthetic_rows(i))
+    return plistlib.dumps(initial, fmt=plistlib.FMT_BINARY), archiver.archive(batch)
+
+
+def compact_request():
+    request = json.loads((ROOT / 'fixtures/continuous_request.json').read_bytes())
+    policy = request['continuous']
+    policy.update(schema_version=2, raw_retention_bytes=DEFAULT_RAW_RETENTION_BYTES,
+                  delivery_encoding=PROJECTION_REF_ENCODING, stop_policy='manual',
+                  end_condition=MANUAL_END_CONDITION, progress_timeout_s=3, duration_s=None)
+    policy['storage']['min_free_bytes'] = 1
+    return validate_request(request)
+
+
+def synthetic_binding(pid):
+    return Binding({'device_id': 'fixture-device', 'app_id': 'com.synthetic.metrics',
+                    'process_id': pid, 'target_generation': 0, 'process_instance': None})
+
+
+class NativeSysmonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.wires = synthetic_wires()
+        cls.original = [_decode_packet('data', wire) for wire in cls.wires]
+
+    def test_synthetic_packets_preserve_selected_types_system_and_batch_order(self):
+        pids = [SELECTED_PID, SERVICE_PID]
+        decoder = CompactSysmon(pids)
+        self.assertTrue(decoder.receipt()['enabled'], decoder.receipt())
+        kept = [decoder.project(wire) for wire in self.wires]
+        for rows, original in zip(kept, self.original):
+            self.assertIsNotNone(rows, decoder.receipt())
+            self.assertEqual(encode(rows), encode(reduced(original, pids)))
+        self.assertIs(type(kept[1]), NSMutableArray)
+        self.assertEqual(len(kept[1]), 6)
+        selected = kept[0][1]['Processes'][SELECTED_PID]
+        self.assertIs(type(selected), NSMutableArray)
+        self.assertEqual(selected[1], 2**63 + 18)
+        self.assertIsNone(selected[3])
+        self.assertIs(selected[9], True)
+        self.assertEqual(selected[10:], ['fixture 样本', b'\x00\xff'])
+        self.assertEqual(set(kept[0][1]['Processes']), {SELECTED_PID, SERVICE_PID})
+        self.assertEqual(decoder.receipt()['native_packets'], 2)
+        self.assertEqual(decoder.receipt()['fallback_packets'], 0)
+
+    @unittest.skipUnless(os.environ.get(LOCAL_REPLAY), f'Set {LOCAL_REPLAY} to opt in to local device DATA')
+    def test_optional_local_original_data_matches_sdk(self):
+        fixture = json.loads(Path(os.environ[LOCAL_REPLAY]).read_bytes())
+        pid = fixture.get('pid', fixture.get('selected_pid'))
+        decoder = CompactSysmon([pid])
+        keys = ('initial_DATA_base64', 'batch_DATA_base64')
+        count = 0
+        for key in keys:
+            if key not in fixture:
+                continue
+            with self.subTest(packet=key):
+                wire = base64.b64decode(fixture[key], validate=True)
+                kept = decoder.project(wire)
+                self.assertIsNotNone(kept, decoder.receipt())
+                self.assertEqual(encode(kept), encode(reduced(_decode_packet('data', wire), [pid])))
+                count += 1
+        self.assertGreater(count, 0, 'Local fixture must contain original Sysmon DATA')
+
+    def test_synthetic_projection_evidence_identity_windows_and_overhead_match(self):
+        declared = [{'pid': SERVICE_PID, 'role': 'collector_service', 'label': 'offline fixture',
+                     'instance': SERVICE_IDENTITY, 'identity_ref': {'kind': 'fixture'}}]
+        results = []
+        with tempfile.TemporaryDirectory() as directory:
+            for native in (False, True):
+                archive = LeanArchive(Path(directory) / ('native' if native else 'sdk'), compact_request())
+                source = archive.sources['sysmon']
+                binding = synthetic_binding(SELECTED_PID)
+                projector = Projector(source, binding, process_attrs=PROCESS_ATTRIBUTES,
+                                      overhead=SysmonOverhead(declared), native_sysmon=native, synthetic=True)
+                try:
+                    for i, wire in enumerate(self.wires, 1):
+                        entry = source.append_native('data', wire, i*1_000_000_000)
+                        self.assertEqual(entry['_retained_raw'], wire)
+                        projector.process(entry)
+                    source.finish_raw()
+                    projector.finish()
+                    results.append(({path.relative_to(archive.root): path.read_bytes()
+                                     for path in archive.root.glob('segments/sysmon/*/*.jsonl')},
+                                    binding.native_instance, source.observations, source.derived_seq))
+                    self.assertEqual(source.observations, 4)
+                    self.assertEqual(binding.native_instance, {'uniqueID': 2**63 + 18, 'startAbsTime': 35})
+                    if native:
+                        self.assertEqual(projector.sysmon_decoder.receipt()['native_packets'], 2)
+                finally:
+                    source.close_files()
+                    archive.close()
+        self.assertEqual(*results)
+
+    def test_unsupported_class_or_corrupt_bounds_use_existing_fallback(self):
+        from bpylist2 import archiver
+        decoder = CompactSysmon([42])
+        wire = archiver.archive({'Processes': {42: [42, 100]},
+                                 'unused': {'opaque': 'retained only in raw bytes'}})
+        legacy = _decode_packet('data', wire)
+        archive = plistlib.loads(wire)
+        entry = archive['$objects'][archive['$top']['root'].data]
+        names = entry['NS.keys']
+        unused = next(entry['NS.objects'][i] for i, ref in enumerate(names)
+                      if archive['$objects'][ref.data] == 'unused')
+        archive['$objects'][unused.data] = plistlib.UID(0)
+        # UID stored as an object decodes to a raw UID and must fall back.
+        altered = plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)
+        for data in (wire[:-1], wire[:7], wire[:-8] + b'\xff'*8, altered):
+            self.assertIsNone(decoder.project(data), data[:8])
+        self.assertEqual(decoder.project(wire), reduced(legacy, [42]))
+
+        from datetime import datetime
+        archive['$objects'][unused.data] = datetime(2026, 1, 1)
+        dated = plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = LeanArchive(Path(directory) / 'capture', compact_request())
+            source = evidence.sources['sysmon']
+            projector = Projector(source, synthetic_binding(42),
+                                  process_attrs=['pid', 'physFootprint'], native_sysmon=True, synthetic=True)
+            try:
+                with patch('perfcollectios.app_sync_diagnostic._decode_packet', wraps=_decode_packet) as sdk:
+                    projector.process(source.append_native('data', dated, 1))
+                sdk.assert_called_once_with('data', dated)
+                self.assertEqual(projector.sysmon_decoder.receipt()['fallback_packets'], 1)
+                self.assertEqual(source.observations, 1)
+            finally:
+                source.close_files()
+                evidence.close()
+
+    def test_typed_pid_keys_keep_ambiguity_and_never_select_noncanonical_strings(self):
+        from bpylist2 import archiver
+        decoder = CompactSysmon([42])
+        wire = archiver.archive({'Processes': {42: [42], '42': [4], '042': [9],
+                                              7: [7], '41': [41]}})
+        self.assertEqual(decoder.project(wire), {'Processes': {42: [42], '42': [4]}})
+
+    def test_corrupt_reference_fuzz_cannot_escape_c_bounds(self):
+        from bpylist2 import archiver
+        decoder = CompactSysmon([42])
+        self.assertTrue(decoder.receipt()['enabled'])
+        sample = archiver.archive({'Processes': {42: [42, 50]}, 'CPUCount': 6})
+        rng = random.Random(20261119)
+        for _ in range(1000):
+            data = bytearray(sample)
+            for repeat in range(rng.randint(1, 5)):
+                offset = rng.randrange(len(data))
+                data[offset] = rng.randrange(256)
+            decoder.project(bytes(data))
+
+    def test_missing_or_unverified_dll_disables_native_without_loading_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / 'missing.dll'
+            self.assertEqual(CompactSysmon([42], dll=missing).reason, 'native_artifact_unavailable')
+            missing.write_bytes(b'wrong artifact')
+            with patch('perfcollectios.sysmon_compact.ct.CDLL', side_effect=AssertionError('unverified DLL')):
+                decoder = CompactSysmon([42], dll=missing)
+            self.assertEqual(decoder.reason, 'native_artifact_hash_mismatch')
+            self.assertIsNone(decoder.project(b'fixture'))

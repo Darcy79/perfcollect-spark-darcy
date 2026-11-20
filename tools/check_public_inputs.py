@@ -11,8 +11,8 @@ import zipfile
 from make_zip import IOS_DECODERS
 
 ROOT = Path(__file__).resolve().parent.parent
-DLLS = {f"platforms/ios/native/{name}/build/activity_decoder.dll": digest
-        for name, digest in IOS_DECODERS.items()}
+DLLS = {f"platforms/ios/native/{relative}": digest
+        for relative, digest in IOS_DECODERS.items()}
 LOCAL_PARTS = {"docs-local", ".git", "output", "probe-output", "device_observed", ".venv-ios"}
 IDENTIFIER = re.compile(rb"(?<![A-Za-z0-9])0000[0-9A-Fa-f]{4}-[0-9A-Fa-f]{16}(?![A-Za-z0-9])")
 

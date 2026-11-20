@@ -738,7 +738,7 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 #workspace-target-slot .tb-label { flex-basis: 100%; color: #edf5fb; font-size: 17px; font-weight: 600; }
 #workspace-target-slot #tb-select { flex: 1; width: auto; min-width: 0; max-width: none; font-size: 14px; min-height: 42px; padding: 8px 10px; border-color: #415b6c; border-radius: 9px; }
 #workspace-target-slot #tb-refresh { height: 40px; width: 40px; border-radius: 8px; }
-#workspace-target-slot #tb-status { flex-basis: 100%; white-space: normal; font-size: 12px; overflow-wrap: anywhere; }
+#workspace-target-slot #tb-app-status, #workspace-target-slot #tb-status { flex-basis: 100%; white-space: normal; font-size: 12px; overflow-wrap: anywhere; }
 #workspace-prelude .wizard-layer { line-height: 1.6; overflow-wrap: anywhere; color: #a0b8c8; }
 #workspace-prelude .wizard-foot { gap: 12px; margin-top: 24px; }
 #workspace-prelude #wz-start { margin-left: auto; }
@@ -830,8 +830,8 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 /* Shared platform views use the existing Android dashboard components. */
 .platform-metric-grid { margin:16px 0; min-width:0; }
 .platform-chart-stack { display:flex; flex-direction:column; gap:16px; }
-.live-status-row { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-.live-status-row a { font-size:12px; }
+#platform-live-state:empty{display:none}
+.live-tools a{margin-left:12px;font-size:12px}
 #platform-live .platform-metric-grid { margin:12px 0 0; }
 .platform-metric-detail { font-size:11px; color:#78909c; margin:4px 0; }
 .platform-metric-detail pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:10px; }
@@ -941,6 +941,11 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .workbench-ui .summary .item:hover{transform:none}
 .workbench-ui .summary .item .k{color:#99acbc;white-space:normal;font-size:11px;line-height:1.6}
 .workbench-ui .summary .item .v{font-size:24px;font-variant-numeric:tabular-nums;color:#e4edf4;letter-spacing:-.4px;line-height:1.5}
+.workbench-ui:not(.history-ui) .summary .v{white-space:nowrap}
+@media(min-width:901px){
+  .workbench-ui:not(.history-ui) .summary:not([hidden]){display:flex;flex-wrap:wrap;row-gap:14px}
+  .workbench-ui:not(.history-ui) .summary .item{flex:1 1 104px;min-width:min-content;padding-inline:10px}
+}
 .workbench-ui .summary .item:first-child .v{color:#74d9f8}
 .workbench-ui .summary .item .v small{font-size:11px;color:#99acbc;letter-spacing:0}
 .metric-note{font-size:11px;color:#99acbc;margin-top:2px}
@@ -992,6 +997,7 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 
 .transport-glyph { width:14px; height:14px; margin-right:4px; vertical-align:-2px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
 .network-status .network-symbol { order:1; }
+.workbench-ui:is([data-workspace-phase="running"], [data-workspace-phase="saving"], [data-workspace-phase="completed"]) #st-network-field:not([hidden]) { display:inline-flex; align-items:center; }
 .history-ui header { display:flex; align-items:center; padding:10px 20px; min-height:48px; }
 .history-ui header #status-bar { width:auto; margin:0; }
 @media (min-width:901px) {
@@ -1001,3 +1007,5 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
   .history-ui .run-list { position:static; align-self:stretch; max-height:none; }
   .history-ui .report-main { overflow:auto; min-height:0; }
 }
+
+#tb-app-status:empty { display: none; }

@@ -6,6 +6,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 
 WARMUP_TTL_S = 120
 WARMUP_HANDOFF_S = 3
@@ -271,10 +272,9 @@ def main():
         # Delivery runs in its own executor while sources may still be starting.
         with ipc_lock:
             return emit_locked(point)
+    next_sidecar_check = 0.0
     def emit_locked(point):
-        nonlocal sequence
-        temperatures()
-        networks()
+        nonlocal sequence, next_sidecar_check
         line = json.dumps({'point': point, 'seq': sequence}, ensure_ascii=False, allow_nan=False)
         if len(line.encode('utf-8')) > 1024**2:
             raise ValueError('IPC point exceeds bound')
@@ -283,6 +283,12 @@ def main():
         if ack != {'ack': sequence}:
             raise ValueError('Public durable ACK mismatch')
         sequence += 1
+        # Sidecars have their own timestamps and terminal drain. Check their
+        # committed prefixes after the primary point is durable, at most 2 Hz.
+        if time.monotonic() >= next_sidecar_check:
+            temperatures()
+            networks()
+            next_sidecar_check = time.monotonic() + 0.5
         return True
     def accept_target(target):
         print(json.dumps({'owned_target':target},ensure_ascii=False,allow_nan=False),flush=True)

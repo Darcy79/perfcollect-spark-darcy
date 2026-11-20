@@ -146,8 +146,13 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
     elif callable(getattr(backend,'set_capture_options',None)):
         backend.set_capture_options({})
     # Revalidate the selected transport before creating any session files.
-    revalidate = getattr(backend, 'revalidate_connection', None)
-    (revalidate if callable(revalidate) else backend.prepare)(serial)
+    prepare_ordinary = getattr(backend, 'prepare_ordinary_capture', None)
+    if callable(prepare_ordinary) and route is None and selected_process is None and scene is None:
+        collect_ordinary = prepare_ordinary(serial, stop)
+    else:
+        revalidate = getattr(backend, 'revalidate_connection', None)
+        (revalidate if callable(revalidate) else backend.prepare)(serial)
+        collect_ordinary = None
     validate_target = getattr(backend, 'validate_target', None)
     if callable(validate_target):
         validate_target(serial, request['name'], stop)
@@ -209,14 +214,14 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                 if event['event']=='diagnostic' and event['payload'].get('kind')=='ios_network_state_v1' and not ack['duplicate']:
                     from ios_network_state import device_state
                     info=dict(web.status.get('device_info') or {})
-                    info['network_state']=device_state(event['payload']['observation'])
+                    info['network_state']=device_state(event['payload']['observation'],info.get('network_state'))
                     web.set_status(device_info=info)
                 if event['event']=='diagnostic' and event['payload'].get('kind')=='ios_sidecar_status_v1' and not ack['duplicate']:
                     payload=event['payload']
                     states=dict(web.status.get('platform_sidecar_states') or {})
                     states[payload['source']]={k:payload[k] for k in ('availability','reason','point_count')}
                     web.set_status(platform_sidecar_states=states)
-                    if payload['source']=='network_state':
+                    if payload['source']=='network_state' and not (web.status.get('device_info') or {}).get('network_state'):
                         info=dict(web.status.get('device_info') or {})
                         info['network_state']={'state':'unknown','availability':'unavailable','reason':payload['reason']}
                         web.set_status(device_info=info)
@@ -227,6 +232,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                     web.set_status(platform_samples=receiver.count,
                                    **live.accept(event["payload"]["samples"], time.time(),
                                                  received_monotonic_ns=received_ns,
+                                                 readonly_status=True,
                                                  persist_ms=(persisted_ns - received_ns) / 1000000))
                 return ack
             try:
@@ -242,7 +248,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                 elif scene is not None:
                     backend.collect_hosted_scene(session_id, serial, request["name"], scene, emit, stop)
                 else:
-                    backend.collect(session_id, serial, request["name"], emit, stop)
+                    (collect_ordinary or backend.collect)(session_id, serial, request["name"], emit, stop)
             finally:
                 # Exiting the backend does not imply success or output closure.
                 web.set_status(platform_backend_exited=True)

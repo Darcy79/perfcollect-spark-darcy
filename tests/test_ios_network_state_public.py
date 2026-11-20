@@ -21,6 +21,14 @@ class NetworkStateTests(unittest.TestCase):
         point['state']='cellular'
         with self.assertRaises(ValueError):validate(point,0)
 
+    def test_unconfirmed_cellular_scan_preserves_wifi_observation(self):
+        scan=dict(observation(),state='unknown',basis='cellular_traffic_with_wifi_unassociated',
+                  reason='cellular_probe_framed_byte_limit',availability='unknown')
+        self.assertEqual(device_state(scan)['state'],'wifi_not_associated')
+        confirmed=device_state(dict(observation(),state='cellular'))
+        self.assertEqual(device_state(scan,confirmed),confirmed)
+        self.assertEqual(device_state(dict(scan,observed_host_perf_ns=None),confirmed),confirmed)
+
     def test_network_durable_event_preserves_metric_count(self):
         case=fixture.ContinuousBackendTests();case.setUp()
         try:
@@ -48,3 +56,18 @@ class NetworkStateTests(unittest.TestCase):
             self.assertEqual(aux[0]['payload']['observation'],observation())
             self.assertEqual([r['payload']['observation']['state'] for r in aux],['wifi','cellular','wifi'])
         finally:case.tearDown()
+
+    def test_worker_does_not_repeat_prepared_connection_network_query(self):
+        from unittest.mock import Mock
+        case=fixture.ContinuousBackendTests();case.setUp()
+        try:
+            backend=case.backend
+            worker=Mock()
+            backend._continuous_worker=worker
+            callback=Mock()
+            for state in ('cellular','wifi_associated','unknown'):
+                backend._device_info['example']={'network_state':{'state':state}}
+                backend._run_continuous('example','example.app',case.root,case.stop,on_network_state=callback)
+                self.assertIsNone(worker.call_args.kwargs['on_network_state'])
+        finally:
+            case.tearDown()

@@ -48,6 +48,7 @@ from capture_storage import DETAILS_DIRECTORY, DETAIL_SUFFIXES, report_detail_pa
 from timeline_annotations import AnnotationStore
 from run_lock import is_run_active
 from report_view import enhance_served_report
+from frame_tails import FrameTails
 from sample_diagnostics import load_diagnostics
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
@@ -227,6 +228,7 @@ class WebServer:
         self.port = port
         self.process_pattern = process_pattern
         self.output_dir = os.path.abspath(output_dir)
+        self.frame_tails = FrameTails()
         self.latest = []            # 环形缓冲
         self._seq = 0               # 采样序号：SSE 用它作增量游标（替代 count）
         self.status = {"running": False, "device": "", "pid": None,
@@ -321,6 +323,8 @@ class WebServer:
             self._seq += 1
             row["_seq"] = self._seq
             self.latest.append(row)
+            self.frame_tails.add(row.get("frame_intervals_ns"), row.get("target"))
+            self.status["android_frame_tails"] = self.frame_tails.summary()
             # Android short-window counts are already disjoint report windows.
             # Keep their totals outside the bounded drawing ring.
             summary = row.get('fps_window_summary') or {}
@@ -501,6 +505,8 @@ class WebServer:
         with self._lock:
             self.latest = []
             self.status.pop('android_session_jank', None)
+            self.frame_tails = FrameTails()
+            self.status.pop('android_frame_tails', None)
 
     def list_device_apps(self, force=False):
         provider = self.platform_apps
@@ -905,7 +911,7 @@ class WebServer:
                 if not re.match(r"^[A-Za-z0-9._:]+$", package):
                     return False, "包名不合法（仅允许字母、数字、点、下划线、冒号）"
                 if not server.switch_cb:
-                    return False, "未运行采集器，无法切换目标（请用 start_perfcollect.bat 启动后再切换）"
+                    return False, "未运行采集器，无法切换目标（请用 PerfCollect.exe 启动后再切换）"
                 with server._lock:
                     capabilities = server.status.get('target_capabilities')
                     phase = server.status.get('phase')

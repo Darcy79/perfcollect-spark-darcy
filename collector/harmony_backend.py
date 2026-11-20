@@ -70,9 +70,22 @@ class HarmonyBackend:
         self._discovery_models = {}
 
     def reset(self):
+        self.close_warmup()
         self._device_info.clear()
         self._process_scope = None
         self._app_snapshot = None
+
+    def warmup(self, serial):
+        self.close_warmup()
+        if getattr(self, 'capture_profile', None) == 'app_recording':
+            self._app_help = self.adapter.open_app_help_session(serial)
+            self._app_help.start()
+
+    def close_warmup(self):
+        session = getattr(self, '_app_help', None)
+        if session is not None:
+            self._app_help = None
+            session.close()
 
     def set_process_evidence_root(self, root):
         self._process_evidence_root = Path(root)
@@ -233,6 +246,7 @@ class HarmonyBackend:
         return result.stdout.strip() if result.ok else None
 
     def prepare(self, serial):
+        self.close_warmup()
         self._device_info.pop(serial, None)
         result = self.adapter.preflight(serial, include_metadata=True)
         if result.get('status') != 'ready':
@@ -250,7 +264,48 @@ class HarmonyBackend:
             'connection':{'label':(metadata.get('transport') or {}).get('value') or 'HDC'},
             'metadata': deepcopy(metadata),
         }
+        network = metadata.get('network_state')
+        if (metadata.get('transport') or {}).get('value') == 'tcp':
+            network = {'state': 'wifi', 'display_label': 'Wi-Fi', 'source': 'hdc_transport'}
+        if not isinstance(network, dict):
+            network = {'state': 'unknown', 'display_label': '网络未获取'}
+        self._device_info[serial]['network_state'] = deepcopy(network)
         return serial
+
+    def revalidate_connection(self, serial):
+        info = self._device_info.get(serial)
+        if not info:
+            return self.prepare(serial)
+        result = self.adapter.preflight(serial, include_metadata=False)
+        target = result.get('target') or {}
+        if result.get('status') != 'ready' or target.get('connect_key') != serial:
+            self.reset()
+            raise RuntimeError('Harmony设备连接复核失败：' + str(result.get('failure') or result.get('status')))
+        old_transport = (info['metadata'].get('transport') or {}).get('value')
+        new_transport = (target.get('metadata', {}).get('transport') or {}).get('value')
+        if not new_transport or new_transport != old_transport:
+            self.reset()
+            return self.prepare(serial)
+        return serial
+
+    def prepare_ordinary_capture(self, serial, stop):
+        from concurrent.futures import ThreadPoolExecutor
+        from functools import partial
+        device = self._device_info.get(serial)
+        if self.capture_profile != 'app_recording' or device is None:
+            self.revalidate_connection(serial)
+            return self.collect
+        # Both reads address this exact HDC key. Use their results together only
+        # if revalidation retained the prepared connection and metadata.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            query = executor.submit(self.adapter.recording_target_snapshot, serial, stop_event=stop)
+            self.revalidate_connection(serial)
+            if self._device_info.get(serial) is not device or stop.is_set():
+                return self.collect
+            snapshot = query.result()
+        if snapshot.get('status') != 'complete':
+            return self.collect
+        return partial(self._collect_recording, startup_snapshot=snapshot)
 
     def apps(self, serial):
         # Fresh scopes, no label cache: language/user identity is not verified.
@@ -342,19 +397,26 @@ class HarmonyBackend:
             spool_directory=self._capture_path.parent/'owned-raw',apps_response=native,
             help_response=help_response,authorized=True,allow_unverified_remote_stop=True)
 
-    def _collect_recording(self, session_id, serial, package, emit, stop):
+    def _collect_recording(self, session_id, serial, package, emit, stop, *, startup_snapshot=None):
         from dataclasses import asdict
         if not hasattr(self, '_capture_path'):
             raise RuntimeError('采集原文目录未配置。')
         generation = str(uuid.uuid4())
-        native = self.adapter.apps(serial, stop_event=stop, include_labels=False)
         if stop.is_set():
             raise RuntimeError('采集已取消，未启动设备命令。')
-        help_response = self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
+        session = getattr(self, '_app_help', None)
+        help_response = session.get(serial) if session is not None else self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
+        if stop.is_set():
+            raise RuntimeError('采集已取消，未启动设备命令。')
         scope = {'folder':self._capture_path.parent / ('preparation-'+generation)}
         scope['folder'].mkdir(exist_ok=False)
-        self._save_process_evidence(scope,'app-processes.json',native)
         self._save_process_evidence(scope,'help.json',asdict(help_response))
+        native = startup_snapshot
+        if native is None:
+            native = self.adapter.recording_target_snapshot(serial, stop_event=stop)
+        if stop.is_set():
+            raise RuntimeError('采集已取消，未启动设备命令。')
+        self._save_process_evidence(scope,'app-processes.json',native)
         prepared = self.adapter.prepare_app_recording(native,session_id,serial,package,
             help_response=help_response,connection_generation=generation,
             **{'include_'+name:True for name in ('temperature','fps','network','gpu')

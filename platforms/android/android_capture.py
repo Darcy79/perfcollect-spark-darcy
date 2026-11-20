@@ -14,6 +14,7 @@ from cpu_probe import validate_probe_options
 from android_runtime import AndroidRuntime
 from sampling import MetricMailbox
 from android_aggregation import SampleAggregator
+from .android_sampling import android_record_sink
 from sampling_config import load_sampling_intervals
 from target_context import TargetContext
 from target_switcher import TargetSwitcher
@@ -158,7 +159,10 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
         port = ui.port
         if session.shutdown_requested:
             ui.close_workspace()
-        ui.set_status(connection=connection, device=adb.serial)
+        ui.set_status(connection=connection, device=adb.serial, device_info={
+            "connection": dict(connection),
+            "network_state": dict(getattr(prepared_connection, "network_state", {"state": "unknown"})),
+        })
 
         def _stop_capture():
             """看板 POST /api/stop：请求停止，并中止后台应用名解析。"""
@@ -398,6 +402,7 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
             "sampling": sampling_info,
             "sample_recording": {"schema_version": 1, "directory": DETAILS_DIRECTORY, "suffix": ".samples.jsonl"},
             "fps_window_mode": "preserved",
+            "frame_interval_mode": "surfaceflinger_observed",
             "metric_freshness_mode": "sampled_at",
             "cores": cores,
             "proc_name": target_context.state().proc_name or package,
@@ -406,7 +411,7 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
         samples_file = report_detail_path(out_file, ".samples.jsonl", create_directory=True)
         sample_recording = SampleRecording(samples_file, sampling_info=sampling_info).start()
         outputs.own(sample_recording.writer.close)
-        target_context.set_record_sink(sample_recording.record)
+        target_context.set_record_sink(android_record_sink(sample_recording.record))
         if sampling_info["experimental_cpu_cadence"]:
             print("[!] 使用自定义 CPU 查询周期；实际周期与开销需真机验证，不代表精度保证。")
         print(f"[*] 开始采集（间隔 {args.interval}s，{'Ctrl+C 停止' if not args.duration else f'{args.duration}s'}）")
@@ -478,7 +483,8 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
                     metric_mailbox, sampler_intervals, drain_keys=("fps",))
                 runtime.observe_target(target_state, max(0.0, (ts - start) * 1000.0))
                 row = sample_aggregator.build(
-                    ts, target_state.package, latest, pending, dropped)
+                    ts, target_state.package, latest, pending, dropped,
+                    target_generation=target_state.generation)
 
                 # 运行健康状态只计算状态沿；ADB/Web/落盘副作用仍由主流程执行。
                 health = runtime_health.update(row)

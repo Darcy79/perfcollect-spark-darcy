@@ -5,6 +5,7 @@ import os
 
 from export_report import export_csv_atomic, export_html, load_rows
 from report_outputs import ArtifactResult, ReportExportResult
+from .android_frame_history import restore_android_frame_intervals as restore_android_frame_intervals
 
 
 def export_android_outputs(jsonl_path, generate_csv=True, emit=print):

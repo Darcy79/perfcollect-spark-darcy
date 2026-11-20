@@ -148,7 +148,7 @@ class TestWirelessOperations(unittest.TestCase):
         self.assertFalse((Path(__file__).resolve().parents[1] / "start_wireless.bat").exists())
         self.assertNotIn("start_dashboard.bat", paths)
         self.assertNotIn("collector/dashboard.py", paths)
-        self.assertIn("start_perfcollect.bat", paths)
+        self.assertIn("PerfCollect.exe", paths)
         self.assertNotIn("start_ios_perfcollect.bat", paths)
         self.assertNotIn("start_harmony_scenario_probe.bat", paths)
         self.assertIn("tools/start_ios_workspace.ps1", paths)

@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
@@ -105,6 +105,30 @@ class OptionalMetricsWindowTests(unittest.TestCase):
             self.assertEqual((0,'count','unknown','window_count',['sum']),
                 tuple(m[key][field] for field in ('value','unit','scope','statistic'))+(m[key]['view']['summary'],))
         self.assertEqual('unverified',self.events[0]['payload']['optional_metric_request']['combination_validation'])
+
+    def test_native_finite_window_projects_intervals_without_leaking_into_probes(self):
+        events = []
+        with patch('perfcollectharmony.hdc.bounded_runner', side_effect=self.producer()):
+            result = self.adapter.collect_app_window(self.request, events.append, apps_response=self.apps,
+                help_response=self.help, authorized=True, allow_unverified_remote_stop=True)
+        self.assertEqual(('complete', 5), (result.status, result.sample_count))
+        for event in events:
+            if event['event'] == 'sample_batch':
+                sample, = event['payload']['samples']
+                self.assertEqual([16666666, 33333333], sample['frame_intervals_ns'])
+                self.assertEqual('unknown', sample['metrics']['frame_intervals_ns']['scope'])
+            else:
+                self.assertNotIn('frame_intervals_ns', event['payload'])
+        probe_events = []
+        with patch('perfcollectharmony.hdc.bounded_runner', side_effect=self.producer()):
+            self.adapter.probe_stream(self.request, probe_events.append, apps_response=self.apps,
+                help_response=self.help, authorized=True)
+        probe_samples = [sample for event in probe_events if event['event'] == 'sample_batch'
+                         for sample in event['payload']['samples']]
+        self.assertEqual(5, len(probe_samples))
+        self.assertTrue(all('frame_intervals_ns' not in sample for sample in probe_samples))
+        self.collect()
+        self.assertTrue(all('frame_intervals_ns' not in sample for sample in self.samples()))
 
     def test_missing_na_invalid_optional_metrics_do_not_zero_or_drop_cpu_pss(self):
         for fields,reason in (({},'missing_field'),(dict.fromkeys(('fps','fpsJitters','networkUp','gpuLoad'),'NA'),'unknown_na'),

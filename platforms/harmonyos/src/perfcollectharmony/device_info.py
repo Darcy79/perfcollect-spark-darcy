@@ -70,6 +70,26 @@ def _hardware_values(response):
     return result
 
 
+def network_state_from_routes(stdout):
+    """Classify only observed device default routes across routing tables."""
+    cellular = False
+    for line in stdout.splitlines():
+        tokens = line.split()
+        if not tokens or tokens[0] != 'default' or 'linkdown' in tokens or tokens.count('dev') != 1:
+            continue
+        index = tokens.index('dev') + 1
+        if index == len(tokens):
+            continue
+        interface = tokens[index]
+        if re.fullmatch(r'wlan[0-9]+', interface):
+            return {'state': 'wifi_associated', 'display_label': 'Wi-Fi'}
+        if interface.startswith(('rmnet', 'ccmni', 'pdp')):
+            cellular = True
+    if cellular:
+        return {'state': 'cellular', 'display_label': '移动网络'}
+    return None
+
+
 def target_metadata(target):
     transport = target.transport if target.transport in ('usb', 'tcp', 'uart') else None
     return {**{name: field(None, None, 'metadata_not_requested') for name in HARDWARE_FIELDS},

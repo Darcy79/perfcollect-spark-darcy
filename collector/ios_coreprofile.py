@@ -2,6 +2,8 @@
 import math
 from metric_registry import validate_view
 
+MAX_FRAME_INTERVALS = 4096
+MAX_SAFE_NS = 2**53 - 1
 SOURCE = 'CoreProfile.KDebug.0x31800318'
 KEYS = ('fps.coreprofile_system_graphics', 'jank.coreprofile_system_graphics',
         'jank.coreprofile_system_graphics_big', 'stutter.coreprofile_system_graphics')
@@ -15,6 +17,11 @@ def validate_metrics(sample, previous=None):
     if set(metrics) != set(KEYS):
         raise ValueError('CoreProfile requires exactly four coherent metrics')
     window = sample.get('native_window')
+    payload = sample.get('payload', {})
+    if not isinstance(payload, dict):
+        raise ValueError('Invalid CoreProfile sample payload')
+    if window is None and ('frame_intervals_ns' in payload or 'frame_intervals_unavailable_reason' in payload):
+        raise ValueError('CoreProfile intervals require a complete native window')
     expected = [None] * 4
     weight = None
     next_window = previous
@@ -49,6 +56,17 @@ def validate_metrics(sample, previous=None):
         if previous and (segment<previous[0] or (segment==previous[0] and
                 (begin<previous[1] or (numer,denom)!=previous[2:]))):
             raise ValueError('overlapping or regressed CoreProfile windows')
+        if 'frame_intervals_ns' in payload:
+            intervals = payload['frame_intervals_ns']
+            if (type(intervals) is not list or not 1 <= count == len(intervals) <= MAX_FRAME_INTERVALS or
+                    any(type(ns) is not int or not 1 <= ns <= MAX_SAFE_NS for ns in intervals) or
+                    abs(sum(intervals) * denom - elapsed * numer) > count * denom or
+                    'frame_intervals_unavailable_reason' in payload):
+                raise ValueError('CoreProfile frame intervals disagree with native window')
+        elif 'frame_intervals_unavailable_reason' in payload:
+            if (payload['frame_intervals_unavailable_reason'] != 'interval_budget_exceeded' or
+                    (count <= MAX_FRAME_INTERVALS and elapsed * numer <= MAX_SAFE_NS * denom)):
+                raise ValueError('Invalid CoreProfile frame interval budget reason')
         weight = elapsed*numer/denom
         expected = [count*1e9/weight, jank, big, jank_ticks/elapsed if classified else None]
         next_window = (segment,end,numer,denom)

@@ -133,9 +133,10 @@ class BatchReceiver:
             self.stream.close()
             raise
 
-    def _write(self, value):
+    def _write(self, value, raw=None):
         try:
-            raw = encoded(value)
+            if raw is None:
+                raw = encoded(value)
             if self.platform == 'harmonyos':
                 raw = storage_record(value, raw)
             raw += b"\n"
@@ -347,9 +348,9 @@ class BatchReceiver:
             sequence = point.pop('seq',None)
             point['sample'] = payload['samples'][0]
             self.admission.admit({'seq':sequence,'point':point},
-                lambda sample,refs: self._write(event) or {'durable':True})
+                lambda sample,refs: self._write(event, raw) or {'durable':True})
         else:
-            self._write(event)
+            self._write(event, raw)
         if pending_admission is not None:self.admission = pending_admission
         if network_clock is not None:
             self.network_count+=1;self.network_clock=network_clock
@@ -447,4 +448,6 @@ def read_report_rows(path, *, verify_evidence=True):
                     'reason': '图表已读取；完整原始证据可单独校验'})
             return rows
         stream.seek(0)
-        return [json.loads(line) for line in stream if line.strip()]
+        rows = [json.loads(line) for line in stream if line.strip()]
+    from builtin_platforms import restore_legacy_report_rows
+    return restore_legacy_report_rows(path, rows)

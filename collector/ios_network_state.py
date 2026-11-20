@@ -16,8 +16,18 @@ def validate(observation, seq, previous=None):
         raise ValueError('Network state requires supported observation')
     return stamp
 
-def device_state(observation):
+def device_state(observation, previous=None):
     state=observation['state']
-    return {'state':state,'display_label':{'wifi':'Wi-Fi','cellular':'蜂窝网络','unknown':'网络未获取'}[state],
+    if state=='unknown':
+        if (observation.get('observed_host_perf_ns') is not None and
+                (observation.get('basis')=='cellular_traffic_with_wifi_unassociated' or
+                 observation.get('reason') in ('wifi_link_inactive','wifi_not_associated'))):
+            if previous and previous.get('state')=='cellular':
+                return deepcopy(previous)
+            state='wifi_not_associated'
+        elif previous:
+            return deepcopy(previous)
+    return {'state':state,'display_label':{'wifi':'Wi-Fi','cellular':'移动网络','unknown':'网络未获取',
+            'wifi_not_associated':'Wi-Fi 未连接'}[state],
             'observed_at':{'clock_domain':'host.perf_counter','unit':'ns','value':observation.get('observed_host_perf_ns')},
             'source':observation.get('source'),'semantics':observation.get('basis')}

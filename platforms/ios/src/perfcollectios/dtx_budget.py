@@ -19,6 +19,7 @@ MAX_ASSEMBLY_BYTES = 512 * 1024
 MAX_QUEUE = 8
 MAX_QUEUE_WAIT_S = .25
 COREPROFILE_DRAIN_TIMEOUT_S = 1.0
+COREPROFILE_IDENTIFIER = 'com.apple.instruments.server.services.coreprofilesessiontap'
 MAX_CHANNELS = 8
 MAX_PENDING_REPLIES = 16
 # Continuous Sysmon is a full process snapshot/batch, not an Activity VM
@@ -59,6 +60,7 @@ class BudgetState:
         self.rejection = None
         self.queue_waits = 0
         self.queue_wait_completions = 0
+        self.coreprofile_isolation = False
         self.frame_drain_waits = self.frame_drain_completions = 0
         self.stream_session=False; self.progress_wire_bytes=0; self.progress_fragments=0; self.durable_progress=0
         self.transport_profile = 'legacy'
@@ -70,6 +72,7 @@ class BudgetState:
         if profile != 'continuous_metrics_v1':
             raise ValueError('Unsupported explicit DTX transport profile')
         self.transport_profile = profile
+        self.coreprofile_isolation = coreprofile
         self.channel_roles = CONTINUOUS_CHANNEL_ROLES
         if coreprofile:
             self.channel_roles = dict(self.channel_roles)
@@ -91,13 +94,15 @@ class BudgetState:
         code=(-wire if conversation is not None and conversation%2==0 else wire) if type(wire) is int else None
         channel=getattr(connection,'_channels',{}).get(code)
         role=self.channel_roles.get(getattr(channel,'identifier',None),('unreviewed',0))[0]
+        retired=(conversation==0 and code in getattr(connection,'_perfcollect_retired_coreprofile',{}))
+        if retired:role='coreprofile'
         return {'wire_channel_code':wire,'registered_channel_code':code,'channel_role':role,
-            'conversation_index':conversation,'registry_bound':channel is not None,
+            'conversation_index':conversation,'registry_bound':channel is not None,'retired_coreprofile':retired,
             'attribution':'registered wire channel; not the observing source'}
 
     def message_limit(self, connection, fragment):
         origin=self.message_origin(connection,fragment)
-        if (self.transport_profile=='continuous_metrics_v1' and origin['registry_bound'] and
+        if (self.transport_profile=='continuous_metrics_v1' and (origin['registry_bound'] or origin['retired_coreprofile']) and
             origin['conversation_index']==0 and
             type(origin['wire_channel_code']) is int and origin['wire_channel_code']<0):
             if origin['channel_role']=='sysmon':return CONTINUOUS_SYSMON_MESSAGE_BYTES
@@ -196,8 +201,9 @@ class BudgetState:
                     "durable_progress":self.durable_progress},
                 "budget_error": self.error.code if self.error else None,
                 "budget_rejection":self.rejection, "dispatch_yields":self.dispatch_yields,
+                "coreprofile_queue_policy":"isolated_terminal_gap" if self.coreprofile_isolation else "legacy_bounded_wait",
                 "frame_channel_backpressure":{"waits":self.frame_drain_waits,"completed":self.frame_drain_completions,
-                                              "wait_cap_s":COREPROFILE_DRAIN_TIMEOUT_S},
+                                              "wait_cap_s":0 if self.coreprofile_isolation else COREPROFILE_DRAIN_TIMEOUT_S},
                 "tap_backpressure":{"waits":self.queue_waits,"completed":self.queue_wait_completions,
                                     "wait_cap_s":MAX_QUEUE_WAIT_S},
                 "relay":{"events":list(self.relay_diagnostics), "events_omitted":self.relay_diagnostics_omitted}}
@@ -303,7 +309,13 @@ async def bounded_fragment(stream, header_cls, fragment_cls, flags_cls, state, m
             raise state.reject('DTX bounded aggregate reassembly budget exceeded',
                 {**evidence,'gate':'dtx_assembly_budget','assembly':assembly,
                  'failed_check':'assembly_count_above_limit' if count>=MAX_ASSEMBLIES else 'assembly_bytes_above_limit'})
-    state.charge(header.header_size + (0 if header.index == 0 and header.count > 1 else header.data_size))
+    wire_size = header.header_size + (0 if header.index == 0 and header.count > 1 else header.data_size)
+    isolated_frame = (state.coreprofile_isolation and evidence['origin']['channel_role'] == 'coreprofile'
+                      and header.conversation_index == 0)
+    if isolated_frame:
+        state.charge(wire_size, progress=False)
+    else:
+        state.charge(wire_size)
     extension = b''
     if header.header_size > minimum:
         extension = await stream.readexactly(header.header_size - minimum)
@@ -379,8 +391,21 @@ def install_dtx_budget(bindings, state):
         return await bounded_fragment(stream, bindings.structs.DtxFragmentHeader, bindings.fragment.DTXFragment,
                                       bindings.structs.DTXTransportFlags, state, bindings.structs.FRAGMENT_HEADER_MIN_SIZE)
     bindings.fragment.DTXFragment.read = staticmethod(read)
+    from pymobiledevice3.dtx.fragment import DTXTransportFlags
+    from pymobiledevice3.dtx.message import DTXMessage, DTXMessageType
     enqueue = bindings.channel.DTXChannel._enqueue_message
     def bounded_enqueue(channel, message):
+        ingress = getattr(channel, '_perfcollect_coreprofile_ingress', None)
+        if state.coreprofile_isolation and channel.identifier == COREPROFILE_IDENTIFIER and ingress is not None:
+            data = (message.conversation_index == 0 and message.type == DTXMessageType.DATA and
+                    DTXTransportFlags.EXPECTS_REPLY not in message.transport_flags)
+            accepted = ingress.offer(message, channel._queue.qsize(), MAX_QUEUE, data=data)
+            if accepted is None:
+                raise state.reject('CoreProfile control reserve exceeded',
+                                   queue_evidence(channel,'coreprofile_control',channel._queue.qsize(),message))
+            if accepted:
+                return enqueue(channel, message)
+            return None
         if channel._queue.qsize() >= MAX_QUEUE:
             raise state.reject("DTX channel queue exceeds 8 messages; no silent drop",
                                queue_evidence(channel,"dtx_channel",channel._queue.qsize(),message))
@@ -430,6 +455,13 @@ def install_dtx_budget(bindings, state):
     process_message = bindings.connection.DTXConnection._process_message
     async def bounded_message(connection, raw, fragment):
         state.check_message(connection, raw, fragment)
+        retired = getattr(connection, '_perfcollect_retired_coreprofile', {})
+        ingress = retired.get(-fragment.channel_code) if fragment.conversation_index == 0 else None
+        if ingress is not None and DTXTransportFlags.EXPECTS_REPLY not in fragment.flags:
+            message = DTXMessage.parse(fragment, raw)
+            if message.type == DTXMessageType.DATA:
+                ingress.discard_after_cancel(message)
+                return None
         return await process_message(connection, raw, fragment)
     @wraps(bounded_message)
     async def fair_message(connection, raw, fragment):
@@ -439,13 +471,11 @@ def install_dtx_budget(bindings, state):
         # each complete message; never wait for an arbitrarily slow consumer.
         state.dispatch_yields += 1
         await asyncio.sleep(0)
-        # Only an already delivered notification on this saturated channel
-        # can pause the shared reader. Replies themselves never enter this
-        # wait; replies later in the wire stream can be delayed up to the
-        # bounded deadline. The CoreProfile DATA consumer drains locally.
-        if fragment.conversation_index == 0:
+        # The standalone diagnostic still requires its legacy lossless prefix.
+        # Formal CoreProfile owns its independent FIFO and never enters this wait.
+        if not state.coreprofile_isolation and fragment.conversation_index == 0:
             channel = connection._channels.get(-fragment.channel_code)
-            if (channel is not None and channel.identifier == 'com.apple.instruments.server.services.coreprofilesessiontap'
+            if (channel is not None and channel.identifier == COREPROFILE_IDENTIFIER
                     and channel._queue.qsize() >= MAX_QUEUE):
                 state.frame_drain_waits += 1
                 try:
@@ -453,9 +483,9 @@ def install_dtx_budget(bindings, state):
                         while not channel._closed and channel._queue.qsize() > MAX_QUEUE // 2:
                             await asyncio.sleep(.005)
                 except TimeoutError:
-                    detail = queue_evidence(channel,"dtx_channel",channel._queue.qsize(),fragment)
+                    detail = queue_evidence(channel, "dtx_channel", channel._queue.qsize(), fragment)
                     detail["wait_cap_s"] = COREPROFILE_DRAIN_TIMEOUT_S
-                    raise state.reject("CoreProfile channel failed to drain within bounded deadline",detail)
+                    raise state.reject("CoreProfile channel failed to drain within bounded deadline", detail)
                 state.frame_drain_completions += 1
         return result
     bindings.connection.DTXConnection._process_message = fair_message

@@ -116,5 +116,25 @@ class ReadOwnerTests(unittest.TestCase):
             owner.commit();await owner.close()
         asyncio.run(run())
 
+    def test_failed_archive_preserves_current_and_one_prefetched_packet(self):
+        async def run():
+            queue=asyncio.Queue(maxsize=2)
+            first=('data',b'first',10)
+            second=('data',b'second',20)
+            queue.put_nowait(first);queue.put_nowait(second)
+            owner=ActivityReadOwner(queue.get)
+            self.assertEqual(await owner.poll(1),first)
+            owner.start_read_ahead()
+            with self.assertRaises(RuntimeError):owner.start_read_ahead()
+            await owner.ahead
+            owner.reject_delivery('archive failed')
+            receipt=await owner.close()
+            self.assertEqual(receipt['delivered_results'],0)
+            self.assertEqual(receipt['read_calls'],2)
+            self.assertEqual(receipt['retained_result']['sha256'],hashlib.sha256(first[1]).hexdigest())
+            self.assertEqual(receipt['retained_read_ahead']['sha256'],hashlib.sha256(second[1]).hexdigest())
+            self.assertEqual(receipt,await owner.close())
+        asyncio.run(run())
+
 
 if __name__=='__main__':unittest.main()

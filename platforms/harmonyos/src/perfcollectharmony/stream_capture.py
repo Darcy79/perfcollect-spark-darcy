@@ -16,6 +16,7 @@ from .hdc import build_pid_stream_command
 from .hosted_target import host_process_snapshot
 from .incremental import IncrementalRounds, IncrementalError
 from .metrics import map_round
+from .frame_jank import frame_interval_fields
 from .pid_probe import pid_probe_plan
 from .sampling_rates import metric_timing
 from .failures import classify_failure
@@ -203,6 +204,8 @@ def collect_stream(adapter, request, emit, stop_event=None, *, apps_response, he
                 'hosted_target':{'mini_program_attribution':'unknown','mini_program_render_target':None,
                                 'user_selection':deepcopy(request.user_selection),
                                 'collection_scope':'explicit process; per-metric scopes unchanged'}}
+            if request.include_fps and not _probe and runner is None:
+                sample.update(frame_interval_fields(sample['metrics']))
             observation={'round_index':count,'received_host_monotonic_ns':received_stamp,
                 'boundary':'finish_marker' if decoder.finished else 'next_round_start',
                 'local_process_running_at_read':process_state.get('local_process_running_at_read'),

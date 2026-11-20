@@ -72,7 +72,11 @@ class MetricRegistryTests(unittest.TestCase):
                              status['platform_latest']['custom.latency']['view'])
             self.assertEqual([p['values']['custom.latency'] for p in status['platform_series']], [0, None])
             html = render_platform_html(rows)
-            self.assertIn('PerfReportModel.fromSamples(samples)', html)
+            embedded = json.loads(html.split('<script id="report-data" type="application/json">', 1)[1].split('</script>', 1)[0])
+            for packed, original in zip(embedded['samples'], model['samples'], strict=True):
+                index, values = packed['metrics']['custom.latency']
+                self.assertEqual({**embedded['metric_templates'][index], **values},
+                                 original['metrics']['custom.latency'])
             self.assertIn('自定义延迟', html)
             records = list(csv.DictReader(io.StringIO(render_platform_csv(rows).lstrip('\ufeff'))))
             self.assertEqual([r['value'] for r in records], ['0', ''])

@@ -1,7 +1,19 @@
 """Application composition root for installed platform adapters."""
 import os
+from pathlib import Path
 from workspace_platforms import WorkspacePlatform, PreparationCapabilities
-from android_workspace import ANDROID_CAPABILITIES
+
+
+def restore_legacy_report_rows(path, rows):
+    """Route offline legacy reports without constructing a device backend."""
+    header = rows[0] if rows and isinstance(rows[0], dict) else {}
+    if (header.get('event') == 'meta' and header.get('schema_version') == 3
+            and header.get('platform') in (None, 'android')
+            and header.get('fps_window_mode') == 'preserved'
+            and header.get('frame_interval_mode') is None):
+        from android_report_outputs import restore_android_frame_intervals
+        return restore_android_frame_intervals(Path(path), rows)
+    return rows
 
 
 class BuiltinBackends:
@@ -34,6 +46,8 @@ def default_ios_backend():
 
 
 def builtin_platforms(backends):
+    from android_workspace import ANDROID_CAPABILITIES
+
     def ios():
         if backends.ios is None:
             backends.ios = backends.ios_factory()

@@ -6,43 +6,43 @@
 
 ## 源码目录
 
-公共工作台从根目录的 `start_perfcollect.bat` 启动。`collector/` 提供公共会话、后端桥接和存储，`web/` 提供三端共用的交互和图表。`platforms/android/` 放置 Android 后端与会话实现，原 `collector/android_*.py` 模块名兼容既有调用；底层探针与指标仍可在 `collector/probes/`、`collector/metrics/` 找到。`platforms/harmonyos/src/perfcollectharmony/` 是内置鸿蒙采集库。`platforms/ios/` 提供 iOS 集成源码，显式配置的开发路径优先。历史数据继续由公共工作台从 `collector/output/` 读取。
+公共工作台从根目录的 `PerfCollect.exe` 启动。`collector/` 提供公共会话、后端桥接和存储，`web/` 提供三端共用的交互和图表。`platforms/android/` 放置 Android 后端与会话实现，原 `collector/android_*.py` 模块名兼容既有调用；底层探针与指标仍可在 `collector/probes/`、`collector/metrics/` 找到。`platforms/harmonyos/src/perfcollectharmony/` 是内置鸿蒙采集库。`platforms/ios/` 提供 iOS 集成源码，显式配置的开发路径优先。历史数据继续由公共工作台从 `collector/output/` 读取。
 
 设备别名可以保存在本机 `collector/device_models.local.json`（JSON 对象，型号代码映射到显示名）；设备返回的市场名优先，缺少别名时显示型号。真机录制用于本地回归。发布前可运行 `python tools/check_public_inputs.py --staged` 检查暂存内容，或用 `--zip` 检查分发包。本机隐私词表位于 `docs-local/privacy-review/private-terms.json`，格式为 JSON 字符串数组。
 
 ## 获取
 
-Windows 10/11 x64 日常使用请双击 `PerfCollect.exe`：独立采集窗口不显示控制台。首次启动需要联网，启动器自动准备缺少的 uv、专用 Python 3.12 环境及锁定版本的窗口/导出依赖；缺少 WebView2 时校验微软官方安装程序签名后准备运行时。运行环境保存在当前用户的 `%LOCALAPPDATA%\PerfCollect\runtimes`，准备完成后可离线复用，不修改系统 PATH 或已有 iOS/Android 环境。原 `start_perfcollect.bat` 默认转到同一窗口入口，`start_perfcollect.bat --browser` 保留浏览器/控制台模式。
+Windows 10/11 x64 日常使用请双击 `PerfCollect.exe`：独立采集窗口不显示控制台。首次启动需要联网，启动器自动准备缺少的 uv、专用 Python 3.12 环境及锁定版本的窗口/导出依赖；缺少 WebView2 时校验微软官方安装程序签名后准备运行时。运行环境保存在当前用户的 `%LOCALAPPDATA%\PerfCollect\runtimes`，准备完成后可离线复用，不修改系统 PATH 或已有 iOS/Android 环境。浏览器模式可从项目根目录运行 `python collector/main.py --web`。
 
 已准备环境且依赖锁匹配时，EXE 直接启动窗口程序，跳过重复的 PowerShell 准备流程；`PerfCollect.exe --prepare` 可重新检查环境后启动。窗口在鼠标所在屏幕的可用区域居中，网页加载期间显示原生转圈动画，准备页就绪后自动撤掉。
 
 未采集时关闭窗口会静默释放本地服务；正在采集或保存时等待收尾再退出。窗口内“历史报告”打开系统浏览器，由独立本地服务提供，采集窗口退出不影响历史浏览、改名和导出。最后一个历史页签关闭后约30秒释放历史服务；浏览器异常退出时，心跳超时约3分钟后释放。刷新或仍有其他历史页签时保持服务。启动日志位于 `%LOCALAPPDATA%\PerfCollect\desktop`。
 
-`PerfCollect.exe` 与启动器源码一同入库，使用者无需 LLVM。重建需要同一 LLVM 目录中的 `clang.exe`、`lld-link.exe` 和 `llvm-rc.exe`；CI 实际重建并校验无控制台的原生 x64 PE。打包直接使用仓内 EXE 并包含启动依赖，不自动构建或发布。若源码副本缺少 EXE，批处理入口自动回退浏览器模式。
+`PerfCollect.exe` 与启动器源码一同入库，使用者无需 LLVM。重建需要同一 LLVM 目录中的 `clang.exe`、`lld-link.exe` 和 `llvm-rc.exe`；CI 实际重建并校验无控制台的原生 x64 PE。打包直接使用仓内 EXE 并包含启动依赖，不自动构建或发布。源码副本缺少 EXE 时，可用上述构建工具重建。
 
 **方式 A：拿分发包（zip，推荐给不写代码的同事）**
 1. 向维护者要最新分发包 `perfcollect-cn-<版本>-<日期>.zip`（由 `make_zip.bat` 生成）
-2. 解压到任意路径（**建议英文路径**，例如 `D:\perfcollect`）→ 双击 `start_perfcollect.bat`
-3. 需要 uv 或 Python（见下方「没有 Python？」）；包内 `先读我-使用说明.md` 有 3 步上手
+2. 解压到任意路径（**建议英文路径**，例如 `D:\perfcollect`）→ 双击 `PerfCollect.exe`
+3. 首次启动需要联网准备桌面运行环境；包内 `先读我-使用说明.md` 有 3 步上手
 
 **方式 B：源码运行（开发者）**
 ```bash
 git clone https://github.com/Darcy79/perfcollect-spark-darcy.git
 cd perfcollect-spark-darcy
-# 双击 start_perfcollect.bat（自动用 uv 跑，无需装 Python）；或：
+# 双击 PerfCollect.exe（自动准备桌面运行环境）；或：
 cd collector && uv run --no-project python main.py --web
 ```
 
 > 仓库为**私有**：`clone` 需要维护者授权访问；没有授权就直接找维护者要分发包 zip。
 
-> `PerfCollect.exe` 是原生 x64 窗口启动器，不是安装程序；Python 采集服务和网页资源仍保留在项目目录中。重建入口需要 LLVM 的 `clang.exe` 和 `lld-link.exe`，可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_desktop_launcher.ps1 -LlvmBin "LLVM的bin目录"`。`PerfCollect.exe --diagnose` 只检查启动依赖，不打开窗口；结果保存在本机 `docs-local/desktop-launcher-diagnostic.log`。
+> `PerfCollect.exe` 是原生 x64 窗口启动器，需与同目录的 Python 采集服务和网页资源配合使用。重建需要 LLVM 的 `clang.exe`、`lld-link.exe` 和 `llvm-rc.exe`，可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_desktop_launcher.ps1 -LlvmBin "LLVM的bin目录"`。运行 `PerfCollect.exe --diagnose` 可检查启动依赖，结果保存在本机 `docs-local/desktop-launcher-diagnostic.log`。
 > 生成分发包：项目根目录双击 `make_zip.bat`（或 `python tools/make_zip.py`），输出在 `share/`。
 > **分发包不走 GitHub**：仓库为私有，暂不对外发布 Release、也不提供网页下载。
 > 要包就找维护者直接拿 `perfcollect-cn-<版本>-<日期>.zip`。
 
 ## iOS公共工作台启动（源码环境）
 
-持续多指标采集通过 CoreProfile 系统图形事件计算 FPS、Jank、BigJank、Stutter，普通 App 和微信小游戏共用。选择微信即可直接开始，手机保持小游戏在前台；不需选择进程或小游戏场景。CPU、内存和进程网络归应用主进程。四项帧指标不声明小游戏独占或实际呈现归属，不输出 P95。Sysmon 提供 CPU、物理占用等内存指标，Graphics 提供设备 GPU，Networking 提供进程网络计数；速率按同一进程的字节差除以实际间隔计算，起始点、计数回退和长缺口不计算速率。Jank/BigJank 汇总求和，FPS/Stutter 按设备窗口时长加权，Stutter 图表显示百分比、原始导出保留比值。旧 Activity 进程图形对象报告兼容读取。历史图表先读取报告，完整原始证据可点击“校验原始证据”单独检查，导出仍执行原有校验。设备实际返回的运行内存以 GiB 展示；iOS 未返回容量时可按精确硬件型号匹配公开规格，显示 GB（型号标称），不会写入实测容量字段。规格表仅收录有来源的型号，未知型号不推测；当前容量来源为 [iFixit 拆解](https://www.ifixit.com/News/100693/more-modular-than-ever-before-iphone-16-pro-and-pro-max-teardown)。
+持续多指标采集通过 CoreProfile 系统图形事件计算 FPS、Jank、BigJank、Stutter，普通 App 和微信小游戏共用。选择微信即可直接开始，手机保持小游戏在前台；不需选择进程或小游戏场景。CPU、内存和进程网络归应用主进程。四项帧指标不声明小游戏独占或实际呈现归属，新报告可用有效系统图形间隔计算帧时间 P95、1% Low 和 5% Low。Sysmon 提供 CPU、物理占用等内存指标，Graphics 提供设备 GPU，Networking 提供进程网络计数；速率按同一进程的字节差除以实际间隔计算，起始点、计数回退和长缺口不计算速率。Jank/BigJank 汇总求和，FPS/Stutter 按设备窗口时长加权，Stutter 图表显示百分比、原始导出保留比值。旧 Activity 进程图形对象报告兼容读取。历史图表先读取报告，完整原始证据可点击“校验原始证据”单独检查，导出仍执行原有校验。设备实际返回的运行内存以 GiB 展示；iOS 未返回容量时可按精确硬件型号匹配公开规格，显示 GB（型号标称），不会写入实测容量字段。规格表仅收录有来源的型号，未知型号不推测；当前容量来源为 [iFixit 拆解](https://www.ifixit.com/News/100693/more-modular-than-ever-before-iphone-16-pro-and-pro-max-teardown)。
 
 公共启动器优先使用显式指定的 `PERFCOLLECT_IOS_PYTHON`。使用默认源码时，也支持已准备的用户级环境 `%LOCALAPPDATA%\PerfCollect\runtimes\ios-py312`，其 `ready.sha256` 保存已安装且验证通过的依赖锁文件 SHA-256。没有该标记时使用仓内 `platforms/ios/.venv-ios`。指定 `PERFCOLLECT_IOS_SOURCE` 可切换后端源码。没有配置或准备 iOS 环境时，公共启动器使用 uv。工作台和采集 worker 使用同一解释器。
 
@@ -52,7 +52,7 @@ iOS 持续多指标录制默认逐点保存观测摘要、目标身份、指标�
 
 ## 鸿蒙小程序专项诊断（源码环境）
 
-执行 `start_perfcollect.bat --harmony-diagnostics`，使用仓内 `platforms/harmonyos` 源码或 `PERFCOLLECT_HARMONY_SOURCE` 配置及HDC。先停止其他性能采集，再按页面保存手机场景快照。此入口仅收集进程/窗口证据及显式PID单轮诊断，输出位于 `docs-local/harmony-scenario-*`，不生成正式小程序性能报告。
+执行 `uv run --no-project python collector/harmony_scenario_probe.py`，使用仓内 `platforms/harmonyos` 源码或 `PERFCOLLECT_HARMONY_SOURCE` 配置及HDC。先停止其他性能采集，再按页面保存手机场景快照。此入口仅收集进程/窗口证据及显式PID单轮诊断，输出位于 `docs-local/harmony-scenario-*`，不生成正式小程序性能报告。
 
 鸿蒙普通 App 默认手动开始、手动停止，不再固定60轮结束。安全上限为1小时、3600点、64 MiB原文、8192个原文片段或4 MiB索引，达到任一上限结束；连续10秒无数据会报告异常。单条 PID 命令请求 CPU、PSS/堆内存、FPS、帧间隔、温度、整机网络和 GPU；设置 `PERFCOLLECT_HARMONY_TEMPERATURE`、`PERFCOLLECT_HARMONY_FPS`、`PERFCOLLECT_HARMONY_NETWORK` 或 `PERFCOLLECT_HARMONY_GPU` 为 `0` 可关闭对应项。内存按源 kB ÷ 1024 显示 MB，原始数据保留源值和单位。Jank / BigJank 按有效帧间隔 ≥100ms / ≥300ms 计数，后者包含在前者中；不同系统算法不可直接等同。FPS 来源为 SmartPerf，不据此声明小游戏或图层独占归属。
 
@@ -62,7 +62,7 @@ iOS 持续多指标录制默认逐点保存观测摘要、目标身份、指标�
 
 | 步骤 | 操作 | 成功标志 |
 |---|---|---|
-| 1. 安装 | 拿分发包 zip 解压（或 clone 源码双击 `start_perfcollect.bat`） | — |
+| 1. 安装 | 拿分发包 zip 解压（或 clone 源码双击 `PerfCollect.exe`） | — |
 | 2. 启动 | 双击 `PerfCollect.exe`，无需提前连接手机 | 独立窗口打开采集准备页面 |
 | 3. 准备 | 按页面提示连USB并授权，选USB或一键转无线；选择App或微信小游戏实例，点开始采集 | 页面显示「采集中」 |
 | 4. 看板 | 采集窗口看实时曲线；顶部下拉可热切换被测应用 | FPS/CPU/内存曲线在动，状态栏"采集中" |
@@ -75,7 +75,7 @@ iOS 持续多指标录制默认逐点保存观测摘要、目标身份、指标�
 
 ## 在看板中准备采集与无线连接
 
-双击现有 `start_perfcollect.bat`，即使没有连接手机也会先打开实时看板；历史报告可直接查看。
+双击现有 `PerfCollect.exe`，即使没有连接手机也会先打开实时看板；历史报告可直接查看。
 
 1. 用USB连接手机。首次使用打开开发者选项中的USB调试，并在手机上允许电脑调试；页面自动刷新设备状态。仅一台在线手机时自动选中，多台时明确选择。
 2. 选择“USB 有线”并点击“继续选择应用”；或选择“Wi-Fi 无线”，未就绪时点击“准备无线连接”，已有无线连接可直接继续。工具自动获取地址、建立连接并核对设备身份；显示“无线已连接，可以拔掉USB线”后再拔线，无需输入IP、端口或配对码。
@@ -132,7 +132,7 @@ CPU 0.3–60s、FPS 0.5–60s、网络 1–60s、内存/温度 2–60s；配置�
 
 ## CPU设备端探针
 
-普通命令和 `start_perfcollect.bat` 默认按手机ABI选择内置C探针，周期0.25秒（4Hz）。
+普通命令和 `PerfCollect.exe` 默认按手机ABI选择内置C探针，周期0.25秒（4Hz）。
 支持Android API26+的ARM64/ARMv7；不支持的设备、缺失产物或部署/读取失败自动使用CPU查询，默认周期1秒。
 FPS仍每0.5秒查询，网络每1秒、内存/温度每2秒；主报告和实时看板默认约0.5秒产生新点。显式`--interval`或配置中的周期仍优先生效。
 CPU全部4Hz原始记录保存在采样旁车，不会因看板低频更新而丢弃。
@@ -172,10 +172,9 @@ C探针以ADB shell身份执行，Java探针通过app_process运行；不安装A
 
 | 文件 | 作用 |
 |---|---|
-| `start_perfcollect.bat` | **统一入口**：先打开准备页，可连接手机采集，也可直接新标签查看历史报告；无需提前连接手机，8080占用时自动换端口 |
+| `PerfCollect.exe` | **统一入口**：先打开准备页，可连接手机采集，也可直接新标签查看历史报告；无需提前连接手机，8080占用时自动换端口 |
 
-> 首次运行 bat 会自动用 uv 下载 Python（1 分钟左右），之后即用即开。
-> bat 输出为英文（避免中文在 cmd 乱码），功能与命令启动完全一致。
+> EXE 首次启动会准备桌面运行环境，之后复用本机缓存。
 
 ## 输出结构（每次采集一个独立文件夹）
 
@@ -253,7 +252,7 @@ uv run --no-project python main.py
    [*] 开始采集...
    [12:00:01] FPS=60 Jank%=0 CPU总%=12.3 CPU进程%=8.5 PSS=234567kB
    ```
-   使用 `start_perfcollect.bat` 的实时看板时：微信小游戏仍需在启动向导中确认具体
+   使用 `PerfCollect.exe` 的实时看板时：微信小游戏仍需在启动向导中确认具体
    `appbrand` 进程；测普通 APK 时直接在“被测应用”下拉选择对应应用，确认应用后即可
    点击“开始采集”，工具会按包名自动解析其主进程。
 4. **停止**：按 **Ctrl + C** 一次（或在看板点「⏹ 停止采集」）。

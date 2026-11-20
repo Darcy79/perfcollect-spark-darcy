@@ -100,7 +100,7 @@ class LiveProjectionTests(unittest.TestCase):
     def test_sparse_updates_retain_descriptors_without_copying_old_values_into_points(self):
         live=LiveBatchProjection()
         first=sample(0,7);first['observation_mode']='metric_update'
-        live.accept([first],0)
+        first_state=live.accept([first],0,readonly_status=True)
         second={'source_timestamp':{'value':500,'unit':'ms'},'observation_mode':'metric_update',
                 'metrics':{'fps':{'value':60,'unit':'fps','scope':'display'}}}
         state=live.accept([second],.5)
@@ -112,6 +112,8 @@ class LiveProjectionTests(unittest.TestCase):
         state=live.accept([third],1)
         self.assertEqual(state['platform_metric_interval_ms']['custom'],1000)
         self.assertIsNone(state['platform_latest']['custom']['value'])
+        self.assertEqual(first_state['platform_latest']['custom']['value'],7)
+        self.assertNotIn('fps',first_state['platform_latest'])
         self.assertEqual(state['platform_metric_numeric_counts']['custom'],1)
         self.assertEqual(state['platform_metric_numeric_counts']['fps'],1)
         self.assertEqual(state['platform_latest']['fps']['display_observed_timestamp']['value'],500)

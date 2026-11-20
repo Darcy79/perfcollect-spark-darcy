@@ -53,10 +53,14 @@ platforms/*/native/**/build*/
 !platforms/ios/native/activity_decoder/build/
 !platforms/ios/native/activity_decoder_continuous/build/
 !platforms/ios/native/activity_decoder_stream/build/
+!platforms/ios/native/sysmon_compact/build/
+!platforms/ios/native/coreprofile_graphics/build/
 platforms/ios/native/**/build/*
 !platforms/ios/native/activity_decoder/build/activity_decoder.dll
 !platforms/ios/native/activity_decoder_continuous/build/activity_decoder.dll
 !platforms/ios/native/activity_decoder_stream/build/activity_decoder.dll
+!platforms/ios/native/sysmon_compact/build/sysmon_compact.dll
+!platforms/ios/native/coreprofile_graphics/build/graphics_filter.dll
 
 # Physical device records stay local on all platforms.
 platforms/harmonyos/tests/fixtures/real_*
@@ -66,3 +70,4 @@ platforms/ios/fixtures/sysmon-dtx-header-*.json
 
 # Local frontend design references and project guidance
 /frontend-guide-local/
+/项目架构/

@@ -31,6 +31,8 @@ CELLULAR_WINDOW_S = 2
 CELLULAR_PACKET_LIMIT = 32
 CELLULAR_FRAME_BYTES = 64 << 10
 CELLULAR_FRAMED_BYTES = 256 << 10
+FORMAL_CELLULAR_SCAN_PACKETS = 64
+FORMAL_CELLULAR_SCAN_BYTES = 1 << 20
 NS_PER_S = 1_000_000_000
 WIRE_CHECK_S = .125
 WIRE_CHECK_COUNT = 3
@@ -38,6 +40,7 @@ WIRE_QUIET_BYTES = 64 << 10
 RECENT_ATTEMPTS = 3
 CELLULAR_BUDGET_REASONS = {'packet_budget': 'cellular_probe_packet_limit',
                           'framed_byte_budget': 'cellular_probe_framed_byte_limit',
+                          'scan_packet_budget': 'cellular_probe_scan_packet_limit',
                           'frame_size_rejected': 'cellular_probe_frame_size_limit'}
 WIFI_ACTIVE = ('wifi_link_active', 'wifi_associated')
 WIFI_INACTIVE = ('wifi_link_inactive', 'wifi_not_associated')
@@ -62,6 +65,46 @@ def paired_usb(client, serial):
     mux = getattr(getattr(client, 'service', None), 'mux_device', None)
     return (getattr(client, 'paired', False) is True and getattr(client, 'udid', None) == serial and
             getattr(mux, 'connection_type', None) == 'USB')
+
+
+class SessionConfirmation:
+    """One optional task owned by the capture, with publication gated by target binding."""
+
+    def __init__(self, config, client, factory, *, output):
+        self.task = None
+        self.result = descriptor('no_owned_paired_usb')
+        self.scheduled_host_perf_ns = None
+        self.stop = asyncio.Event()
+        self.publish = asyncio.get_running_loop().create_future()
+        transport = config['transport']
+        if config.get('synthetic') is True or transport['kind'] != 'usb' or not paired_usb(client, transport['serial']):
+            return
+        self.result = descriptor('not_started')
+        self.scheduled_host_perf_ns = time.perf_counter_ns()
+        self.task = asyncio.create_task(capture(output, client, factory, self.stop,
+                                                once=True, publish=self.publish))
+
+    def allow_publication(self):
+        if not self.publish.done():
+            self.publish.set_result(True)
+
+    def request_stop(self):
+        self.stop.set()
+        if not self.publish.done():
+            self.publish.set_result(False)
+
+    async def finish(self, deadline):
+        task = self.task
+        if task is not None:
+            self.task = None
+            try:
+                async with asyncio.timeout_at(deadline):
+                    self.result = await task
+            except TimeoutError:
+                self.result.update(status='stop_budget_exhausted')
+            except Exception as exc:
+                self.result.update(status='source_failed', error_type=type(exc).__name__)
+        return self.result
 
 
 def _point(seq, started, stamp, wifi=None, *, failure=None, cellular=None):
@@ -223,20 +266,23 @@ async def _wait_for_wire_gap(counter, stop):
     return {'checks': checks, 'last_dvt_wire_delta_bytes': delta, 'quiet_window_seen': delta <= WIRE_QUIET_BYTES}
 
 
-async def _probe_cellular(client, factory, unsettled, *, stop=None):
-    sample = pcapd_sample.empty_sample(None, window_s=CELLULAR_WINDOW_S, packet_limit=CELLULAR_PACKET_LIMIT,
-                                      frame_byte_limit=CELLULAR_FRAME_BYTES, framed_byte_limit=CELLULAR_FRAMED_BYTES)
+async def _probe_cellular(client, factory, unsettled, *, stop=None, prioritize=False):
+    sample = pcapd_sample.empty_sample(None, window_s=CELLULAR_WINDOW_S,
+        packet_limit=FORMAL_CELLULAR_SCAN_PACKETS if prioritize else CELLULAR_PACKET_LIMIT,
+        frame_byte_limit=CELLULAR_FRAME_BYTES,
+        framed_byte_limit=FORMAL_CELLULAR_SCAN_BYTES if prioritize else CELLULAR_FRAMED_BYTES)
     service = connection = None
     reason = 'cellular_probe_failed'
     stage = 'open'
     try:
         service = (factory or pcapd_sample.preflight())(client)
-        await bounded(service.connect(), QUERY_S, stage='network_pcapd_connect', unsettled=unsettled)
+        await bounded(service.connect(), QUERY_S, stage='network_pcapd_connect', unsettled=unsettled, stop_event=stop)
         connection = service.service
         stage = 'read'
         if stop is not None and stop.is_set():
             raise _StopRequested()
-        await bounded(pcapd_sample.collect(connection, sample, stop_at_cellular=True, profile_background=True),
+        await bounded(pcapd_sample.collect(connection, sample, stop_at_cellular=True, profile_background=True,
+                      candidate_packet_limit=CELLULAR_PACKET_LIMIT if prioritize else None),
                       CELLULAR_WINDOW_S + .25, stage='network_pcapd_read', unsettled=unsettled, stop_event=stop)
         end = sample['end_reason']
         if end == 'cellular_observed':
@@ -271,18 +317,21 @@ async def _probe_cellular(client, factory, unsettled, *, stop=None):
                           key=lambda pair: (-pair[1], pair[0]))
     details = {key: sample[key] for key in (
         'requested_read_bytes', 'completed_read_bytes', 'frames_decoded', 'invalid_frames', 'end_reason',
-        'rejected_frame_length', 'interface_family_counts', 'diagnostic_comm_header_hits', 'failed_stage', 'failure_type')
+        'rejected_frame_length', 'interface_family_counts', 'diagnostic_comm_header_hits', 'failed_stage', 'failure_type',
+        'candidate_packet_limit', 'candidate_frames', 'diagnostic_frames_skipped', 'diagnostic_framed_bytes',
+        'packet_limit', 'frame_byte_limit', 'framed_byte_limit', 'window_s')
         if key in sample}
     details.update(outcome=reason, interface_type_counts=packet_types[:8],
                    other_interface_type_packets=sum(count for _, count in packet_types[8:]))
     return reason, details
 
 
-async def capture(output, client, factory, stop, *, cellular_factory=None, wire_counter=None):
-    """Own one Diagnostics session and at most one short pcapd session at a time."""
+async def capture(output, client, factory, stop, *, cellular_factory=None, wire_counter=None, once=False, publish=None):
+    """Confirm once for a formal session, or poll in the isolated diagnostics path."""
     output = Path(output)
     output.mkdir(exist_ok=False)
     cursor = Cursor()
+    capture_started = time.perf_counter_ns()
     status = 'stopped'
     cleanup = 'not_opened'
     service = None
@@ -295,25 +344,31 @@ async def capture(output, client, factory, stop, *, cellular_factory=None, wire_
     budget_streak = 0
     last_cellular_observed = None
     with (output / POINTS).open('xb') as points, (output / COMMITS).open('xb') as commits:
-        def emit(started, wifi=None, *, failure=None, cellular=None):
+        async def emit(started, wifi=None, *, failure=None, cellular=None):
             nonlocal cursor, last_cellular_observed
             point = _point(cursor.next_seq, started, time.perf_counter_ns(), wifi, failure=failure, cellular=cellular)
             stamp = _check_point(point, cursor)
-            ref = _persist(points, point, POINTS_LIMIT)['reference']
-            _persist(commits, ref, COMMITS_LIMIT)
+            if publish is not None and not await asyncio.shield(publish):
+                return
+            def persist():
+                ref = _persist(points, point, POINTS_LIMIT)['reference']
+                _persist(commits, ref, COMMITS_LIMIT)
+            await asyncio.to_thread(persist)
             cursor = Cursor(commits.tell(), points.tell(), cursor.next_seq + 1, stamp)
             last_cellular_observed = stamp if point['state'] == 'cellular' else None
 
+        # Prepared capture can be abandoned before the target is bound.
+        stop_options = {'stop_event': stop} if publish is not None else {}
         stage = 'connect'
         started = time.perf_counter_ns()
         try:
             if not stop.is_set():
                 service = factory(client)
-                await bounded(service.connect(), QUERY_S, stage='network_state_connect', unsettled=unsettled)
+                await bounded(service.connect(), QUERY_S, stage='network_state_connect', unsettled=unsettled, **stop_options)
                 while not stop.is_set() and cursor.next_seq < MAX_POINTS:
                     stage = 'read'
                     started = time.perf_counter_ns()
-                    reply = await bounded(service.get_wifi(), QUERY_S, stage='network_state_read', unsettled=unsettled)
+                    reply = await bounded(service.get_wifi(), QUERY_S, stage='network_state_read', unsettled=unsettled, **stop_options)
                     wifi = wifi_link_state(reply, time.perf_counter_ns())
                     del reply
                     cellular = None
@@ -339,10 +394,11 @@ async def capture(output, client, factory, stop, *, cellular_factory=None, wire_
                             probe_start = time.perf_counter_ns()
                             last_probe_start = probe_start
                             cellular_stats['attempts'] += 1
-                            cellular, details = await _probe_cellular(client, cellular_factory, unsettled, stop=stop)
+                            cellular, details = await _probe_cellular(client, cellular_factory, unsettled, stop=stop, prioritize=once)
                             recent = cellular_stats['recent_attempts']
                             recent.append({'attempt': cellular_stats['attempts'], 'point_seq': cursor.next_seq,
-                                           'start_host_perf_ns': probe_start, 'wire_hint': wire_hint, **details})
+                                           'start_host_perf_ns': probe_start, 'wire_hint': wire_hint,
+                                           'wifi_before': wifi['value'], **details})
                             if len(recent) > RECENT_ATTEMPTS:
                                 recent.pop(0)
                             cellular_stats['requested_read_bytes'] += details['requested_read_bytes']
@@ -360,7 +416,7 @@ async def capture(output, client, factory, stop, *, cellular_factory=None, wire_
                                 else:
                                     stage = 'wifi_recheck'
                                     reply = await bounded(service.get_wifi(), QUERY_S, stage='network_wifi_recheck',
-                                                          unsettled=unsettled)
+                                                          unsettled=unsettled, **stop_options)
                                     wifi = wifi_link_state(reply, time.perf_counter_ns())
                                     del reply
                                     if wifi['value'] in WIFI_INACTIVE:
@@ -369,7 +425,9 @@ async def capture(output, client, factory, stop, *, cellular_factory=None, wire_
                                         cellular = 'cellular_probe_wifi_recheck_inconclusive'
                     stage = 'persist'
                     if not suppress:
-                        emit(started, wifi, cellular=cellular)
+                        await emit(started, wifi, cellular=cellular)
+                    if once:
+                        break
                     if cursor.next_seq == MAX_POINTS:
                         status = 'point_limit'
                         break
@@ -377,12 +435,14 @@ async def capture(output, client, factory, stop, *, cellular_factory=None, wire_
                         await asyncio.wait_for(stop.wait(), INTERVAL_S)
                     except TimeoutError:
                         pass
+        except _StopRequested:
+            pass
         except Exception as exc:
             if stage == 'persist':
                 raise
             status = 'source_failed'
             timed_out = isinstance(exc, TimeoutError) or getattr(exc, 'code', None) == 'timeout'
-            emit(started, failure=f'{stage}_{"timeout" if timed_out else "failed"}')
+            await emit(started, failure=f'{stage}_{"timeout" if timed_out else "failed"}')
         finally:
             if service is not None:
                 try:
@@ -391,11 +451,16 @@ async def capture(output, client, factory, stop, *, cellular_factory=None, wire_
                 except Exception:
                     cleanup = 'unconfirmed'
                     status = 'source_failed'
-    report = {'format': 'perfcollectios-network-state-sidecar-v1', 'status': status, 'interval_s': INTERVAL_S,
+    report = {'format': 'perfcollectios-network-state-sidecar-v1', 'status': status, 'interval_s': None if once else INTERVAL_S,
               'cleanup': cleanup, 'unsettled_stages': unsettled, 'committed_prefix': asdict(cursor),
-              'files': _seals(output, cursor), 'cellular_probe': cellular_stats}
+              'files': _seals(output, cursor), 'cellular_probe': cellular_stats,
+              'confirmation_policy': 'once_per_session' if once else 'diagnostic_polling',
+              'capture_started_host_perf_ns': capture_started}
     temporary = output / (REPORT + '.tmp')
     with temporary.open('xb') as stream:
         _persist(stream, report, 4096)
     temporary.replace(output / REPORT)
-    return {**descriptor(status), 'point_count': cursor.next_seq, 'cleanup': cleanup}
+    return {**descriptor(status), 'interval_s': None if once else INTERVAL_S,
+            'confirmation_policy': 'once_per_session' if once else 'diagnostic_polling',
+            'point_count': cursor.next_seq, 'cleanup': cleanup,
+            'capture_started_host_perf_ns': capture_started}

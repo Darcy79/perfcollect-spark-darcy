@@ -38,11 +38,13 @@ def empty_sample(target_pid, *, window_s, packet_limit, frame_byte_limit, framed
             'by_interface_type': []}
 
 
-async def collect(service, result, *, stop_at_cellular=False, profile_background=False):
+async def collect(service, result, *, stop_at_cellular=False, profile_background=False,
+                  candidate_packet_limit=None):
     rows = {}
     interface_families = Counter()
     interface_types = Counter()
     diagnostic_name_hits = 0
+    diagnostic_skipped = diagnostic_skipped_bytes = candidates = 0
     reading = 'prefix'
     result['start_host_perf_ns'] = time.perf_counter_ns()
 
@@ -80,14 +82,17 @@ async def collect(service, result, *, stop_at_cellular=False, profile_background
                 try:
                     raw = plistlib.loads(body)
                     fields = packet_fields(raw)
+                    diagnostic = False
+                    if profile_background or candidate_packet_limit is not None:
+                        diagnostic = (raw[45:62].partition(b'\0')[0] in DIAGNOSTIC_COMMS or
+                                      raw[70:87].partition(b'\0')[0] in DIAGNOSTIC_COMMS)
                     if profile_background:
                         interface_types[fields[0]] += 1
                         name = raw[25:41].partition(b'\0')[0]
                         family = next((prefix.decode('ascii') for prefix in INTERFACE_FAMILIES
                                        if name.startswith(prefix) and name[len(prefix):].isdigit()), 'other')
                         interface_families[family] += 1
-                        diagnostic_name_hits += int(raw[45:62].partition(b'\0')[0] in DIAGNOSTIC_COMMS or
-                                                    raw[70:87].partition(b'\0')[0] in DIAGNOSTIC_COMMS)
+                        diagnostic_name_hits += int(diagnostic)
                 except (ValueError, OverflowError, plistlib.InvalidFileException):
                     result['invalid_frames'] += 1
                     result['end_reason'] = 'unsupported_frame'
@@ -97,7 +102,16 @@ async def collect(service, result, *, stop_at_cellular=False, profile_background
                     raw = None
                 interface_type, packet_len, pid, epid, native_us = fields
                 result['frames_decoded'] += 1
+                if candidate_packet_limit is not None:
+                    if diagnostic:
+                        diagnostic_skipped += 1
+                        diagnostic_skipped_bytes += size + 4
+                        continue
+                    candidates += 1
                 if packet_len == 0:
+                    if candidates == candidate_packet_limit:
+                        result['end_reason'] = 'packet_budget'
+                        break
                     continue
                 row = rows.setdefault(interface_type, {'interface_type': interface_type, 'packets': 0,
                     'first_host_perf_ns': stamp, 'first_device_epoch_us': None, 'last_device_epoch_us': None,
@@ -116,8 +130,11 @@ async def collect(service, result, *, stop_at_cellular=False, profile_background
                 if stop_at_cellular and interface_type == CELLULAR:
                     result['end_reason'] = 'cellular_observed'
                     break
+                if candidates == candidate_packet_limit:
+                    result['end_reason'] = 'packet_budget'
+                    break
             else:
-                result['end_reason'] = 'packet_budget'
+                result['end_reason'] = 'scan_packet_budget' if candidate_packet_limit is not None else 'packet_budget'
     except TimeoutError:
         result['end_reason'] = 'window_elapsed' if reading == 'prefix' else 'window_elapsed_mid_frame'
     except Exception as exc:
@@ -129,6 +146,10 @@ async def collect(service, result, *, stop_at_cellular=False, profile_background
         result['cellular_traffic'] = 'observed' if cellular else 'unknown'
         result['target_cellular_traffic'] = ('observed_pid_field_match' if cellular and cellular['target_either_matches']
                                              else 'unknown' if result['target_pid'] else None)
+        if candidate_packet_limit is not None:
+            result.update(candidate_packet_limit=candidate_packet_limit, candidate_frames=candidates,
+                          diagnostic_frames_skipped=diagnostic_skipped,
+                          diagnostic_framed_bytes=diagnostic_skipped_bytes)
         if profile_background:
             result['interface_family_counts'] = dict(interface_families)
             result['decoded_interface_types'] = interface_types

@@ -8,6 +8,15 @@ from .hosted_target import host_process_snapshot
 from .sampling import SamplingError
 
 
+def validate_pid_help(help_response):
+    """Require complete help advertising the core PID sampling flags."""
+    if not help_response.ok or not help_response.output_complete or help_response.output_limited:
+        raise ValueError('complete successful observed help required')
+    if not all(re.search(r'^\s*' + re.escape(flag) + r'\s+', help_response.stdout, re.M)
+               for flag in ('-PID', '-N', '-c', '-r')):
+        raise ValueError('candidate flags absent from observed help; no invented PID route')
+
+
 def pid_probe_plan(apps, host_package, pid, help_response, *, rounds=1, hidumper_help_response=None):
     command = build_pid_probe_command(pid, rounds)
     snapshot = host_process_snapshot(apps, host_package)
@@ -16,11 +25,7 @@ def pid_probe_plan(apps, host_package, pid, help_response, *, rounds=1, hidumper
     row = next((r for r in snapshot['related_processes'] if r['pid'] == pid), None)
     if row is None:
         raise ValueError('explicit PID must exist in complete host process evidence')
-    if not help_response.ok or not help_response.output_complete or help_response.output_limited:
-        raise ValueError('complete successful observed help required')
-    if not all(re.search(r'^\s*' + re.escape(flag) + r'\s+', help_response.stdout, re.M)
-               for flag in ('-PID', '-N', '-c', '-r')):
-        raise ValueError('candidate flags absent from observed help; no invented PID route')
+    validate_pid_help(help_response)
     alternatives = []
     if hidumper_help_response is not None:
         if (not hidumper_help_response.ok or not hidumper_help_response.output_complete or

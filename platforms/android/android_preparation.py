@@ -9,6 +9,7 @@ from android_backend import create_resolver, create_target_collectors
 from device_info import probe_device_info
 from metrics.cpu import CpuCollector
 from metrics.thermal import ThermalCollector
+from .android_network_state import snapshot_network_state
 
 
 class AndroidPreparationCancelled(RuntimeError):
@@ -23,6 +24,7 @@ class AndroidConnection:
     info: dict
     closed: bool = False
     cleanup_errors: list = field(default_factory=list)
+    network_state: dict = field(default_factory=lambda: {"state": "unknown"})
 
     def close(self):
         """仅关闭本实例FPS通道；运行期CPU资源仍由AndroidRuntime/worker管理。"""
@@ -96,6 +98,8 @@ class AndroidPreparation:
                 raise AdbError("ADB返回的连接与指定设备不一致")
             connection.info = dict(self.connection_reader(adb))
             self._checkpoint(cancelled, "after_connection_info", connection)
+            connection.network_state = snapshot_network_state(adb, connection.info.get("transport"))
+            self._checkpoint(cancelled, "after_network_state", connection)
             return connection
         except BaseException as error:
             self._cleanup_failure(connection, error)
@@ -138,6 +142,7 @@ class AndroidPreparation:
             device_info = dict(self.device_reader(connection.adb))
             self._checkpoint(cancelled, "after_device_info", connection)
             device_info["connection"] = dict(connection.info)
+            device_info["network_state"] = dict(connection.network_state)
             return AndroidDeviceMetadata(cores, device_info)
         except BaseException as error:
             self._cleanup_failure(connection, error)

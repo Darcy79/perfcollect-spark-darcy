@@ -238,8 +238,18 @@ class KdebugV2Decoder:
             "host_time_reason": "offline_chunk_reference_not_attached",
         }
 
+    def _iter_record_block(self, complete):
+        for position in range(0, complete, RECORD_SIZE):
+            raw = bytes(self._buffer[position:position+RECORD_SIZE])
+            event = self._decode_record(raw, self._buffer_offset+position)
+            self._record_seq += 1
+            yield event
+
     def iter_feed(self, data):
         """Fully consume or close this iterator before the next feed. No whole-feed event list."""
+        return self._iter_feed(data, self._iter_record_block)
+
+    def _iter_feed(self, data, consume_block):
         if self._finished or self._feeding or self._poisoned:
             self._fail("integrity_error", "Cannot feed a finished decoder")
         if type(data) is not bytes:
@@ -274,13 +284,12 @@ class KdebugV2Decoder:
                         del self._buffer[:prefix_remaining]
                         self._buffer_offset = self._events_offset
                     complete = len(self._buffer) // RECORD_SIZE * RECORD_SIZE
-                    for position in range(0, complete, RECORD_SIZE):
-                        if self._record_seq >= self.limits.events:
-                            self._fail("budget_exceeded", "Decoded event budget exceeded", events=self._record_seq, limit=self.limits.events)
-                        raw = bytes(self._buffer[position:position+RECORD_SIZE])
-                        event = self._decode_record(raw, self._buffer_offset+position)
-                        self._record_seq += 1
-                        yield event
+                    allowed = min(complete, (self.limits.events - self._record_seq) * RECORD_SIZE)
+                    if allowed:
+                        yield from consume_block(allowed)
+                    if allowed < complete:
+                        self._fail("budget_exceeded", "Decoded event budget exceeded",
+                                   events=self._record_seq, limit=self.limits.events)
                     if complete:
                         del self._buffer[:complete]
                         self._buffer_offset += complete

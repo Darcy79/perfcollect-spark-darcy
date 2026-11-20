@@ -3,9 +3,10 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
-from perfcollectios.continuous_contract import validate_request
+from perfcollectios.continuous_contract import COREPROFILE_FRAME_SOURCE,PROJECTION_REF_ENCODING,validate_request
 from perfcollectios.continuous_storage import Archive,DeliveryArchive
 from perfcollectios.continuous_codec import encode
 from perfcollectios.continuous_projection import Projector,Binding
@@ -26,6 +27,57 @@ def target():return {'device_id':'fixture-device','app_id':'com.synthetic.metric
 
 
 class StorageTests(unittest.TestCase):
+    def backlogged_delivery(self, priority):
+        params=request()
+        policy=params['continuous']
+        policy.update(schema_version=2,frame_source=COREPROFILE_FRAME_SOURCE,delivery_encoding=PROJECTION_REF_ENCODING)
+        policy['storage']['segment_max_messages']=64
+        times={name:[] for name in ('app_frames','sysmon','network','graphics')}
+        order=[]
+        with tempfile.TemporaryDirectory() as directory:
+            archive=Archive(Path(directory)/'capture',params)
+            def emit(point):
+                source=point['source']
+                self.assertEqual(point['sample']['source_observation_seq'],len(times[source]))
+                self.assertEqual(point['sample']['index'],len(order))
+                times[source].append((time.perf_counter_ns()-start)/1e6)
+                order.append(source)
+                time.sleep(.010)
+                return True
+            delivery=DeliveryArchive(archive,emit)
+            self.assertTrue(delivery.prioritize_frames)
+            if not priority:delivery.prioritize_frames=False
+            try:
+                for name in ('network','app_frames','sysmon','graphics'):
+                    state=archive.sources[name];state._open()
+                    for number in range(12 if name=='app_frames' else 4):
+                        point={'format':'fixture','run_id':policy['run_id'],'source':name,'source_seq':number+1,
+                               'sample':{'source_timestamp':{'value':time.perf_counter_ns()},'source_observation_seq':number},
+                               'evidence_refs':{}}
+                        state.append_derived('projections.jsonl',point,number+1)
+                        state.observations+=1
+                    if name=='network':self.assertIsNone(delivery.deliver_next())
+                start=time.perf_counter_ns()
+                while delivery.deliver_next() is not None:pass
+                delivery.seal()
+                self.assertEqual(delivery.ACKs_by_source,{s:len(ts) for s,ts in times.items()})
+                self.assertEqual(delivery.ACKs,24)
+                return order,times
+            finally:
+                for state in archive.sources.values():state.close_files()
+                delivery.close_files();archive.close()
+
+    def test_compact_coreprofile_alternates_frames_and_fair_resource_turns(self):
+        resources=['sysmon','network','graphics']
+        for priority in (False, True):
+            with self.subTest(priority=priority):
+                order,_=self.backlogged_delivery(priority)
+                if priority:
+                    self.assertEqual(order[::2],['app_frames']*12)
+                    self.assertEqual(order[1::2],resources*4)
+                else:
+                    self.assertEqual(order,(['app_frames']+resources)*4+['app_frames']*8)
+
     def test_all_sources_rotate_and_delivery_refs_point_to_confirmed_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             archive=Archive(Path(directory)/'capture',request());binding=Binding(target());points=[]

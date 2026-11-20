@@ -38,6 +38,61 @@ class NetworkStateSidecarTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('DTServiceHub', str(details))
         self.assertNotIn('anpi9', str(details))
 
+    async def test_formal_probe_scans_past_160044_diagnostics_before_cellular(self):
+        def diagnostic(interface_type):
+            raw = bytearray(packet(interface_type, payload=b'x' * (13 << 10)))
+            raw[45:62] = b'DTServiceHub\0'.ljust(17, b'\0')
+            return framed(bytes(raw))
+
+        noise = diagnostic(6)
+        # Even a diagnostic record with IFT_CELLULAR is not admitted as
+        # ordinary traffic in the formal one-shot path.
+        conn = Connection(noise * 21 + diagnostic(255) + framed(packet(255)))
+
+        class Pcap:
+            def __init__(self, _):
+                self.service = conn
+
+            async def connect(self):
+                pass
+
+            async def close(self):
+                pass
+
+        reason, details = await sidecar._probe_cellular(object(), Pcap, [], prioritize=True)
+        self.assertEqual(reason, 'cellular_observed')
+        self.assertEqual(details['candidate_frames'], 1)
+        self.assertEqual(details['frames_decoded'], 23)
+        self.assertEqual(details['diagnostic_frames_skipped'], 22)
+        self.assertGreater(details['diagnostic_framed_bytes'], sidecar.CELLULAR_FRAMED_BYTES)
+        self.assertLessEqual(details['requested_read_bytes'], sidecar.FORMAL_CELLULAR_SCAN_BYTES)
+        self.assertLessEqual(max(conn.read_sizes), sidecar.CELLULAR_FRAME_BYTES)
+
+    async def test_formal_probe_diagnostic_skips_do_not_extend_hard_length_budget(self):
+        raw = bytearray(packet(6, payload=b'x' * (13 << 10)))
+        raw[45:62] = b'DTServiceHub\0'.ljust(17, b'\0')
+        noise = framed(bytes(raw))
+        frame_bytes = sum(map(len, noise))
+        conn = Connection(noise * 3)
+
+        class Pcap:
+            def __init__(self, _):
+                self.service = conn
+
+            async def connect(self):
+                pass
+
+            async def close(self):
+                pass
+
+        with patch.object(sidecar, 'FORMAL_CELLULAR_SCAN_BYTES', 2 * frame_bytes + 4):
+            reason, details = await sidecar._probe_cellular(object(), Pcap, [], prioritize=True)
+        self.assertEqual(reason, 'cellular_probe_framed_byte_limit')
+        self.assertEqual(details['diagnostic_frames_skipped'], 2)
+        self.assertEqual(details['candidate_frames'], 0)
+        self.assertEqual(details['requested_read_bytes'], 2 * frame_bytes + 4)
+        self.assertEqual(conn.read_sizes, [4, len(noise[1]), 4, len(noise[1]), 4])
+
     async def test_announced_frame_length_separates_frame_and_total_budgets(self):
         for length, total, expected in ((65537, 262144, 'cellular_probe_frame_size_limit'),
                                         (100, 103, 'cellular_probe_framed_byte_limit')):
@@ -254,6 +309,105 @@ class NetworkStateSidecarTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sidecar.read_committed_points(path, cursor), (cursor, []))
             with self.assertRaises(ValueError):
                 sidecar.verify_seal(path)
+
+    async def test_prepared_confirmation_never_commits_without_target_binding(self):
+        queried = asyncio.Event()
+
+        class Service:
+            async def connect(self):
+                pass
+
+            async def get_wifi(self):
+                queried.set()
+                return {'IOLinkStatus': 3}
+
+            async def close(self):
+                pass
+
+        client = SimpleNamespace(udid='fixture', paired=True,
+            service=SimpleNamespace(mux_device=SimpleNamespace(connection_type='USB')))
+        config = {'transport': {'kind': 'usb', 'serial': 'fixture'}}
+        loop = asyncio.get_running_loop()
+        with tempfile.TemporaryDirectory() as temp:
+            for admitted in (False, True):
+                queried.clear()
+                path = Path(temp) / str(admitted)
+                confirmation = sidecar.SessionConfirmation(config, client, lambda _: Service(), output=path)
+                try:
+                    await asyncio.wait_for(queried.wait(), 1)
+                    self.assertEqual(sidecar.read_committed_points(path)[1], [])
+                    if admitted:
+                        confirmation.allow_publication()
+                    else:
+                        confirmation.request_stop()
+                    result = await confirmation.finish(loop.time() + 3)
+                    self.assertEqual(result['point_count'], int(admitted))
+                    _, limit = sidecar.verify_seal(path)
+                    self.assertEqual(limit.next_seq, int(admitted))
+                finally:
+                    confirmation.request_stop()
+                    await confirmation.finish(loop.time() + 3)
+
+    async def test_formal_confirmation_runs_once_and_prefers_wifi_without_pcap(self):
+        calls = []
+
+        class Service:
+            async def connect(self):
+                calls.append('connect')
+
+            async def get_wifi(self):
+                calls.append('read')
+                return {'IOLinkStatus': 3}
+
+            async def close(self):
+                calls.append('close')
+
+        def unavailable(_):
+            self.fail('Positive Wi-Fi evidence must skip pcapd')
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / sidecar.DIRECTORY
+            result = await sidecar.capture(path, object(), lambda _: Service(), asyncio.Event(),
+                                           cellular_factory=unavailable, once=True)
+            self.assertEqual(calls, ['connect', 'read', 'close'])
+            self.assertEqual(result['confirmation_policy'], 'once_per_session')
+            report, limit = sidecar.verify_seal(path)
+            self.assertEqual(report['confirmation_policy'], 'once_per_session')
+            _, (point,) = sidecar.read_committed_points(path, through=limit)
+            self.assertEqual(point['state'], 'wifi')
+
+    async def test_formal_negative_wifi_waits_asynchronously_and_retains_unknown(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        class Service:
+            async def connect(self):
+                pass
+
+            async def get_wifi(self):
+                calls.append('read')
+                return {'IOLinkStatus': 1}
+
+            async def close(self):
+                pass
+
+        async def probe(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return 'cellular_probe_no_evidence', {'requested_read_bytes': 0}
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(sidecar, '_probe_cellular', probe):
+            path = Path(temp) / sidecar.DIRECTORY
+            confirm = asyncio.create_task(sidecar.capture(path, object(), lambda _: Service(), asyncio.Event(), once=True))
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.sleep(0)
+            self.assertFalse(confirm.done())
+            release.set()
+            self.assertEqual((await confirm)['point_count'], 1)
+            self.assertEqual(calls, ['read'])
+            _, (point,) = sidecar.read_committed_points(path)
+            self.assertEqual((point['state'], point['reason']), ('unknown', 'cellular_probe_no_evidence'))
 
     async def test_query_timeout_is_unknown_and_session_is_not_reconnected(self):
         calls = []

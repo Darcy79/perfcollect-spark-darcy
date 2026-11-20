@@ -117,6 +117,10 @@ Testing日志的可选解析与字节观察接口保持provisional；相同PID�
 可选 `include_temperature=True` 仅显式请求 `-t`，默认关闭；要求完整help包含该参数，按原字段映射设备范围温度，缺数保持为空。该参数组合的设备行为保持unverified，CPU/PSS就绪证据不能跨组合复用。
 `include_fps` / `include_network` / `include_gpu` 也默认关闭，供普通App有限组合验证：分别追加 `-f`、`-net`、`-g`，继续用准确主 PID 绑定目标，复用同一命令逐轮回执并核对help与参数族。FPS/帧间隔归属未知。显式请求FPS的普通App采集按每轮合法非空 fpsJitters 列表计数：Jank 统计 ≥100 ms，BigJank 统计 ≥300 ms，列表缺失或无效时两个计数均留空。网络按整机 bytes/s 原值映射，GPU 的 gpuLoad 为负载（%），gpuFrequency 为频率（Hz），gpu 为温度（°C）；`gpuPss`仍是进程GPU内存。已有整机/逐核CPU和系统内存随原字段映射输出，不额外查询。
 
+公共适配器在正式采集的 `sample_batch.payload.samples[i].frame_intervals_ns` 提供可选数组。每个元素为 SmartPerf 同一原生轮次的正整数纳秒值，保持来源顺序。普通 App 单流模式需请求 FPS。列表缺失、为空或含非法值时省略整个数组，原样本和指标缺失信息仍保留。预检、诊断探针和离线回放不新增该字段。来源与范围见同一样本的 `metrics.frame_intervals_ns`，其中 `scope=unknown`、`scope_status=unverified`。
+
+读取旧报告时沿用 `metrics.frame_intervals_ns.value`，原生格式对应 `native.frame_intervals_ns`（旧独立报告直接为 `frame_intervals_ns`）。旧值可能为空或包含非法项，使用时应核对整组数据。历史回读不需要改写报告；回放事件仍按其执行标记区分。
+
 项目运行时没有第三方 Python 依赖（仅标准库）：
 
 ```powershell

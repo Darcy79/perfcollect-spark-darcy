@@ -8,7 +8,7 @@ import threading
 from . import __version__
 from .adapter import ADAPTER_CONTRACT,ADAPTER_ID,_metric,_target
 from .core import CaptureResult
-from .frame_jank import JANK_KEYS
+from .frame_jank import JANK_KEYS, frame_interval_fields
 from .hosted_target import select_host_binding
 from .owned_probe import execute_owned_probe
 from .raw_spool import owned_spool_archive
@@ -114,6 +114,8 @@ def collect_app_owned(adapter,preparation,emit,stop_event=None,*,spool_directory
                 'source_timestamp':{'value':stamp,'unit':'ms','clock_domain':'SP_daemon_timestamp_epoch_unverified'},
                 'metrics':metrics,'metric_timing':metric_timing(metrics,stamp,seen),'native':native,
                 'hosted_target':{'mini_program_attribution':'unknown','collection_scope':'exact App main process'}}
+            if request.include_fps and transport is None:
+                sample.update(frame_interval_fields(metrics))
             send('sample_batch',{'batch_id':batch,'validation':'passed','samples':[sample],
                 'capture_mode':MODE,'stream_mode':'independent_validated_rounds',
                 'host_received_monotonic_ns':payload['received_host_monotonic_ns'],

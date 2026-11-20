@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from perfcollectharmony.frame_jank import JANK_KEYS, frame_jank_metrics
+from perfcollectharmony.frame_jank import JANK_KEYS, frame_interval_fields, frame_jank_metrics
 from perfcollectharmony.metrics import map_round
 
 
@@ -31,6 +31,7 @@ class FrameJankTests(unittest.TestCase):
                 fields = {} if raw is None else {'fpsJitters': raw}
                 sample = map_round(fields, round_index=0, package='org.example.app', include_fps=True)
                 self.assertEqual(fields, sample['raw_fields'])
+                self.assertEqual({}, frame_interval_fields(sample['metrics']))
                 for key in JANK_KEYS:
                     metric = sample['metrics'][key]
                     self.assertEqual((None, reason), (metric['value'], metric['reason_code']))
@@ -40,6 +41,9 @@ class FrameJankTests(unittest.TestCase):
         default = map_round(fields, round_index=0, package='org.example.app')
         enabled = map_round(fields, round_index=0, package='org.example.app', include_fps=True)
         self.assertEqual(default['frame_intervals_ns'], enabled['frame_intervals_ns'])
+        projected = frame_interval_fields(enabled['metrics'])
+        self.assertEqual({'frame_intervals_ns': [99, 100000000, 300000000, 300000001]}, projected)
+        self.assertIsNot(projected['frame_intervals_ns'], enabled['frame_intervals_ns'])
         self.assertFalse(any(key in default['metrics'] for key in JANK_KEYS))
         self.assertEqual((3, 2), tuple(enabled['metrics'][key]['value'] for key in JANK_KEYS))
         for key, label in zip(JANK_KEYS, ('Jank', 'BigJank')):

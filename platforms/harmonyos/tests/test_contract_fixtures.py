@@ -48,6 +48,9 @@ class ContractFixtureTests(unittest.TestCase):
         for sample, expected in zip(batch['samples'], golden['samples']):
             assert_updated_smartperf_mapping(self,expected,sample)
             self.assertEqual(expected['raw_fields'], sample['native']['raw_fields'])
+            self.assertNotIn('frame_intervals_ns', sample)
+            self.assertEqual(sample['native']['frame_intervals_ns'],
+                             sample['metrics']['frame_intervals_ns']['value'])
         self.assertEqual(7, len(self.events('last2')))
         self.assertIsNone(self.manifest['source']['original_transport_returncode'])
         self.assertIsNone(batch['host_received_monotonic_ns'])

@@ -50,6 +50,7 @@ class CoreProfilePublicTests(unittest.TestCase):
         for app in ('com.synthetic.game','com.tencent.xin'):
             envelope=sample_envelope();point=envelope['point'];sample=point['sample']
             sample['target']['app_id']=app
+            sample['payload']={'frame_intervals_ns': [12_500_000] * 80}
             request=request_for(point['run_id'],60,coreprofile=True)
             with tempfile.TemporaryDirectory() as directory:
                 path=Path(directory)/'capture.jsonl'
@@ -86,10 +87,31 @@ class CoreProfilePublicTests(unittest.TestCase):
         changed=copy.deepcopy(sample);del changed['metrics'][KEYS[2]]
         with self.assertRaises(ValueError):validate_metrics(changed)
 
+    def test_rejects_bad_intervals_and_frames_on_non_coreprofile_samples(self):
+        sample = sample_envelope()['point']['sample']
+        for intervals in ([12_500_000] * 79, [12_500_000] * 79 + [0],
+                          [12_500_000] * 79 + [True], [1] * 80):
+            with self.subTest(intervals=intervals[-2:]), self.assertRaises(ValueError):
+                validate_metrics(sample | {'payload': {'frame_intervals_ns': intervals}})
+        # A historical window has no interval payload.
+        self.assertIsNotNone(validate_metrics(sample))
+        fixture = json.loads((ROOT/'tests/fixtures/ios-continuous-points-v1.json').read_bytes())['points']
+        envelope = copy.deepcopy(next(p for p in fixture if p['point']['source'] == 'sysmon'))
+        point = envelope['point']
+        system_sample = point['sample']
+        envelope['seq'] = 0
+        system_sample.update(index=0, sample_id=point['run_id']+':0', source_observation_seq=0,
+                             payload={'frame_intervals_ns': [1]})
+        admission = PointAdmission(request_for(point['run_id'],60,coreprofile=True), system_sample['target'])
+        with self.assertRaisesRegex(ValueError, 'system graphics source'):
+            admission.admit(envelope, lambda *_: {'durable': True})
+
     def test_unavailable_is_null_and_requires_reason(self):
         sample=sample_envelope()['point']['sample']
         sample.update(native_window=None,metrics=window_metrics(None,'no_recent_graphics_events'))
         self.assertIsNone(validate_metrics(sample))
+        with self.assertRaisesRegex(ValueError, 'complete native window'):
+            validate_metrics(sample | {'payload': {'frame_intervals_ns': [1]}})
         sample['metrics'][KEYS[1]]['value']=0
         with self.assertRaises(ValueError):validate_metrics(sample)
 

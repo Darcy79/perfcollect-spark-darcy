@@ -41,21 +41,26 @@ class Binding:
 
 
 class Projector:
-    def __init__(self,source,binding,*,process_attrs=(),overhead=None,meter=None,synthetic=False,on_projection=None,activity=True):
+    def __init__(self,source,binding,*,process_attrs=(),overhead=None,meter=None,synthetic=False,on_projection=None,activity=True,native_sysmon=False):
         self.source=source;self.binding=binding;self.attrs=list(process_attrs);self.overhead=overhead
         self.on_projection=on_projection;self.meter=meter;self.synthetic=synthetic;self.first=True;self.previous_network={};self.frame=None;self.current=None;self.oldest_pending=None
         self.source_unavailable=None;self.network_replies=0;self.network_empty_replies=0
         self.sysmon_cpu_context=None
         self.cpu_counter=CpuCounterContinuity() if source.source=='sysmon' else None
         self.sysmon_missing_count=0;self.sysmon_missing_since=None
+        self.sysmon_decoder=None
+        if native_sysmon and source.source=='sysmon':
+            from .sysmon_compact import CompactSysmon
+            self.sysmon_decoder=CompactSysmon([binding.target['process_id'], *(overhead.bindings if overhead else ())])
         if source.source=='app_frames' and activity:self.frame=Frames(self)
-    def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None,prior_observation_ref=None):
+    def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None,prior_observation_ref=None,*,payload=None):
         source=self.source;seq=entry['source_seq'];target=dict(self.binding.target)
         if source.source=='graphics':target.update(process_id=None,process_instance=None,attribution={'scope':'device_and_display','selected_app_context_only':True})
         sample={'sample_id':'unassigned','index':-1,'target':target,'observation_mode':'metric_update',
             'observation_source':source.source,'source_observation_seq':source.observations,
             'source_timestamp':{'value':entry['observed_host_perf_ns'],'unit':'ns','clock_domain':'host.perf_counter'},
             'native_window':native_window,'native_timestamp':native_timestamp,'metrics':metrics}
+        if payload is not None:sample['payload']=payload
         sample['provenance']='synthetic_fixture' if self.synthetic else 'device_capture'
         if self.synthetic:
             sample['metrics']={key:{**value,'native_source':value['source'],'source':'synthetic_fixture',
@@ -88,9 +93,15 @@ class Projector:
                 # New raw evidence preserves original DATA, while historical
                 # tagged decoded snapshots remain readable.
                 if type(packet) is bytes:
-                    from .app_sync_diagnostic import _decode_packet
-                    packet=_decode_packet(stored['kind'],packet)
-                    validate_native(packet)
+                    projected=None
+                    if self.sysmon_decoder is not None and '_direct_packet' in entry and stored['kind']=='data':
+                        projected=self.sysmon_decoder.project(packet)
+                    if projected is None:
+                        from .app_sync_diagnostic import _decode_packet
+                        packet=_decode_packet(stored['kind'],packet)
+                        validate_native(packet)
+                    else:
+                        packet=projected
                 self.sysmon(packet,entry)
             elif self.source.source=='network':self.network(packet,entry)
             else:self.graphics(packet,entry)

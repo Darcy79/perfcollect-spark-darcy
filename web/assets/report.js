@@ -506,7 +506,7 @@
     reportDetails.textContent=(reportTarget?'被测 '+reportTarget+' · ':'')+'时长 '+fmtDuration(duration)+' · '+samples.length+' 点';
     header.appendChild(reportDetails);
     var reportPath=document.createElement('div');reportPath.className='meta-secondary';reportPath.textContent=name;header.appendChild(reportPath);
-    var device = rows[0].device_info;
+    var device = window.PerfNetworkStatus.reportDevice(rows[0].device_info,model.networkObservations);
     window.PerfCharts.appendDeviceInfo(header,device);
     appendReportActions(header, name);
     if (!samples.length) {
@@ -645,7 +645,7 @@
       var ROWS = [
         { label: '平均帧率', get: function (s) { return s.fps_avg; }, unit: '', digits: 1, higherBetter: true },
         { label: '卡顿率', get: function (s) { return s.jank_avg; }, unit: '%', digits: 2, higherBetter: false },
-        { label: '帧时间 P95', get: function (s) { return s.ft_p95_avg; }, unit: 'ms', digits: 1, higherBetter: false },
+        { label: '帧时间 P95', get: function (s) { return s.frame_tails.p95_ms; }, unit: 'ms', digits: 1, higherBetter: false },
         { label: '最低帧率(除静止)', get: function (s) { return s.fps_min_active != null ? s.fps_min_active : s.fps_min; }, unit: 'FPS', digits: 1, higherBetter: true },
         { label: '平均进程CPU', get: function (s) { return s.cpu_avg; }, unit: '%', digits: 1, higherBetter: null },
         { label: '峰值内存(PSS)', get: function (s) { return s.pss_peak; }, unit: 'MB', digits: 1, higherBetter: null },

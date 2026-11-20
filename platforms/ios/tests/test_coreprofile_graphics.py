@@ -1,22 +1,28 @@
 """Device-free system graphics windows and pinned SDK integration."""
 import asyncio
+import hashlib
 from itertools import accumulate
 import json
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from perfcollectios.continuous_capture import run_continuous_metrics_owned
+from perfcollectios.activity_read_owner import ActivityReadOwner
 from perfcollectios.continuous_contract import (
     COREPROFILE_FRAME_SOURCE, MANUAL_END_CONDITION, PROJECTION_REF_ENCODING, validate_request,
 )
-from perfcollectios.continuous_verify import verify_archive
+from perfcollectios.continuous_verify import iter_delivery_points, verify_archive
 from perfcollectios.coreprofile_graphics import (
-    EVENT, GraphicsWindows, METRICS, SOURCE, SCOPE, window_metrics,
+    EVENT, INGRESS_GAP, CoreProfileIngress, CoreProfileProjector, CoreProfileSource,
+    GraphicsTraceDecoder, GraphicsWindows,
+    MAX_FRAME_INTERVALS, METRICS, SOURCE, SCOPE, window_metrics,
 )
-from perfcollectios.frame_trace_decode import TRACE_LOST_EVENTS
+from perfcollectios.frame_trace_decode import DecodeLimits, RECORD_SIZE, TRACE_LOST_EVENTS, TraceDecodeError
+from perfcollectios.graphics_record_filter import GraphicsRecordFilter
 from long_activity_fixture import binding, configuration
 from test_activity_stop_tail import guarded_sdk
 from test_continuous_sdk import MultiDvt
@@ -37,6 +43,75 @@ def make_window(intervals, timebase=(1, 1), cadence=None):
         tick += delta
         result = cadence.offer(tick, index, 1) or result
     return result
+
+
+class NativeRecordFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.native = GraphicsRecordFilter(EVENT, TRACE_LOST_EVENTS)
+        self.assertTrue(self.native.receipt()['enabled'], self.native.receipt())
+
+    def test_sparse_batches_keep_positions_types_and_legacy_iter_feed(self):
+        class Offsets(GraphicsTraceDecoder):
+            def _decode_record(self, raw, offset):
+                event = super()._decode_record(raw, offset)
+                return (*event, offset) if event is not None else None
+
+        expected = [(0, 0), (123, 63), (None, 64), (456, 1023), (None, 1024), (789, 1600)]
+        relevant = {seq: (TRACE_LOST_EVENTS | 3, 9) if tick is None else (EVENT | 2, tick)
+                    for tick, seq in expected}
+        trace = make_trace(record(*relevant.get(i, (0x31800310, 999))) for i in range(1800))
+        chunks = (trace[:4094], trace[4094:6257], trace[6257:65553], trace[65553:])
+        limits = DecodeLimits(work_bytes=8192)
+        fast = Offsets(native_filter=self.native, limits=limits)
+        slow = Offsets(limits=limits)
+        native_values = [event for chunk in chunks for event in fast.iter_selected(chunk)]
+        python_values = [event for chunk in chunks for event in slow.iter_feed(chunk) if event is not None]
+        self.assertEqual(native_values, python_values)
+        self.assertEqual(native_values, [(tick, seq, 4096 + seq*RECORD_SIZE) for tick, seq in expected])
+        self.assertEqual(fast.finish(), slow.finish())
+        self.assertGreater(self.native.receipt()['native_blocks'], 0)
+        self.assertGreater(self.native.receipt()['python_blocks'], 0)
+
+    def test_unmatched_records_still_consume_event_budget_and_partial_tail_stays_pending(self):
+        unmatched = record(0x31800310, 9)
+        raw = make_trace([unmatched]*124 + [record(EVENT, 123)] + [unmatched]*5)
+        limits = DecodeLimits(events=128)
+        for native in (None, self.native):
+            decoder = GraphicsTraceDecoder(native_filter=native, limits=limits)
+            rows = decoder.iter_selected(raw)
+            self.assertEqual(next(rows), (123, 124))
+            with self.assertRaises(TraceDecodeError) as error:
+                next(rows)
+            self.assertEqual((error.exception.code, error.exception.evidence),
+                             ('budget_exceeded', {'events': 128, 'limit': 128}))
+            self.assertEqual(decoder.decoded_events, 128)
+            with self.assertRaisesRegex(TraceDecodeError, 'not fully consumed or previously failed'):
+                decoder.finish()
+        decoder = GraphicsTraceDecoder(native_filter=self.native)
+        tail = record(EVENT, 456)
+        self.assertEqual(list(decoder.iter_selected(raw + tail[:17])), [(123, 124)])
+        self.assertEqual(decoder.partial_record_bytes, 17)
+        self.assertEqual(list(decoder.iter_selected(tail[17:]+b'partial')), [(456, 130)])
+        with self.assertRaises(TraceDecodeError) as error:
+            decoder.finish()
+        self.assertEqual(error.exception.evidence, {'raw_offset': 4096 + 131*64, 'trailing_bytes': 7})
+
+    def test_early_iterator_close_and_unavailable_artifact(self):
+        raw = make_trace([record(0x31800310, 9)]*80 + [record(EVENT, 123)]*80)
+        decoder = GraphicsTraceDecoder(native_filter=self.native)
+        scan = decoder.iter_selected(raw)
+        self.assertEqual(next(scan), (123, 80))
+        scan.close()
+        self.assertEqual(decoder.decoded_events, 81)
+        with self.assertRaisesRegex(TraceDecodeError, 'not fully consumed or previously failed'):
+            decoder.finish()
+        with tempfile.TemporaryDirectory() as directory:
+            fallback = GraphicsRecordFilter(EVENT, TRACE_LOST_EVENTS, dll=Path(directory)/'absent.dll')
+            decoder = GraphicsTraceDecoder(native_filter=fallback)
+            self.assertEqual(list(decoder.iter_selected(raw)), [(123, i) for i in range(80, 160)])
+            self.assertEqual(decoder.finish()['decoded_events'], 160)
+            self.assertEqual(fallback.receipt()['native_records'], 0)
+            self.assertEqual(fallback.receipt()['python_records'], 160)
 
 
 class WindowTests(unittest.TestCase):
@@ -64,6 +139,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual([values[key]['value'] for key in KEYS],
                          [len(intervals_ms), 2, 1, .25])
         self.assertEqual(window['event_count'], window['interval_count'] + 1)
+        self.assertEqual(window['frame_intervals_ns'], [ms * MS for ms in intervals_ms])
         self.assertEqual(window['classified_intervals'], len(intervals_ms) - 3)
         self.assertEqual(values[KEYS[0]]['aggregation'], {'weight': NS})
         self.assertEqual(values[KEYS[-1]]['aggregation'], {'weight': NS})
@@ -110,13 +186,140 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(result['segment'], 3)
         self.assertEqual(result['interval_count'], 1)
         self.assertEqual(result['classified_intervals'], 0)
+        self.assertEqual(result['frame_intervals_ns'], [NS])
+
+    def test_rounding_and_bounded_interval_vector(self):
+        window = make_window([1, 2, 3, 2 * NS], (1, 2))
+        self.assertEqual(window['frame_intervals_ns'], [1, 1, 2, NS])
+        window = make_window([1] * MAX_FRAME_INTERVALS + [NS])
+        self.assertEqual(window['interval_count'], MAX_FRAME_INTERVALS + 1)
+        self.assertIsNone(window['frame_intervals_ns'])
+
+
+class IngressTests(unittest.IsolatedAsyncioTestCase):
+    def test_byte_gate_counts_every_dropped_notification(self):
+        first = SimpleNamespace(identifier=10, payload_data=b'ab', aux_data=b'c')
+        second = SimpleNamespace(identifier=11, payload_data=b'de', aux_data=b'')
+        last = SimpleNamespace(identifier=12, payload_data=b'f', aux_data=b'')
+        clock = iter((100, 105, 106, 107))
+        with patch('perfcollectios.coreprofile_graphics.INGRESS_BYTES', 4), patch(
+                'perfcollectios.coreprofile_graphics.time', SimpleNamespace(perf_counter_ns=lambda: next(clock))):
+            ingress = CoreProfileIngress()
+            self.assertTrue(ingress.offer(first, 0, 8, data=True))
+            self.assertFalse(ingress.offer(second, 1, 8, data=True))
+            ingress.dequeue(first)
+            self.assertFalse(ingress.offer(last, 0, 8, data=True))
+        summary = ingress.snapshot()
+        self.assertEqual(summary['gap_trigger'], 'bytes')
+        self.assertEqual(summary['dropped_data_messages'], 2)
+        self.assertEqual(summary['dropped_data_bytes'], 3)
+        self.assertEqual(summary['first_drop']['dtx_identifier'], 11)
+        self.assertEqual(summary['last_drop']['dtx_identifier'], 12)
+        self.assertEqual(ingress.pending_bytes, 0)
+
+    def test_160044_aged_burst_retains_all_13_messages(self):
+        block = bytes(112 << 10)
+        messages = [SimpleNamespace(identifier=i, payload_data=block, aux_data=b'') for i in range(13)]
+        clock = iter([*range(12), 1_650_000_000, *range(1_650_000_001, 1_650_000_014)])
+        with patch('perfcollectios.coreprofile_graphics.time',
+                   SimpleNamespace(perf_counter_ns=lambda: next(clock))):
+            ingress = CoreProfileIngress()
+            for depth, message in enumerate(messages):
+                self.assertTrue(ingress.offer(message, depth, 8, data=True))
+            for message in messages:
+                ingress.dequeue(message)
+        summary = ingress.snapshot()
+        self.assertEqual(summary['queue_high_water'], 13)
+        self.assertEqual(summary['peak_pending_bytes'], 13 * len(block))
+        self.assertGreaterEqual(summary['max_queue_age_ns'], 1_650_000_000)
+        self.assertEqual(summary['dropped_data_messages'], 0)
+        self.assertEqual(summary['high_water_recent'][-1]['outcome'], 'recovered')
+
+    async def test_local_close_without_cancel_reply_cannot_open_new_tap(self):
+        ready = asyncio.get_running_loop().create_future()
+        ready.set_result(None)
+        source = CoreProfileSource(SimpleNamespace(dtx=SimpleNamespace(_closed=False, _handshake_done=ready)))
+        source.ingress.marker_sent = True
+        source.ingress.first_drop = {'ordinal': 1}
+
+        async def local_close():
+            source.stop_witness['local_channel_closed'] = True
+
+        with patch.object(source, 'stop_receiving', local_close), patch(
+                'perfcollectios.coreprofile_graphics.CoreProfileSource', side_effect=AssertionError('unexpected restart')):
+            self.assertFalse(await source.reopen_after_gap(lambda: False))
+        self.assertEqual(source.recovery['status'], 'old_cancel_unconfirmed')
+
+    async def test_100_bursts_reach_high_water_and_drain_in_exact_order(self):
+        from itertools import count
+        from pymobiledevice3.dtx.message import DTXMessage, DTXMessageType
+
+        with guarded_sdk() as (_, budget):
+            budget.select_transport_profile('continuous_metrics_v1', coreprofile=True)
+            dvt = CoreProfileDvt('silent')
+            source = CoreProfileSource(dvt)
+            decoder = GraphicsTraceDecoder()
+            try:
+                await source.start()
+                channel = source.tap.service._channel
+
+                def push(identifier, block):
+                    channel._enqueue_message(DTXMessage(type=DTXMessageType.DATA, channel_code=channel.code,
+                        identifier=identifier, conversation_index=0, payload_data=memoryview(block)))
+
+                push(1, make_trace([]))
+                _, header = await asyncio.wait_for(source.read(), 1)
+                self.assertEqual(list(decoder.iter_feed(header)), [])
+                clock = count()
+                expected_age = max(source.ingress.max_queue_age_ns, 12)
+                with patch('perfcollectios.coreprofile_graphics.time',
+                           SimpleNamespace(perf_counter_ns=lambda: next(clock))):
+                    for cycle in range(100):
+                        expected = list(range(100 + cycle * 12, 112 + cycle * 12))
+                        for tick in expected:
+                            push(tick, record(EVENT, tick))
+                        self.assertEqual(channel._queue.qsize(), 12)
+                        # Give the SDK dispatcher a turn before reading; the
+                        # two-slot SDK receive queue also exercises its FIFO wait.
+                        await asyncio.sleep(0)
+                        consumed = []
+                        for _ in expected:
+                            kind, block = await asyncio.wait_for(source.read(), 1)
+                            self.assertEqual(kind, 'data')
+                            consumed.extend(tick for tick, _ in decoder.iter_feed(block))
+                        self.assertEqual(consumed, expected)
+                        self.assertFalse(source.ingress.pending)
+                        self.assertEqual(channel._queue.qsize(), 0)
+                        self.assertEqual(source.ingress.max_queue_age_ns, expected_age)
+                        self.assertEqual(source.ingress.dropped_messages, 0)
+                self.assertEqual(source.ingress.high_water_hits, 100)
+                episodes = source.ingress.snapshot()['high_water_recent']
+                self.assertEqual([episode['number'] for episode in episodes], list(range(37, 101)))
+                self.assertEqual(episodes[-1]['outcome'], 'recovered')
+                self.assertEqual(episodes[-1]['enqueue_bytes'], 5 * 64)
+                self.assertEqual(episodes[-1]['consume_bytes'], 8 * 64)
+                self.assertEqual(episodes[-1]['max_oldest_pending_ns'], 12)
+                self.assertFalse(budget.failed.is_set())
+                await source.stop_receiving()
+                dvt.wire(channel.code, record(EVENT, 2000), data=True)
+                async with asyncio.timeout(1):
+                    while not source.ingress.late_messages:
+                        await asyncio.sleep(.005)
+                self.assertEqual(source.ingress.late_messages, 1)
+                self.assertEqual(source.ingress.late_bytes, 64)
+                self.assertFalse(budget.failed.is_set())
+            finally:
+                await source.stop_receiving()
+                await dvt.close()
 
 
 class CoreProfileDvt(MultiDvt):
     def __init__(self, scenario):
-        super().__init__(count=4, interval=.16)
+        super().__init__(count=90 if scenario in ('recover', 'sustained') else 4, interval=.16)
         self.scenario = scenario
         self.coreprofile_startup = []
+        self.seen_taps = 0
+        self.residual_channel = None
 
     async def dispatch(self, channel_code, method, args, expects_reply=True):
         if method in ('machTimeInfo', '_channelCanceled:'):
@@ -127,11 +330,17 @@ class CoreProfileDvt(MultiDvt):
             self.dtx._pending_replies[identifier] = asyncio.get_running_loop().create_future()
             if method == '_channelCanceled:':
                 self.rpc_reply(identifier)
+                if int(args[0]) == self.residual_channel:
+                    self.wire(self.residual_channel, record(EVENT, 1), data=True)
             else:
                 self.rpc_reply(identifier, NSMutableArray(
                     [100, 1, 0 if self.scenario == 'bad_timebase' else 1]))
             return identifier
         channel = self.dtx._channels.get(channel_code)
+        if (self.scenario == 'recover' and method == 'stop' and channel is not None
+                and channel.identifier.endswith('coreprofilesessiontap') and self.residual_channel is None):
+            self.residual_channel = channel_code
+            self.dtx._services[channel_code].messages.put_nowait(record(EVENT, 2))
         coreprofile_command = (channel is not None and channel.identifier.endswith('coreprofilesessiontap')
                                and method in ('setConfig:', 'start'))
         identifier = await super().dispatch(channel_code, method, args, expects_reply)
@@ -144,16 +353,20 @@ class CoreProfileDvt(MultiDvt):
     async def frames_on(self, code):
         if self.scenario == 'silent':
             return
+        self.seen_taps += 1
+        tap_number = self.seen_taps
         self.wire(code, {'k': 0, 'cc': 1, 'tv': 2, 'tc': 3})
         if self.scenario == 'cap30':
             high = [16_666_666, 16_666_667, 16_666_667] * 20
             low = [33_333_333, 33_333_333, 33_333_334] * 30
             ticks = list(accumulate(high + low, initial=100))
         else:
-            ticks = [100 + index * 20 * MS for index in range(51)]
+            ticks = [tap_number * 100 + index * 20 * MS for index in range(51)]
         # Alternate thread IDs and qualifiers; the scope is the system.
         rows = [record(EVENT | (index % 2), tick, tid=7 + index % 2)
                 for index, tick in enumerate(ticks)]
+        if self.scenario == 'native_filter':
+            rows[:0] = [record(0x31800310, 9)]*80
         raw = make_trace(rows)
         self.wire(code, raw[:4096 + 17], data=True)
         await asyncio.sleep(.04)
@@ -163,6 +376,14 @@ class CoreProfileDvt(MultiDvt):
             extra = record(TRACE_LOST_EVENTS, ticks[-1] + MS)
             raw += extra
         self.wire(code, raw[4096 + 17:], data=True)
+        if self.scenario == 'sustained' or (self.scenario == 'recover' and tap_number == 1):
+            await asyncio.sleep(.20)
+            for index in range(1, 180):
+                if code not in self.dtx._channels:
+                    break
+                self.wire(code, record(EVENT, ticks[-1] + index * 100), data=True)
+                if index % 12 == 0:
+                    await asyncio.sleep(.006)
         if self.scenario == 'unsupported_after_window':
             await asyncio.sleep(.08)
             if code in self.dtx._channels:
@@ -170,7 +391,8 @@ class CoreProfileDvt(MultiDvt):
 
 
 class OwnedCaptureTests(unittest.TestCase):
-    def run_case(self, scenario, *, compact=True, app_id='com.tencent.xin', doc=False, duration=1, manual=False):
+    def run_case(self, scenario, *, compact=True, app_id='com.tencent.xin', doc=False, duration=1, manual=False,
+                 on_emit=None):
         async def run():
             with guarded_sdk() as (_, budget), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / 'capture'
@@ -186,25 +408,60 @@ class OwnedCaptureTests(unittest.TestCase):
                     policy.update(schema_version=2, raw_retention_bytes=4 * 1024**2)
                 stop_options = {}
                 ready = []
+                overload = scenario in ('recover', 'sustained')
+                loop = asyncio.get_running_loop()
+                safety_stop = None
+                gap_stamp = None
+                gap_count = 0
+                health_after_gap = set()
+                recovered_window = False
                 if manual:
                     policy.update(duration_s=None, end_condition=MANUAL_END_CONDITION, progress_timeout_s=2,
                                   delivery_encoding=PROJECTION_REF_ENCODING)
                     stop = asyncio.Event()
                     def on_ready(event):
                         ready.append(event)
-                        asyncio.get_running_loop().call_later(.8, stop.set)
+                        nonlocal safety_stop
+                        safety_stop = loop.call_later(12 if overload else .8, stop.set)
                         return True
                     stop_options.update(stop_event=stop, on_ready=on_ready)
                 for name in ('sysmon', 'graphics', 'network'):
                     policy['sources'][name]['interval_ms'] = 200
                 config = {**configuration(root), **params, 'app_id': app_id,
                           'coreprofile_graphics_enabled': True, 'synthetic': not doc}
+                def emit(point):
+                    nonlocal gap_stamp, gap_count, recovered_window
+                    points.append(point)
+                    if on_emit is not None:on_emit(point)
+                    if overload and manual:
+                        source, sample = point['source'], point['sample']
+                        stamp = sample['source_timestamp']['value']
+                        if source == 'app_frames' and sample['metrics'][KEYS[0]]['reason'] == INGRESS_GAP:
+                            gap_count += 1
+                            gap_stamp = stamp
+                            health_after_gap.clear()
+                        elif gap_stamp is not None and stamp > gap_stamp:
+                            if source == 'app_frames':
+                                recovered_window = recovered_window or sample['native_window'] is not None
+                            else:
+                                health_after_gap.add(source)
+                        complete = gap_count == 2 if scenario == 'sustained' else recovered_window
+                        if complete and health_after_gap == {'sysmon', 'graphics', 'network'}:
+                            loop.call_soon_threadsafe(stop.set)
+                    return True
+
+                def slow_projection(projector, entry):
+                    if overload and entry['kind']=='data' and len(entry['_payload']) < 100:
+                        time.sleep(.018)
+                    return original_process(projector, entry)
+
+                original_process = CoreProfileProjector.process
                 try:
-                    with patch('perfcollectios.continuous_projection.ContinuousDecoder',
+                    with patch.object(CoreProfileProjector, 'process', slow_projection), patch('perfcollectios.continuous_projection.ContinuousDecoder',
                                side_effect=AssertionError('Activity decoder was opened')):
                         receipt = await run_continuous_metrics_owned(
                             dvt, SimpleNamespace(budget=budget), config,
-                            emit=lambda point: points.append(point) or True, validate_target=binding, **stop_options,
+                            emit=emit, validate_target=binding, **stop_options,
                         )
                     self.assertEqual(receipt['delivery']['locally_confirmed_ACKs'], len(points))
                     self.assertIsNone(receipt['error'], receipt.get('error'))
@@ -222,10 +479,26 @@ class OwnedCaptureTests(unittest.TestCase):
                             if name in receipt['tail_integrity']['unknown_sources']})
                     verified = verify_archive(root, expect_complete=complete)
                     self.assertEqual(verified['ACKs'], len(points))
+                    archived = list(iter_delivery_points(root))
+                    self.assertEqual([row['point']['sample'] for row in archived],
+                                     [point['sample'] for point in points])
+                    for point in points:
+                        sample = point['sample']
+                        if point['source'] != 'app_frames' or sample['native_window'] is None:
+                            self.assertNotIn('payload', sample)
+                            continue
+                        ref = point['evidence_refs']['derived'][0]
+                        path = root / 'segments' / 'app_frames' / f"{ref['segment_id']:06d}" / ref['file']
+                        with path.open('rb') as stream:
+                            stream.seek(ref['offset'])
+                            raw = stream.read(ref['length'])
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(), ref['sha256'])
+                        self.assertEqual(json.loads(raw)['frame_intervals_ns'],
+                                         sample['payload']['frame_intervals_ns'])
                     configs = [dvt.configs[code] for code, name in dvt.allocated
                                if name.endswith('coreprofilesessiontap')]
                     if configs:
-                        self.assertEqual(dvt.coreprofile_startup, [('setConfig:', True), ('start', True)])
+                        self.assertEqual(dvt.coreprofile_startup, [('setConfig:', True), ('start', True)] * len(configs))
                         status = next((root / 'segments/app_frames').glob('*/source-status.jsonl'))
                         schema = json.loads(status.read_bytes().splitlines()[0])['schema']
                         self.assertEqual(schema['subscription_profile'], 'coreprofile-display-kdf2-v2')
@@ -237,8 +510,12 @@ class OwnedCaptureTests(unittest.TestCase):
                         graphics_rates = [p['sample']['metrics']['fps']['value']
                                           for p in points if p['source'] == 'graphics']
                         self.assertTrue(any(value is not None and value >= 60 for value in graphics_rates))
+                    if overload:
+                        self.assertEqual(gap_count, 2 if scenario == 'sustained' else 1)
+                        self.assertEqual(health_after_gap, {'sysmon','graphics','network'}, receipt['sources'])
                     return receipt, [p for p in points if p['source'] == 'app_frames'], configs
                 finally:
+                    if safety_stop is not None:safety_stop.cancel()
                     await dvt.close()
         return asyncio.run(run())
 
@@ -262,6 +539,7 @@ class OwnedCaptureTests(unittest.TestCase):
                 self.assertEqual(points[0]['sample']['metrics'][KEYS[0]]['reason'], 'awaiting_complete_native_window')
                 sample = points[-1]['sample']
                 self.assertEqual(sample['target']['app_id'], app_id)
+                self.assertEqual(sample['payload']['frame_intervals_ns'], [20 * MS] * 50)
                 self.assertEqual(sample['target']['process_id'], 3040)
                 self.assertEqual([sample['metrics'][key]['value'] for key in KEYS], [50, 0, 0, 0])
                 self.assertEqual([sample['metrics'][key]['view']['label'] for key in KEYS],
@@ -280,6 +558,97 @@ class OwnedCaptureTests(unittest.TestCase):
         receipt, points, _ = self.run_case('valid', manual=True)
         self.assertEqual(receipt['coreprofile_graphics']['status'], 'windows_emitted')
         self.assertEqual(points[-1]['sample']['metrics'][KEYS[0]]['value'], 50)
+
+    def delayed_archive(self, overlap):
+        available, read, processed, emitted = [], [], [], []
+        trace_lengths = set()
+        wire_packet = CoreProfileDvt.wire
+        read_packet = CoreProfileSource.read
+        process_packet = CoreProfileProjector.process
+        def wire(dvt, code, payload=None, **options):
+            if options.get('data') and dvt.dtx._channels[code].identifier.endswith('coreprofilesessiontap'):
+                trace_lengths.add(len(payload))
+                available.append(time.perf_counter_ns())
+            return wire_packet(dvt, code, payload, **options)
+        async def capture_read(source):
+            item = await read_packet(source)
+            if item[0] == 'data' and len(item[1]) in trace_lengths:read.append(time.perf_counter_ns())
+            return item
+        def archive(projector, entry):
+            if entry['kind'] != 'data' or len(entry['_payload']) not in trace_lengths:
+                return process_packet(projector, entry)
+            if not processed:time.sleep(.35)
+            result = process_packet(projector, entry)
+            processed.append((entry['observed_host_perf_ns'], time.perf_counter_ns()))
+            return result
+        def emit(point):
+            if point['source']=='app_frames' and point['sample']['native_window'] is not None:
+                emitted.append(time.perf_counter_ns())
+        prefetch = ActivityReadOwner.start_read_ahead if overlap else lambda owner: None
+        with patch.object(CoreProfileDvt, 'wire', wire), patch.object(CoreProfileSource,'read',capture_read), \
+                patch.object(CoreProfileProjector,'process',archive), patch.object(ActivityReadOwner,'start_read_ahead',prefetch):
+            receipt, points, _ = self.run_case('valid', on_emit=emit)
+        self.assertEqual((len(available),len(read),len(processed),len(emitted)), (2,2,2,1))
+        self.assertLess(available[1],processed[0][1])
+        self.assertEqual(receipt['source_data_flow']['sources']['app_frames']['handoff_high_water'], 2 if overlap else 1)
+        self.assertEqual(receipt['tail_integrity']['status'],'confirmed_drained')
+        self.assertEqual(points[-1]['sample']['payload']['frame_intervals_ns'], [20 * MS] * 50)
+        self.assertLessEqual(read[0], processed[0][0])
+        self.assertLess(processed[0][0],read[1])
+        self.assertLessEqual(read[1],processed[1][0])
+        return available[1], read[1], processed[0][1], emitted[0]
+
+    def test_one_read_overlaps_slow_archive_and_keeps_each_packets_timestamp(self):
+        for overlap in (False,True):
+            with self.subTest(overlap=overlap):
+                available, read, first_archived, emitted = self.delayed_archive(overlap)
+                self.assertEqual(read < first_archived, overlap)
+                self.assertLessEqual(available, read)
+                self.assertLess(first_archived, emitted)
+
+    def test_manual_entry_calls_native_batch_and_preserves_logical_record_positions(self):
+        receipt, points, _ = self.run_case('native_filter', manual=True)
+        self.assertEqual(receipt['coreprofile_graphics']['status'], 'windows_emitted')
+        scanner = receipt['coreprofile_graphics']['record_filter']
+        self.assertEqual((scanner['native_blocks'], scanner['native_records']), (1, 131))
+        self.assertEqual(receipt['delivery']['locally_confirmed_ACKs'], receipt['delivery']['confirmed_points'])
+        window = points[-1]['sample']['native_window']
+        self.assertEqual((window['first_record_seq'], window['last_record_seq']), (80, 130))
+        self.assertEqual(points[-1]['sample']['metrics'][KEYS[0]]['value'], 50)
+
+    def test_overload_recovers_on_a_fresh_stream_without_cross_gap_frames(self):
+        receipt, points, configs = self.run_case('recover', manual=True)
+        self.assertEqual(len(configs), 2)
+        core = receipt['coreprofile_graphics']
+        self.assertEqual(core['recovery']['status'], 'resubscribed')
+        self.assertEqual(core['recovery']['retired_service_suffix'], {'messages': 1, 'bytes': 64})
+        self.assertEqual(core['recovery']['ingress']['late_data_messages_after_cancel'], 1)
+        self.assertTrue(core['recovery']['old_integrity']['cancel_reply_observed'])
+        self.assertGreater(core['recovery']['ingress']['dropped_data_messages'], 0)
+        self.assertGreater(core['recovery']['ingress']['queue_high_water'], 8)
+        episode = core['recovery']['ingress']['high_water_recent'][-1]
+        self.assertEqual(episode['outcome'], 'discarded')
+        self.assertGreater(episode['discarded_bytes'], 0)
+        self.assertGreaterEqual(core['ingress']['high_water_episode_total_through_subscription'], episode['number'])
+        self.assertEqual(receipt['stop_reason'], 'user_requested')
+        samples = [p['sample'] for p in points]
+        windows = [s for s in samples if s['native_window'] is not None]
+        self.assertEqual([s['payload']['frame_intervals_ns'] for s in windows], [[20 * MS] * 50] * 2)
+        self.assertEqual([s['metrics'][KEYS[0]]['value'] for s in windows], [50, 50])
+        self.assertGreater(windows[1]['native_window']['segment'], windows[0]['native_window']['segment'])
+        gap = next(s for s in samples if s['metrics'][KEYS[0]]['reason'] == INGRESS_GAP)
+        self.assertNotIn('payload', gap)
+        self.assertTrue(all(metric['value'] is None for metric in gap['metrics'].values()))
+
+    def test_sustained_overload_exhausts_graphics_retry_only(self):
+        receipt, _, configs = self.run_case('sustained', manual=True)
+        self.assertEqual(len(configs), 2)
+        self.assertEqual(receipt['status'], 'degraded')
+        self.assertEqual(receipt['stop_reason'], 'user_requested')
+        self.assertEqual(receipt['coreprofile_graphics']['status'], 'partial')
+        self.assertEqual(receipt['coreprofile_graphics']['reason'], INGRESS_GAP)
+        self.assertGreater(receipt['coreprofile_graphics']['ingress']['dropped_data_messages'], 0)
+        self.assertIsNone(receipt['wire_budget']['budget_error'])
 
     def test_missing_timebase_does_not_stop_resources(self):
         receipt, points, configs = self.run_case('bad_timebase')

@@ -3,7 +3,9 @@ from collections import deque
 from copy import deepcopy
 import math
 import json
+from operator import itemgetter
 from statistics import median
+from frame_tails import FrameTails
 
 
 class LiveBatchProjection:
@@ -16,11 +18,13 @@ class LiveBatchProjection:
         self.changed = set()
         self.latest = {}
         self.metric_intervals = {}
+        self.metric_medians = {}
         self.metric_previous = {}
         self.numeric_counts = {}
         # Session aggregates survive display eviction and browser reconnects.
         # accept is called only for acknowledged, non-duplicate batches.
         self.aggregates = {}
+        self.frame_tails = FrameTails()
         self.total = 0
         self.origin = None
         self.source_intervals = deque(maxlen=120)
@@ -31,8 +35,12 @@ class LiveBatchProjection:
         self.source_interval_sets = {}
         self.process_target = None
 
-    def accept(self, samples, received_at, *, received_monotonic_ns=None, persist_ms=None):
+    def accept(self, samples, received_at, *, received_monotonic_ns=None, persist_ms=None,
+               readonly_status=False):
+        updated_intervals = set()
         for sample in samples:
+            intervals = sample.get('frame_intervals_ns') if 'frame_intervals_ns' in sample else (sample.get('payload') or {}).get('frame_intervals_ns')
+            self.frame_tails.add(intervals)
             stamp = sample['source_timestamp']
             source = sample.get('observation_source')
             scale = {'ns': .000001, 'us': .001, 'ms': 1, 's': 1000}.get(stamp['unit'])
@@ -66,7 +74,9 @@ class LiveBatchProjection:
                 if previous is not None and previous['unit'] == stamp['unit'] and previous.get('clock_domain') == stamp.get('clock_domain') and scale:
                     delta = (stamp['value']-previous['value'])*scale
                     if delta > 0:
-                        self.metric_intervals.setdefault(key,deque(maxlen=120)).append(delta)
+                        intervals = self.metric_intervals.setdefault(key,deque(maxlen=120))
+                        intervals.append(delta)
+                        updated_intervals.add(key)
                 self.metric_previous[key] = deepcopy(stamp)
             values = {key: metric.get('value') if type(metric.get('value')) in (int,float)
                       and math.isfinite(metric['value']) else None
@@ -107,10 +117,16 @@ class LiveBatchProjection:
                 self.arrival_intervals.append((received_monotonic_ns - self.previous_arrival) / 1000000)
             self.previous_arrival = received_monotonic_ns
         target = self.process_target or samples[-1].get('target') or {}
-        return {'platform_latest':deepcopy(self.latest),
-                'platform_session_aggregates':deepcopy(self.aggregates),
+        for key in updated_intervals:
+            self.metric_medians[key] = median(self.metric_intervals[key])
+        aggregates = {key: value.copy() for key, value in self.aggregates.items()}
+        aggregates['frame_tails'] = self.frame_tails.summary()
+        # Each latest metric is detached from its input and replaced on update.
+        # The web status encoder only reads these nested values.
+        return {'platform_latest':dict(self.latest) if readonly_status else deepcopy(self.latest),
+                'platform_session_aggregates':aggregates,
                 'platform_metric_numeric_counts':dict(self.numeric_counts),
-                'platform_metric_interval_ms':{k:median(v) for k,v in self.metric_intervals.items() if v},
+                'platform_metric_interval_ms':dict(self.metric_medians),
                 'platform_batches':self.batches, 'platform_last_batch_at':received_at,
                 'platform_source_interval_ms': median(self.source_intervals) if self.source_intervals else None,
                 'platform_source_intervals_ms':{k:median(v) for k,v in self.source_interval_sets.items() if v},
@@ -122,7 +138,7 @@ class LiveBatchProjection:
                 'platform_origin':self.origin, 'platform_display_limit':self.points.maxlen,
                 'platform_display_omitted':self.total - len(self.points),
                 'platform_time_unit':samples[-1]['source_timestamp']['unit'],
-                'platform_series':sorted(self.points,key=lambda p:p['time']) if self.sources else list(self.points), 'platform_changed_metrics':sorted(self.changed)}
+                'platform_series':sorted(self.points,key=itemgetter('time')) if self.sources else list(self.points), 'platform_changed_metrics':sorted(self.changed)}
 
 
 def device_cpu_observation(device, samples):

@@ -40,7 +40,6 @@ INCLUDE_DIRS = ["collector", "web", "sdk", "tests", "platforms/android",
                 "platforms/harmonyos/src"]
 INCLUDE_FILES = [
     "PerfCollect.exe",
-    "start_perfcollect.bat",
     "tools/start_desktop.ps1",
     "tools/desktop_runtime.ps1",
     "tools/desktop-requirements.lock",
@@ -82,9 +81,11 @@ EXCLUDE_PATTERNS = [
 
 
 IOS_DECODERS = {
-    "activity_decoder": "ff3b1fe6b7e38ff81055e101bca28914aa53b7b2ed411fdd29afae42274f7a27",
-    "activity_decoder_continuous": "8732f020086a7e0c2bd38494c99deb60c511659716d1b85b6ddad5ee85caaab7",
-    "activity_decoder_stream": "0f0937853274eafa71ede86d9d9f8646dd1f0aeb3f84248f68e875c7fcebdf3a",
+    "activity_decoder/build/activity_decoder.dll": "ff3b1fe6b7e38ff81055e101bca28914aa53b7b2ed411fdd29afae42274f7a27",
+    "activity_decoder_continuous/build/activity_decoder.dll": "8732f020086a7e0c2bd38494c99deb60c511659716d1b85b6ddad5ee85caaab7",
+    "activity_decoder_stream/build/activity_decoder.dll": "0f0937853274eafa71ede86d9d9f8646dd1f0aeb3f84248f68e875c7fcebdf3a",
+    "sysmon_compact/build/sysmon_compact.dll": "c9d4913f2b4ac3b4bac0c1fc89daef9a6735032d3a1de34be5338af6323eb4ea",
+    "coreprofile_graphics/build/graphics_filter.dll": "4db2e3be800e1101d7f29bdc421216780a2dbc09f62f384261d834dd50328da4",
 }
 
 
@@ -171,7 +172,7 @@ def collect():
     if "platforms/ios/native" in INCLUDE_DIRS:
         from hashlib import sha256
         for decoder, digest in IOS_DECODERS.items():
-            relative = f"platforms/ios/native/{decoder}/build/activity_decoder.dll"
+            relative = f"platforms/ios/native/{decoder}"
             dll = Path(ROOT, relative)
             if sha256(dll.read_bytes()).hexdigest() != digest:
                 raise ValueError(f"Unreviewed native runtime: {relative}")
@@ -214,7 +215,7 @@ def version_txt(version, n_files):
         "--------\n"
         "- uv（推荐，会自动准备 Python）：pip install uv   或 https://docs.astral.sh/uv/\n"
         "  没有 uv 也可直接用系统 Python：python collector/main.py --web\n"
-        "- 仅「导出 XLSX」需要 openpyxl（启动脚本已带 --with openpyxl 自动获取）\n"
+        "- 仅「导出 XLSX」需要 openpyxl（桌面环境按锁定依赖准备）\n"
         "- 采集需要USB调试或Android11+无线调试，建议把adb放到 C:\\platform-tools\\\n"
         "\n"
         "数据位置\n"

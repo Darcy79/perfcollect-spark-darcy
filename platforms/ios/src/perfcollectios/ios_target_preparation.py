@@ -1,4 +1,5 @@
 """Exact bundle binding and owned process identity for continuous iOS capture."""
+import asyncio
 from copy import deepcopy
 from pathlib import Path
 import time
@@ -73,6 +74,28 @@ async def capture_bundle_frames_owned(dvt,config,*,emit,sdk,stop_event=None,
     if getattr(dvt,'_perfcollect_app_sync_active',False):raise ValueError('Owned DVT already busy')
     sdk.budget.select_transport_profile(PROFILE)
     root=Path(config['output']);root.mkdir(exist_ok=False)
+    confirmation = None
+    network_state_enabled = config.get('network_state_enabled', False)
+    if type(network_state_enabled) is not bool:
+        raise ValueError('network_state_enabled must be boolean')
+    if network_state_enabled:
+        from .network_state_sidecar import DIRECTORY, SessionConfirmation
+        client = diagnostics_lockdown if diagnostics_lockdown is not None else getattr(dvt, 'lockdown', None)
+        confirmation = SessionConfirmation(config, client, getattr(sdk, 'diagnostics', None), output=root/DIRECTORY)
+    try:
+        return await _capture_preparing_target(dvt, config, root, app_id, call_started, sdk=sdk,
+            emit=emit, stop_event=stop_event, on_selected=on_selected, on_ready=on_ready,
+            diagnostics_lockdown=diagnostics_lockdown, confirmation=confirmation)
+    finally:
+        if confirmation is not None and confirmation.task is not None:
+            # An abandoned target has no public binding. Leave a sealed empty
+            # sidecar and release the borrowed service before the DVT owner closes.
+            confirmation.request_stop()
+            await confirmation.finish(asyncio.get_running_loop().time() + 3)
+
+
+async def _capture_preparing_target(dvt, config, root, app_id, call_started, *, sdk, emit, stop_event,
+                                    on_selected, on_ready, diagnostics_lockdown, confirmation):
     selection_timings={}
     selection_started=time.perf_counter_ns()
     await discover_owned(dvt,root/'selection-check',app_id=app_id,timings=selection_timings)
@@ -98,6 +121,8 @@ async def capture_bundle_frames_owned(dvt,config,*,emit,sdk,stop_event=None,
             'selected_process':deepcopy(checked)})
         if accepted is not True:raise ValueError('Resolved target was not accepted before source start')
     target_accepted=time.perf_counter_ns() if on_selected is not None else None
+    if confirmation is not None:
+        confirmation.allow_publication()
     from .continuous_capture import run_continuous_metrics_owned
     validator=OwnedSelectionValidator(dvt,selection,initial_rows=fresh.raw,
         queue_host_pid=(fresh.bound_pid if app_id=='com.tencent.xin'
@@ -107,7 +132,7 @@ async def capture_bundle_frames_owned(dvt,config,*,emit,sdk,stop_event=None,
         result=await run_continuous_metrics_owned(dvt,sdk,{**config,'pid':checked['pid'],'output':str(root/'continuous'),
             '_startup_started_host_perf_ns':call_started,'_target_accepted_host_perf_ns':target_accepted},
             emit=emit,validate_target=validator,stop_event=stop_event,on_ready=on_ready,
-            diagnostics_lockdown=diagnostics_lockdown)
+            diagnostics_lockdown=diagnostics_lockdown, network_confirmation=confirmation)
         return {'continuous':result,'selected_process':checked}
     finally:
         await validator.close()

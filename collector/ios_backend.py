@@ -370,7 +370,7 @@ class IOSBackend:
             executable = (result.get('host') or {}).get('executable', '未获取')
             raise RuntimeError('iOS运行环境未就绪（不是未检测到手机）：' + details +
                                '。当前解释器：' + executable +
-                               '。请关闭当前工具，使用项目根目录start_perfcollect.bat启动公共工作台及已准备的iOS环境；不要继续使用旧uv进程。')
+                               '。请关闭当前工具，使用项目根目录PerfCollect.exe启动公共工作台及已准备的iOS环境；不要继续使用旧uv进程。')
 
     def device_info(self, serial):
         return deepcopy(self._device_info.get(serial))
@@ -430,7 +430,9 @@ class IOSBackend:
         if 'apps_error' in result:
             self._device_info[serial]['apps_error'] = deepcopy(result['apps_error'])
         network=(device.get('fields') or {}).get('network_status') or {}
-        labels={'wifi_link_active':('wifi_link_state_only','Wi-Fi 链路已连接'),
+        labels={'wifi':('paired_usbmux_network_transport','Wi-Fi'),
+                'cellular':('cellular_traffic_with_wifi_unassociated','移动网络'),
+                'wifi_link_active':('wifi_link_state_only','Wi-Fi 链路已连接'),
                 'wifi_link_inactive':('wifi_link_state_only','Wi-Fi 链路未连接'),
                 'wifi_associated':('wifi_association_only','Wi-Fi 已连接'),
                 'wifi_not_associated':('wifi_association_only','Wi-Fi 未连接')}
@@ -440,6 +442,9 @@ class IOSBackend:
             self._device_info[serial]['network_state']={'display_label':label[1],
                 'source':network.get('source'),'observed_at':deepcopy(network.get('observed_at')),
                   'semantics':label[0]}
+            self._device_info[serial]['network_state']['state']=network['value']
+        else:
+            self._device_info[serial]['network_state']={'state':'unknown','display_label':'网络未获取'}
         return serial
 
     def revalidate_connection(self, serial):

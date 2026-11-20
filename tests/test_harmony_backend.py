@@ -274,16 +274,48 @@ class HarmonyBridgeTests(unittest.TestCase):
 
     def test_metadata_is_display_only_and_cleared_after_failed_preflight(self):
         self.backend.adapter.preflight.return_value = {'status':'ready', 'target':{
-            'connect_key':'device', 'metadata':{'model':{'value':'phone'}, 'os':{'value':'version'}}}}
+            'connect_key':'device', 'metadata':{'model':{'value':'phone'}, 'os':{'value':'version'},
+                                               'transport':{'value':'usb'},
+                                               'network_state':{'state':'cellular','display_label':'移动网络'}}}}
         self.assertEqual(self.backend.prepare('device'), 'device')
+        self.assertEqual(self.backend.revalidate_connection('device'), 'device')
+        self.backend.adapter.preflight.assert_called_with('device', include_metadata=False)
         info = self.backend.device_info('device')
         self.assertEqual(info['system_version'], 'version')
+        self.assertEqual(info['network_state']['state'], 'cellular')
         info['metadata']['model']['value'] = 'modified'
         self.assertEqual(self.backend.device_info('device')['model'], 'phone')
         self.backend.adapter.preflight.return_value = {'status':'failed', 'failure':'offline'}
         with self.assertRaisesRegex(RuntimeError, 'offline'):
-            self.backend.prepare('device')
+            self.backend.revalidate_connection('device')
         self.assertIsNone(self.backend.device_info('device'))
+
+    def test_ordinary_start_overlaps_reads_and_discards_snapshot_on_connection_change(self):
+        import threading
+        backend = self.backend
+        backend.capture_profile = 'app_recording'
+        stop = threading.Event()
+        for changed in (False, True):
+            querying, validated = threading.Event(), threading.Event()
+            backend._device_info['d'] = {}
+            snapshot = {'status':'complete'}
+            def query(serial, stop_event):
+                self.assertIs(stop_event, stop)
+                querying.set()
+                self.assertTrue(validated.wait(3))
+                return snapshot
+            def validate(serial):
+                self.assertTrue(querying.wait(3))
+                if changed:
+                    backend._device_info[serial] = {}
+                validated.set()
+            backend.adapter.recording_target_snapshot.side_effect = query
+            with patch.object(backend, 'revalidate_connection', side_effect=validate):
+                collect = backend.prepare_ordinary_capture('d', stop)
+            if changed:
+                self.assertEqual(collect, backend.collect)
+            else:
+                self.assertIs(collect.keywords['startup_snapshot'], snapshot)
 
     def test_reset_removes_device_metadata(self):
         self.backend._device_info['old'] = {'model':'old'}
@@ -384,8 +416,11 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.backend._include_fps=True
         self.backend.configure_capture_output(Path(self.temp.name)/'capture.jsonl')
         self.backend.adapter.prepare_app_recording.return_value={'ordinary_recording':True}
+        self.backend.adapter.recording_target_snapshot.return_value = {'status': 'complete', 'apps': []}
         stop=threading.Event(); ack={'durable':True}; emit=Mock(return_value=ack)
         self.backend.collect('s','d','example.app',emit,stop)
+        self.backend.adapter.recording_target_snapshot.assert_called_once_with('d', stop_event=stop)
+        self.backend.adapter.apps.assert_not_called()
         args=self.backend.adapter.collect_app_recording.call_args
         self.assertIs(args.args[2],stop)
         self.assertTrue(args.kwargs['authorized'])

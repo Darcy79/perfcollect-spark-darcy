@@ -114,6 +114,20 @@ class ContinuousBackendTests(unittest.TestCase):
             'source':'CoreProfile.KDebug.0x31800318','scope':'system_graphics','status':'unsealed'}}
         self.assertEqual(self.collect()[-1]['payload']['status'],'failed')
 
+    def test_sealed_graphics_gap_keeps_healthy_resource_report(self):
+        self.source_override={'status':'degraded','coreprofile_graphics':{
+            'source':'CoreProfile.KDebug.0x31800318','scope':'system_graphics','status':'partial',
+            'reason':'coreprofile_ingress_overflow','emitted_windows':2,'missing_points':1}}
+        terminal=self.collect()[-1]['payload']
+        self.assertEqual(terminal['status'],'complete')
+        self.assertIn('图形源过载',terminal['reason'])
+
+    def test_partial_graphics_without_gap_evidence_fails(self):
+        self.source_override={'status':'degraded','coreprofile_graphics':{
+            'source':'CoreProfile.KDebug.0x31800318','scope':'system_graphics','status':'partial',
+            'reason':'coreprofile_ingress_overflow','emitted_windows':2,'missing_points':0}}
+        self.assertEqual(self.collect()[-1]['payload']['status'],'failed')
+
     def test_optional_network_unavailable_preserves_completion_and_reason(self):
         worker=self.worker
         def degraded(*args,**kwargs):

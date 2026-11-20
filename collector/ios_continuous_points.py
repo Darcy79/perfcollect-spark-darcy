@@ -172,8 +172,15 @@ class PointAdmission:
         metrics=sample.get('metrics');new_objects=set(self.objects)
         if not isinstance(metrics,dict) or not 1<=len(metrics)<=64:raise ValueError('missing/big metric set')
         next_coreprofile=self.coreprofile_window
+        payload=sample.get('payload')
+        has_frame_intervals=isinstance(payload,dict) and (
+            'frame_intervals_ns' in payload or 'frame_intervals_unavailable_reason' in payload)
         if source=='app_frames' and set(metrics).intersection(COREPROFILE_KEYS):
+            if has_frame_intervals and self.config.get('frame_source')!='coreprofile_system_graphics':
+                raise ValueError('Frame intervals require the configured CoreProfile system graphics source')
             next_coreprofile=validate_coreprofile(sample,self.coreprofile_window)
+        elif has_frame_intervals:
+            raise ValueError('Frame intervals require the CoreProfile system graphics source')
         for key,metric in metrics.items():
             if not isinstance(key,str) or not isinstance(metric,dict) or any(k not in metric for k in ('value','unit','scope','source','semantic_status','quality')):
                 raise ValueError('missing metric semantics')

@@ -155,7 +155,7 @@ if (typeof formatDeviceInfo !== 'function') {
   const dev = { model: 'MODEL-A', market_name: 'Test Model A', cpu_hardware: 'TEST-SOC', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
   const text = formatDeviceInfo(dev, 8);
   eq(text.indexOf('Test Model A') >= 0, true, 'formatDeviceInfo：含市场名');
-  eq(text.indexOf('MODEL-A') >= 0, true, 'formatDeviceInfo：含型号代码');
+  eq(text.indexOf('MODEL-A') >= 0, false, '设备名称统一采用市场名');
   eq(text.indexOf('TEST-SOC') >= 0, true, 'formatDeviceInfo：含 CPU 型号');
   eq(text.indexOf('1080×2388') >= 0, true, 'formatDeviceInfo：含分辨率');
   eq(text.indexOf('8 核') >= 0, true, 'formatDeviceInfo：含核数');
@@ -192,7 +192,7 @@ if (typeof deviceInfoLines !== 'function') {
   const lines = deviceInfoLines(dev, 8);
   eq(lines.length, 3, 'deviceInfoLines：全字段 → 3 行');
   eq(lines[0].label, '设备', 'deviceInfoLines：第 1 行标签=设备');
-  eq(lines[0].value, 'Test Model A (MODEL-A)', 'deviceInfoLines：市场名+型号组合');
+  eq(lines[0].value, 'Test Model A', 'deviceInfoLines：优先市场名');
   eq(lines[1].label, '芯片', 'deviceInfoLines：第 2 行标签=芯片');
   eq(lines[1].value, 'TEST-SOC · 1804.8MHz · 8 核', 'deviceInfoLines：芯片行硬件·主频·核数');
   eq(lines[2].label, '分辨率', 'deviceInfoLines：第 3 行标签=分辨率');
@@ -206,7 +206,7 @@ if (typeof deviceInfoLines !== 'function') {
 }
 {
   // 无市场名 → 设备行只显示型号代码
-  const lines = deviceInfoLines({ model: 'SYNTHETIC-MODEL' }, null);
+  const lines = deviceInfoLines({ model: 'SYNTHETIC-MODEL', model_code:'synthetic-code' }, null);
   eq(lines.length, 1, 'deviceInfoLines：无市场名仅 1 行');
   eq(lines[0].value, 'SYNTHETIC-MODEL', 'deviceInfoLines：无市场名 → 用型号');
 }
@@ -237,7 +237,7 @@ if (typeof deviceInfoLines !== 'function') {
   // formatDeviceInfo 基于 deviceInfoLines 重组，一行版语义一致（index.html 状态栏不变）
   const dev = { model: 'MODEL-A', market_name: 'Test Model A', cpu_hardware: 'TEST-SOC', cpu_max_freq_mhz: '1804.8', screen_resolution: '1080×2388' };
   eq(formatDeviceInfo(dev, 8),
-     'Test Model A (MODEL-A) · TEST-SOC · 1804.8MHz · 8 核 · 1080×2388',
+     'Test Model A · TEST-SOC · 1804.8MHz · 8 核 · 1080×2388',
      'formatDeviceInfo：基于 lines 重组为一行');
 }
 
@@ -1195,15 +1195,16 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(option('fps_object_aaaaaaaaaaaa').series[0].data.length,2,'另一对象的观测不制造本对象缺数');
     eq(option('fps_object_bbbbbbbbbbbb').series[0].data[0][1],30,'独立对象原值不相加');
     eq(option('fps_object_aaaaaaaaaaaa').series[0].name,'对象A','对象标签进入共同图表');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].data[0][1],window.PerfCharts.valueStats([60,59]).p95,'P95参考线与统计同口径');
+    eq(option('fps_object_aaaaaaaaaaaa').series.length,1,'对象FPS不绘制全程P95水平线');
     eq(option('fps_object_aaaaaaaaaaaa').xAxis.splitLine.show,false,'公共图表关闭固定竖向网格');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].name,'整段 P95','公共P95明确整段统计口径');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].lineStyle.type,'solid','P95保持用户要求的实线');
+    const tails=window.PerfCharts.frameTails([{frame_intervals_ns:[...Array(95).fill(10000000),...Array(4).fill(20000000),100000000]}]);
+    eq(tails.p95_ms,10,'95个10ms间隔的最近秩边界');
     window.PerfPlatformCards.dispose(root);
     window.PerfPlatformCards.render(root,objects,objectPoints,1,'s',[],false,'ios-help-test','ios');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].name,'P95','iOS P95图例简洁');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].missingLabel,'—','iOS缺测原因集中到帮助');
-    eq(option('fps_object_aaaaaaaaaaaa').series[1].data.every(row=>row[1]===null),true,'UI简化不伪造P95数值');
+    eq(tails.low1,10,'最慢一个100ms间隔');
+    eq(tails.low5,1e9*5/180000000,'最慢5个间隔按平均耗时折算');
+    eq(window.PerfCharts.frameTails([{frame_intervals_ns:Array(99).fill(100)}]).low1,null,'低于100个有效间隔缺数');
+    eq(option('fps_object_aaaaaaaaaaaa').series.length,1,'iOS对象FPS不虚构尾部序列');
     const objectSummary=window.PerfPlatformCards.summaryItems(objects,objectPoints);
     eq(objectSummary.length,4,'各对象分别生成平均和最低统计卡而非混合');
     eq(objectSummary[0].value,'59.5','对象A平均值不混入对象B');

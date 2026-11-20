@@ -1,6 +1,15 @@
 """Android schema-3 row and FPS-window aggregation, preserving legacy output."""
 from sampling import describe_metric_item, serialize_windows
 
+from .android_frame_intervals import SfFrameIntervals
+from .android_sampling import SF_FRAMES
+
+
+def _report_value(value):
+    if SF_FRAMES not in value:
+        return value
+    return {name: field for name, field in value.items() if name != SF_FRAMES}
+
 
 def summarize_fps_windows(items):
     """聚合一次主循环内的 FPS 短窗，不对百分位做无效的简单平均。
@@ -52,8 +61,11 @@ class SampleAggregator:
     def __init__(self, capture_start):
         self._capture_start = float(capture_start)
         self._last_row_seq = {}
+        self._sf_intervals = SfFrameIntervals()
+        self._last_fps_window_seq = 0
 
-    def build(self, captured_at, target, latest, pending=None, dropped=None):
+    def build(self, captured_at, target, latest, pending=None, dropped=None, *,
+              target_generation=0):
         captured_at = float(captured_at)
         pending = pending or {}
         dropped = dropped or {}
@@ -64,7 +76,7 @@ class SampleAggregator:
         }
         metric_meta = {}
         for key, item in latest.items():
-            row[key] = item["value"]
+            row[key] = _report_value(item["value"])
             metric_meta[key] = describe_metric_item(
                 item, captured_at, self._capture_start,
                 self._last_row_seq.get(key),
@@ -74,9 +86,20 @@ class SampleAggregator:
             row["metric_meta"] = metric_meta
 
         fps_pending = pending.get("fps")
-        fps_windows = serialize_windows(fps_pending, self._capture_start)
-        if fps_windows:
-            row["fps_windows"] = fps_windows
+        if fps_pending:
+            intervals = []
+            for item in fps_pending:
+                seq = item["seq"]
+                value = item["value"]
+                intervals.extend(self._sf_intervals.project(
+                    value.get(SF_FRAMES), value, target_generation,
+                    contiguous=seq == self._last_fps_window_seq + 1))
+                self._last_fps_window_seq = seq
+            if intervals:
+                row["frame_intervals_ns"] = intervals
+            row["fps_windows"] = serialize_windows(
+                ({**item, "value": _report_value(item["value"])} for item in fps_pending),
+                self._capture_start)
             row["fps_window_summary"] = summarize_fps_windows(fps_pending)
         if dropped.get("fps"):
             row["fps_windows_dropped"] = dropped["fps"]
