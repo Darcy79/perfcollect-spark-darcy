@@ -76,7 +76,9 @@ def capture_environment(root=ROOT, environ=None):
         marker = runtime / 'ready.sha256'
         if not env.get('PERFCOLLECT_IOS_SOURCE') and marker.is_file():
             lock = source / 'deployment/requirements-windows-ios-py312.lock'
-            if marker.read_text().strip().lower() != hashlib.sha256(lock.read_bytes()).hexdigest():
+            lf = lock.read_bytes().replace(b'\r\n', b'\n')
+            digests = {hashlib.sha256(data).hexdigest() for data in (lf, lf.replace(b'\n', b'\r\n'))}
+            if marker.read_text().strip().lower() not in digests:
                 raise RuntimeError('iOS 环境与依赖版本不一致，请重新准备 iOS 环境。')
             python = str(runtime / 'Scripts/python.exe')
         elif (source / '.venv-ios/Scripts/python.exe').is_file():

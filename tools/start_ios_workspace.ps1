@@ -24,9 +24,14 @@ try {
         if ($useDefaultSource -and (Test-Path -LiteralPath $runtimeMarker -PathType Leaf)) {
             $lock = Join-Path $iosRoot 'deployment\requirements-windows-ios-py312.lock'
             $sha = [Security.Cryptography.SHA256]::Create()
-            try { $digest = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($lock))).Replace('-', '') }
+            try {
+                $lf = [IO.File]::ReadAllText($lock).Replace("`r`n", "`n")
+                $digests = foreach ($content in @($lf, $lf.Replace("`n", "`r`n"))) {
+                    [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($content))).Replace('-', '')
+                }
+            }
             finally { $sha.Dispose() }
-            if ([IO.File]::ReadAllText($runtimeMarker).Trim() -ne $digest) {
+            if ([IO.File]::ReadAllText($runtimeMarker).Trim() -notin $digests) {
                 throw 'Prepared user iOS environment does not match the dependency lock. Revalidate it or select PERFCOLLECT_IOS_PYTHON explicitly.'
             }
             $PythonPath = Join-Path $userRuntime 'Scripts\python.exe'

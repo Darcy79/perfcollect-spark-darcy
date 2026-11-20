@@ -1,5 +1,6 @@
 # These inputs are hashed byte-for-byte by the iOS worker and native decoder.
 PerfCollect.exe binary
+platforms/ios/deployment/requirements-windows-ios-py312.lock text eol=lf
 tools/desktop_launcher/perfcollect.ico binary
 platforms/ios/src/perfcollectios/*.py text eol=lf
 platforms/ios/src/perfcollectios/device_ram.py text eol=crlf

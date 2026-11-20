@@ -2,6 +2,7 @@
 import argparse
 import json
 import logging
+from html import escape
 from logging.handlers import RotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -86,8 +87,6 @@ class Desktop:
             if self.loading_view:
                 self.loading_view.dismiss()
             self.window.show()
-            if self.startup_failed:
-                self.notify(str(self.startup_error), True)
 
     def start_capture_service(self):
         try:
@@ -105,7 +104,7 @@ class Desktop:
                 self.capture.stop()
             if not self.closing:
                 self.startup_error, self.startup_failed = exc, True
-                self.window.load_html(LOADING)
+                self.window.load_html(startup_error_page(exc))
 
     def open_history(self, href='/report.html'):
         parsed = urlsplit(href)
@@ -202,18 +201,12 @@ def activation_server(desktop, token):
     return server
 
 
-LOADING = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<style>html,body{height:100%;margin:0}body{background:#0e151d;color:#dbe9f4;
-font:16px "Segoe UI",sans-serif;display:grid;place-items:center}
-main{text-align:center;padding:32px}h2{margin:24px 0 12px;color:#4fc3f7}
-.spinner{width:36px;height:36px;margin:auto;border:3px solid #263e4c;
-border-top-color:#4fc3f7;border-radius:50%;animation:spin .85s linear infinite}
-@keyframes spin{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){.spinner{animation-duration:2.5s}}
-#notice{color:#82d4fa;white-space:pre-wrap}</style>
-<main><div class="spinner" aria-hidden="true"></div><h2>PerfCollect</h2>
-<p role="status">正在启动采集工作台…</p><p id="notice" role="status"></p></main>
-<script>window.PerfDesktopToast=function(s){document.getElementById('notice').textContent=s;};</script></html>'''
+def startup_error_page(error):
+    return ('''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e151d;
+color:#dbe9f4;font:16px "Segoe UI",sans-serif}main{max-width:40em;padding:32px}
+p{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<main><h2>采集工作台启动失败</h2><p>''' + escape(str(error)) + '</p></main></html>')
 
 
 def main():
