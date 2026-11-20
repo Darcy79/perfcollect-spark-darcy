@@ -228,6 +228,23 @@ def version_txt(version, n_files):
     )
 
 
+def check_integrity(paths):
+    """返回处于低完整性的对象名；低完整性的 exe 会被 SmartScreen 拦下。"""
+    import subprocess
+    bad = []
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        try:
+            out = subprocess.run(['icacls.exe', path], capture_output=True, text=True,
+                                 encoding='utf-8', errors='replace').stdout
+        except OSError:
+            return []  # 没有 icacls 的环境（非 Windows）跳过
+        if 'Low Mandatory Level' in out:
+            bad.append(os.path.basename(path) or path)
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser(description="打包 PerfCollect-CN 分发 zip")
     ap.add_argument("--version", default=None, help="版本号（默认从 CHANGELOG 自动读取）")
@@ -238,6 +255,11 @@ def main():
     if mismatch:
         raise SystemExit("启动器与 artifact-pins.json 不一致：" + "、".join(mismatch) +
                          "；请重建 PerfCollect.exe 并同步更新 tools/desktop_launcher/artifact-pins.json")
+
+    low = check_integrity([ROOT, os.path.join(ROOT, "PerfCollect.exe")])
+    if low:
+        raise SystemExit("以下对象是低完整性，打出来的包会被 Windows 拦截：" + "、".join(low) +
+                         "\n请先运行： powershell -NoProfile -ExecutionPolicy Bypass -File tools\\fix_integrity.ps1")
 
     version = args.version or detect_version()
     out_dir = args.out or os.path.join(ROOT, "share")
