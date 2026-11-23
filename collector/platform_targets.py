@@ -61,7 +61,8 @@ class PlatformProcessTargets:
             generation = self.generation
             self.cache = None
         try:
-            result = self.backend.process_candidates(self.serial, package, self.stop)
+            options = {'measure': force} if getattr(self.backend, 'supports_quick_process_list', False) is True else {}
+            result = self.backend.process_candidates(self.serial, package, self.stop, **options)
             if not result.get('ok'):
                 return self.error(result.get('error') or '候选探测失败。')
             rows = result.get('candidates', [])

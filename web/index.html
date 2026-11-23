@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=194">
+<link rel="stylesheet" href="/assets/style.css?v=196">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -67,7 +67,7 @@
 <!-- v59 启动向导：用户确认目标进程后才开始记录（探测阶段不产生任何采集数据） -->
 <div id="wizard" class="wizard" style="display:none">
   <div id="workspace-target-slot"></div>
-  <div id="wz-scene" hidden><label for="wz-scene-select">采集对象</label><select id="wz-scene-select" class="filter-input"><option value="application">微信应用本身</option><option value="mini_program">微信小程序或小游戏</option></select><p id="wz-scene-note"></p></div>
+  <div id="wz-scene" hidden><label for="wz-scene-select">采集对象</label><select id="wz-scene-select" class="filter-input"><option id="wz-process-option" value="application">微信应用本身</option><option value="mini_program">微信小程序或小游戏</option></select><p id="wz-scene-note"></p></div>
   <div id="wz-capture-profile" hidden><label id="wz-profile-label" for="wz-profile-select">采集方案</label><select id="wz-profile-select" class="filter-input" aria-label="采集方案"></select><p id="wz-profile-note" class="platform-chart-note"></p><div id="wz-profile-options"></div></div>
   <div class="wizard-head">
     <h2 id="wz-title">① 选择要采集的进程</h2>
@@ -135,8 +135,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script src="/assets/echarts.min.js?v=194"></script>
-<script src="/assets/app.js?v=194"></script>
+<script src="/assets/echarts.min.js?v=196"></script>
+<script src="/assets/app.js?v=196"></script>
 <script>
 (function () {
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
@@ -553,7 +553,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var request = ++candidateRequest;
     candidatePending = true;
     syncStartButton();
-    wzEl('wz-msg').textContent = '⏳ 正在自动探测候选进程及CPU/内存，请保持手机场景…';
+    wzEl('wz-msg').textContent = '正在探测候选进程…';
     fetch('/api/candidates' + (force ? '?force=1' : ''))
       .then(function (r) { return r.json(); })
       .then(function (d) {
@@ -663,17 +663,23 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   }
   function syncSceneSelector() {
     var config = sceneConfig();
-    if (!targetPending && config && config.process_pattern && currentTarget.process_pattern === config.process_pattern) selectedCaptureScene = 'mini_program';
+    var autoGame = config && config.kind === 'auto_game';
+    if (!targetPending && config && config.process_pattern) {
+      var processSelected = !!config.process_pattern && currentTarget.process_pattern === config.process_pattern;
+      selectedCaptureScene = (autoGame ? !processSelected : processSelected) ? 'mini_program' : 'application';
+    }
+    wzEl('wz-process-option').textContent = autoGame ? '手动选择微信进程' : '微信应用本身';
     wzEl('wz-scene').hidden = !config;
     wzEl('wz-scene-select').value = selectedCaptureScene;
     wzEl('wz-scene-select').disabled = !canSelectTarget(workspacePhase);
-    wzEl('wz-hosted').hidden = !config || selectedCaptureScene !== 'mini_program' || (config.kind !== 'host_scene' && !(wzData && wzData.capture_rounds));
-    wzEl('wz-scene-note').textContent = !config ? '' : selectedCaptureScene === 'application' ? '采集微信应用本身。' : config.kind === 'process_candidates' ? '请在手机打开目标小程序，查看候选进程及观测数据，由你确认本次采集目标。' : '当前支持微信宿主观测，小程序独立归属未确认；切换场景请停止并新建采集。';
+    wzEl('wz-hosted').hidden = !config || autoGame || selectedCaptureScene !== 'mini_program' || (config.kind !== 'host_scene' && !(wzData && wzData.capture_rounds));
+    wzEl('wz-scene-note').textContent = !config ? '' : autoGame ? (selectedCaptureScene === 'mini_program' ? '自动识别当前可见的小游戏图层。' : '选择要观测的微信进程。') : selectedCaptureScene === 'application' ? '采集微信应用本身。' : config.kind === 'process_candidates' ? '请在手机打开目标小程序，查看候选进程及观测数据，由你确认本次采集目标。' : '当前支持微信宿主观测，小程序独立归属未确认；切换场景请停止并新建采集。';
   }
   wzEl('wz-scene-select').onchange = function() {
     var config = sceneConfig(); if (!config || !canSelectTarget(workspacePhase)) return;
     selectedCaptureScene = this.value;
-    doSwitchTarget(config.package, selectedCaptureScene === 'mini_program' ? config.process_pattern : '');
+    var useProcess = selectedCaptureScene === (config.kind === 'auto_game' ? 'application' : 'mini_program');
+    doSwitchTarget(config.package, useProcess ? config.process_pattern : '');
     syncSceneSelector();
   };
   function canSelectTarget(phase) { return !!targetCapabilities && !targetPending && !startPending && (phase === "waiting" || ((!phase || phase === "running") && targetCapabilities.hot_switch === true)); }
@@ -1322,12 +1328,17 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if (v === '__custom__') {
       var pkg = window.prompt('输入被测应用包名（如 com.example.game）：');
       if (!pkg || !pkg.trim()) { updateSelectValue(); return; }
-      doSwitchTarget(pkg.trim(), '');
+      selectApplication(pkg.trim());
       return;
     }
     if (v.indexOf('preset:') === 0) { var preset = (targetCapabilities && targetCapabilities.target_presets || [])[Number(v.slice(7))]; if (preset) doSwitchTarget(preset.package, preset.process_pattern || ''); return; }
-    selectedCaptureScene = 'application'; wzEl('wz-hosted-scene').value = '';
-    doSwitchTarget(v, '');
+    selectApplication(v);
+  }
+
+  function selectApplication(pkg) {
+    var scene = ((targetCapabilities || {}).application_scenes || []).find(function(c) { return c.package === pkg; });
+    wzEl('wz-hosted-scene').value = '';
+    doSwitchTarget(pkg, scene && scene.kind === 'process_candidates' ? scene.process_pattern : '');
   }
 
   function doSwitchTarget(pkg, pat) {
@@ -1354,7 +1365,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
           Object.keys(charts).forEach(function (k) { if (charts[k]) charts[k].clear(); });
           updateSelectValue();
           // 启动等待期立即按新目标刷新向导：普通 APK 可直接开始，微信仍需选进程。
-          if (wzEl('wizard').style.display !== 'none') loadCandidates(true);
+          if (wzEl('wizard').style.display !== 'none') loadCandidates(pat !== 'platform_process');
         } else {
           st.textContent = '✘ ' + (d.error || '切换失败');
           st.className = 'tb-msg err';

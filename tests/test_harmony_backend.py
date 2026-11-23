@@ -33,6 +33,16 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.assertTrue(project.call_args.kwargs['authorized'])
         self.assertEqual(project.call_args.kwargs['total_timeout_s'],20)
         self.assertEqual(self.backend.adapter.apps.call_count,2)
+        self.backend.adapter.apps.reset_mock()
+        self.backend.client.shell.reset_mock()
+        quick = Mock(return_value={'candidates':[{'pid':42,'name':'com.host:xweb'}]})
+        with patch.dict(sys.modules, {'perfcollectharmony.process_selection': NS(
+                process_candidates=quick, select_user_process=select)}):
+            listed = self.backend.process_candidates('d','com.host',threading.Event(), measure=False)
+        self.backend.adapter.apps.assert_called_once()
+        self.backend.client.shell.assert_not_called()
+        self.assertFalse(listed['candidates'][0]['recommended'])
+        self.assertEqual(listed['candidates'][0]['selection']['pid'], 42)
 
     def test_process_observation_requires_current_scope_and_bounds_attempts(self):
         import threading
@@ -294,12 +304,15 @@ class HarmonyBridgeTests(unittest.TestCase):
         import threading
         backend = self.backend
         backend.capture_profile = 'app_recording'
+        backend._app_help = Mock()
         stop = threading.Event()
         for changed in (False, True):
+            backend._app_help.get.reset_mock()
             querying, validated = threading.Event(), threading.Event()
             backend._device_info['d'] = {}
             snapshot = {'status':'complete'}
             def query(serial, stop_event):
+                backend._app_help.get.assert_called_once_with(serial)
                 self.assertIs(stop_event, stop)
                 querying.set()
                 self.assertTrue(validated.wait(3))
@@ -316,6 +329,7 @@ class HarmonyBridgeTests(unittest.TestCase):
                 self.assertEqual(collect, backend.collect)
             else:
                 self.assertIs(collect.keywords['startup_snapshot'], snapshot)
+                self.assertIs(collect.keywords['help_response'], backend._app_help.get.return_value)
 
     def test_reset_removes_device_metadata(self):
         self.backend._device_info['old'] = {'model':'old'}

@@ -21,6 +21,7 @@ from .raw_spool import owned_spool_archive
 from .recording_lifecycle import RecordingLimits
 from .sampling_rates import metric_timing
 from .stream_capture import StreamRequest, stream_readiness
+from .wechat_game_fps import WECHAT_PACKAGE, WechatGameFps
 
 MODE = 'app_recording'
 _STARTUP_SNAPSHOT_MAX_AGE_NS = 1_000_000_000
@@ -40,7 +41,11 @@ class _RecordingFrozen(Exception):
 def prepare_app_recording(adapter, apps_response, session_id, connect_key, package, *,
                           help_response, connection_generation, selected_pid=None, limits=None,
                           include_temperature=False, include_fps=False, include_network=False,
-                          include_gpu=False):
+                          include_gpu=False, wechat_game=False):
+    if type(wechat_game) is not bool or (wechat_game and package != WECHAT_PACKAGE):
+        raise ValueError('wechat_game requires the exact HarmonyOS WeChat package')
+    if wechat_game and type(include_fps) is not bool:
+        raise ValueError('include_fps must be bool')
     limits = DEFAULT_LIMITS if limits is None else limits
     limits.validate()
     binding = select_host_binding(apps_response, session_id, connect_key, package,
@@ -49,7 +54,7 @@ def prepare_app_recording(adapter, apps_response, session_id, connect_key, packa
     # finite-window defaults do not control this recording's transport.
     request = StreamRequest(session_id, connect_key, package, binding.selected_pid,
                             process_name=package, connection_generation=connection_generation,
-                            include_temperature=include_temperature, include_fps=include_fps,
+                            include_temperature=include_temperature, include_fps=False if wechat_game else include_fps,
                             include_network=include_network, include_gpu=include_gpu)
     admission = stream_readiness(request, apps_response, help_response)
     readiness = {name: admission[name] for name in (
@@ -60,7 +65,8 @@ def prepare_app_recording(adapter, apps_response, session_id, connect_key, packa
             'readiness': readiness, 'limits': asdict(limits),
             'command': build_pid_recording_command(request.pid, **request.metric_options),
             'backend_executable': str(adapter.client.executable),
-            'ordinary_recording': True, 'remote_cleanup': 'unverified'}
+            'ordinary_recording': True, 'remote_cleanup': 'unverified',
+            **({'wechat_game': True, 'wechat_game_fps': include_fps} if wechat_game else {})}
 
 
 def _shell(client, key, command, timeout=2):
@@ -177,10 +183,14 @@ def collect_app_recording(adapter, preparation, emit, stop_event=None, *, spool_
         raise ValueError('explicit App recording authorization required')
     target = preparation['target']
     limits = RecordingLimits(**preparation['limits'])
+    options = dict(preparation['options'])
+    wechat_game = preparation.get('wechat_game', False)
+    if wechat_game:
+        options['include_fps'] = preparation.get('wechat_game_fps', False)
     current = prepare_app_recording(adapter, apps_response, preparation['session_id'],
         target['connect_key'], target['package'], selected_pid=target['pid'], limits=limits,
         help_response=help_response, connection_generation=preparation['readiness']['connection_generation'],
-        **preparation['options'])
+        wechat_game=wechat_game, **options)
     if preparation != current:
         raise ValueError('App recording preparation differs from current evidence')
     path = Path(spool_directory).absolute()
@@ -216,6 +226,9 @@ class _Recording:
         self.emit = emit
         self.stop = stop
         self.close = threading.Event()
+        self.wechat_game = preparation.get('wechat_game', False)
+        self.game_fps = (WechatGameFps(client, self.key, self.close, stop)
+                         if preparation.get('wechat_game_fps') else None)
         self.path = path
         self.transport = transport
         self.injected = injected
@@ -280,6 +293,8 @@ class _Recording:
             self.failure = 'incomplete_source_round'
             self.close.set()
             raise _RecordingFrozen
+        if self.wechat_game:
+            fields = {key: value for key, value in fields.items() if key not in ('fps', 'fpsJitters', 'refreshrate')}
         native = map_round(fields, round_index=self.count, package=self.request.expected_name,
                            include_fps=self.request.include_fps)
         stamp = native['ts']
@@ -287,6 +302,13 @@ class _Recording:
             self.failure = 'invalid_source_timestamp'
             self.close.set()
             raise _RecordingFrozen
+        if self.wechat_game:
+            native.pop('frame_intervals_ns')
+            for key in ('fps', 'frame_intervals_ns', 'refreshrate'):
+                native['metrics'].pop(key, None)
+            for metric in native['metrics'].values():
+                if metric['scope'] == 'process':
+                    metric.update(scope='wechat_host_process', scope_reason='exact_wechat_main_process')
         metrics = select_app_metrics(self.request, native['metrics'])
         batch = f'{self.session}:recording-round:{self.count}'
         segment = self.chunk['spool_segment']
@@ -298,7 +320,18 @@ class _Recording:
                   'metric_timing': metric_timing(metrics, stamp, self.seen),
                   'source_timestamp': {'value': stamp, 'unit': 'ms',
                                        'clock_domain': 'SP_daemon_timestamp_epoch_unverified'}}
-        if self.request.include_fps and not self.injected:
+        if self.wechat_game:
+            sample['target']['process_scope'] = 'wechat_host_process'
+        if self.game_fps is not None:
+            fps = metrics['fps'] = self.game_fps.next_metric()
+            window = fps.get('native_window') or {}
+            sample['metric_timing']['fps'] = {
+                'requested_interval_ms': 1000,
+                'source_timestamp': {'value': window.get('end_host_monotonic_ns'), 'unit': 'ns',
+                                     'clock_domain': 'host_monotonic'},
+                'observation': 'reported_value' if fps['value'] is not None else 'missing_no_interpolation',
+            }
+        elif self.request.include_fps and not self.injected:
             sample.update(frame_interval_fields(metrics))
         if self.startup_timing is not None and self.startup_timing.first_sample_validated_host_monotonic_ns is None:
             self.startup_timing.first_sample_validated_host_monotonic_ns = time.monotonic_ns()
@@ -496,6 +529,8 @@ class _Recording:
                     on_chunk_state=self.chunk.update, drain_on_stop=True, **launch_options)
             finally:
                 self.settle_identity()
+                if self.game_fps is not None:
+                    self.game_fps.close()
             self.publish_identity()
         except RecordingSinkError as exc:
             exc.remote_cleanup, exc.collector_exit = _observe_exit(self.client, self.key, self.owner)

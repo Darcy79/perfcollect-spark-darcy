@@ -624,6 +624,7 @@ class HdcClient:
         if output_budget_bytes is not None and (type(output_budget_bytes) is not int or output_budget_bytes < 1):
             raise ValueError('output_budget_bytes must be a positive integer')
         self.executable = executable
+        self._has_injected_runner = runner is not None
         self.output_budget_bytes = output_budget_bytes
         self._runner = runner or (_default_runner if output_budget_bytes is None else
             lambda argv, timeout: bounded_runner(argv, timeout, output_budget_bytes))
@@ -725,8 +726,24 @@ class HdcClient:
             raise ValueError('validated explicit TcpEndpoint required')
         return self.run('tconn', endpoint.connect_key, timeout_s=timeout_s)
 
-    def device_network_routes(self, connect_key):
-        return self._inspection(lambda: self.shell(connect_key, 'ip route show table all', timeout_s=2))
+    def _render_query(self, connect_key, command, stop_event):
+        client = self
+        if stop_event is not None and not self._has_injected_runner:
+            budget = min(self.output_budget_bytes or 524288, 524288)
+            client = HdcClient(self.executable, runner=lambda argv, timeout: bounded_runner(
+                argv, timeout, budget, stop_event=stop_event))
+        return client._inspection(lambda: client.shell(connect_key, command, timeout_s=3))
+
+    def render_service_surfaces(self, connect_key, *, stop_event=None):
+        return self._render_query(connect_key, 'hidumper -s RenderService -a surface', stop_event)
+
+    def render_service_surface_timing(self, connect_key, name, *, stop_event=None):
+        from .render_surface import validate_game_surface_name
+        validate_game_surface_name(name)
+        return self._render_query(connect_key, f'hidumper -s RenderService -a "{name} fps"', stop_event)
+
+    def device_network_snapshot(self, connect_key):
+        return self._inspection(lambda: self.shell(connect_key, 'hidumper -s NetsysNative', timeout_s=2))
 
     def device_metadata(self, connect_key, stop_event=None):
         """Optional display metadata; one bounded hardware batch, no sampling/dumps.

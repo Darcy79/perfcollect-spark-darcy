@@ -16,7 +16,7 @@ from .failures import FAILURE_CODES, classify_failure, stop_state
 from .hdc import HdcClient, HdcError, HdcTarget
 from .app_discovery import parse_running_apps
 from .observability import CURRENT_OBSERVATION, ObservedStop
-from .device_info import OPTIONAL_METADATA_FIELDS, network_state_from_routes, resolve_metadata, target_metadata
+from .device_info import OPTIONAL_METADATA_FIELDS, network_state_from_netsys, resolve_metadata, target_metadata
 from .app_labels import label_projection, diagnose_label_response
 from .sampling_rates import metric_timing
 from .battery_power import chip_power_capability
@@ -126,12 +126,12 @@ class HarmonyAdapter:
                     for name in OPTIONAL_METADATA_FIELDS:
                         metadata[name]['reason'] = failure['code']
                     metadata['warning'] = failure
-            # Static display metadata can be cached. Routes describe this preparation.
-            if (native_target.transport == 'usb' and hasattr(self.client, 'device_network_routes')
+            # Static display metadata can be cached. The network snapshot describes this preparation.
+            if (native_target.transport == 'usb' and hasattr(self.client, 'device_network_snapshot')
                     and (stop_event is None or not stop_event.is_set())):
-                routes = self.client.device_network_routes(connect_key)
-                if routes.ok and (stop_event is None or not stop_event.is_set()):
-                    network_state = network_state_from_routes(routes.stdout)
+                network = self.client.device_network_snapshot(connect_key)
+                if network.ok and (stop_event is None or not stop_event.is_set()):
+                    network_state = network_state_from_netsys(network.stdout)
                     if network_state is not None:
                         metadata['network_state'] = network_state
         if stop_event is not None and stop_event.is_set():
@@ -320,6 +320,12 @@ class HarmonyAdapter:
             return result
         finally:
             CURRENT_OBSERVATION.reset(token)
+
+    def observe_wagame_surface(self, connect_key, *, layer_name=None, previous=None, stop_event=None):
+        """Explicit RenderService diagnostics with unverified timestamp semantics."""
+        from .render_surface import observe_wagame_surface
+        return observe_wagame_surface(self.client, connect_key, layer_name=layer_name,
+                                      previous=previous, stop_event=stop_event)
 
     def stream_readiness(self, request, apps_response, help_response):
         from .stream_capture import stream_readiness

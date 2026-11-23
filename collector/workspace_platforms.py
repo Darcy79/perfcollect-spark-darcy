@@ -19,7 +19,7 @@ class PreparationCapabilities:
             raise ValueError('Invalid target modes')
         if self.application_scope not in ('installed', 'running') or type(self.hot_switch) is not bool:
             raise ValueError('Invalid target capabilities')
-        if any(not package or not label or kind not in ('process_candidates', 'host_scene', 'host_observation')
+        if any(not package or not label or kind not in ('process_candidates', 'host_scene', 'host_observation', 'auto_game')
                for package, label, pattern, kind in self.application_scenes):
             raise ValueError('Invalid application scenes')
 

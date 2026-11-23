@@ -107,8 +107,10 @@ class HarmonyBackend:
             os.fsync(stream.fileno())
         return str(path)
 
-    def process_candidates(self, serial, package, stop):
-        from perfcollectharmony.process_selection import observe_process_candidates, select_user_process
+    supports_quick_process_list = True
+
+    def process_candidates(self, serial, package, stop, *, measure=True):
+        from perfcollectharmony.process_selection import select_user_process
         from dataclasses import asdict
         native = self.adapter.apps(serial, stop_event=stop, include_labels=False)
         generation = str(uuid.uuid4())
@@ -122,22 +124,27 @@ class HarmonyBackend:
         self._save_process_evidence(scope, 'candidates.json', native)
         if stop.is_set():
             raise ValueError('候选探测已取消。')
-        help_response = self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
-        self._save_process_evidence(scope, 'help.json', asdict(help_response))
-        def record_raw(record):
-            self._save_process_evidence(scope, 'auto-'+str(len(scope['raw']))+'-raw.json', record)
-            scope['raw'].append(record)
-        result = observe_process_candidates(self.adapter, native, package, help_response,
-            connect_key=serial, connection_generation=generation, record_raw=record_raw,
-            authorized=True, stop_event=stop, total_timeout_s=20, per_pid_timeout_s=5, max_candidates=8)
-        self._save_process_evidence(scope, 'observations.json', result)
-        scope['observations'] = deepcopy(result['candidates'])
-        if stop.is_set():
-            raise ValueError('候选探测已取消。')
-        # Measurements can take up to the finite budget. Bind the displayed list
-        # against a new snapshot, rather than expiring all choices before display.
-        native = self.adapter.apps(serial, stop_event=stop, include_labels=False)
-        self._save_process_evidence(scope, 'selection-candidates.json', native)
+        if measure:
+            from perfcollectharmony.process_selection import observe_process_candidates
+            help_response = self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
+            self._save_process_evidence(scope, 'help.json', asdict(help_response))
+            def record_raw(record):
+                self._save_process_evidence(scope, 'auto-'+str(len(scope['raw']))+'-raw.json', record)
+                scope['raw'].append(record)
+            result = observe_process_candidates(self.adapter, native, package, help_response,
+                connect_key=serial, connection_generation=generation, record_raw=record_raw,
+                authorized=True, stop_event=stop, total_timeout_s=20, per_pid_timeout_s=5, max_candidates=8)
+            self._save_process_evidence(scope, 'observations.json', result)
+            scope['observations'] = deepcopy(result['candidates'])
+            if stop.is_set():
+                raise ValueError('候选探测已取消。')
+            # Measurements can take up to the finite budget. Bind the displayed list
+            # against a new snapshot, rather than expiring all choices before display.
+            native = self.adapter.apps(serial, stop_event=stop, include_labels=False)
+            self._save_process_evidence(scope, 'selection-candidates.json', native)
+        else:
+            from perfcollectharmony.process_selection import process_candidates
+            result = process_candidates(native, package, connect_key=serial, connection_generation=generation)
         observed_times = {record['pid']: (record.get('response') or {}).get('received_host_utc')
                           for record in scope['raw']}
         rows = []
@@ -154,6 +161,8 @@ class HarmonyBackend:
         coverage = str(advice.get('observed_complete_candidates', 0))+'/'+str(len(rows))
         summary = '已自动探测CPU/内存（有效观测'+coverage+'）。'
         summary += '已按本轮CPU活动度给出参考推荐，可选择其他进程。' if result.get('recommended_pid') is not None else '没有唯一的活动度推荐，请参考数值选择进程。'
+        if not measure:
+            summary = '可直接选择进程；需要按CPU活动度推荐时点击重新探测。'
         return {'ok': True, 'candidates': rows, 'recommendation': advice,
                 'capture_route': 'finite_stream_probe', 'capture_rounds': 5, 'presentation': {
             'title': '选择微信进程',
@@ -295,6 +304,9 @@ class HarmonyBackend:
         if self.capture_profile != 'app_recording' or device is None:
             self.revalidate_connection(serial)
             return self.collect
+        # A snapshot taken during our own --help command looks like a competing collector.
+        session = getattr(self, '_app_help', None)
+        help_response = session.get(serial) if session is not None else None
         # Both reads address this exact HDC key. Use their results together only
         # if revalidation retained the prepared connection and metadata.
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -305,7 +317,7 @@ class HarmonyBackend:
             snapshot = query.result()
         if snapshot.get('status') != 'complete':
             return self.collect
-        return partial(self._collect_recording, startup_snapshot=snapshot)
+        return partial(self._collect_recording, startup_snapshot=snapshot, help_response=help_response)
 
     def apps(self, serial):
         # Fresh scopes, no label cache: language/user identity is not verified.
@@ -397,7 +409,7 @@ class HarmonyBackend:
             spool_directory=self._capture_path.parent/'owned-raw',apps_response=native,
             help_response=help_response,authorized=True,allow_unverified_remote_stop=True)
 
-    def _collect_recording(self, session_id, serial, package, emit, stop, *, startup_snapshot=None):
+    def _collect_recording(self, session_id, serial, package, emit, stop, *, startup_snapshot=None, help_response=None):
         from dataclasses import asdict
         if not hasattr(self, '_capture_path'):
             raise RuntimeError('采集原文目录未配置。')
@@ -405,7 +417,8 @@ class HarmonyBackend:
         if stop.is_set():
             raise RuntimeError('采集已取消，未启动设备命令。')
         session = getattr(self, '_app_help', None)
-        help_response = session.get(serial) if session is not None else self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
+        if help_response is None:
+            help_response = session.get(serial) if session is not None else self.client.shell(serial, 'SP_daemon --help', timeout_s=10)
         if stop.is_set():
             raise RuntimeError('采集已取消，未启动设备命令。')
         scope = {'folder':self._capture_path.parent / ('preparation-'+generation)}
@@ -418,6 +431,7 @@ class HarmonyBackend:
             raise RuntimeError('采集已取消，未启动设备命令。')
         self._save_process_evidence(scope,'app-processes.json',native)
         prepared = self.adapter.prepare_app_recording(native,session_id,serial,package,
+            **({'wechat_game': True} if package == 'com.tencent.wechat' else {}),
             help_response=help_response,connection_generation=generation,
             **{'include_'+name:True for name in ('temperature','fps','network','gpu')
                if getattr(self,'_include_'+name,False)})

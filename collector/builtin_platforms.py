@@ -84,7 +84,7 @@ def builtin_platforms(backends):
         'harmonyos': WorkspacePlatform(
             label='HarmonyOS',
             capabilities=PreparationCapabilities(target_modes=('application', 'process'), application_scope='installed',
-                application_scenes=(('com.tencent.wechat', '微信', 'platform_process', 'process_candidates'),)),
+                application_scenes=(('com.tencent.wechat', '微信', 'platform_process', 'auto_game'),)),
             connection_prompt='请连接HarmonyOS设备并允许HDC调试。',
             devices=lambda: harmony().devices(),
             prepare=lambda serial, wireless, identity: harmony().prepare(serial),

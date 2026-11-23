@@ -20,7 +20,7 @@ def hardware(mem='MemTotal: 12000000 kB', cpu='Hardware\t: synthetic-chip',
     return section('meminfo', mem, mem_rc) + section('cpuinfo', cpu) + section('screen', screen)
 
 
-def adapter_for(response=None, exception=None, stop=None, *, routes=None, transport='USB'):
+def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transport='USB'):
     calls = []
     def runner(argv, timeout):
         calls.append((tuple(argv), timeout))
@@ -30,12 +30,12 @@ def adapter_for(response=None, exception=None, stop=None, *, routes=None, transp
             if stop is not None:
                 stop.set()
             return CommandResult(tuple(argv), 0, 'synthetic-model', '')
-        if argv[-1] == 'ip route show table all':
-            if isinstance(routes, Exception):
-                raise routes
-            if isinstance(routes, CommandResult):
-                return routes
-            return CommandResult(tuple(argv), 0, routes or '', '')
+        if argv[-1] == 'hidumper -s NetsysNative':
+            if isinstance(netsys, Exception):
+                raise netsys
+            if isinstance(netsys, CommandResult):
+                return netsys
+            return CommandResult(tuple(argv), 0, netsys or '', '')
         if exception:
             raise exception
         return response or CommandResult(tuple(argv), 0, hardware(), '')
@@ -55,7 +55,7 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertEqual('1260×2720', info['screen_resolution']['value'])
         self.assertEqual('usb', info['transport']['value'])
         self.assertEqual(hardware(), result['evidence']['metadata.hardware']['stdout'])
-        self.assertEqual(5, len(calls))  # discover, model, OS, hardware and routes
+        self.assertEqual(5, len(calls))  # discover, model, OS, hardware and network snapshot
         self.assertEqual(3, calls[-2][1])
         command = calls[-2][0][-1]
         for query in ('cat /proc/meminfo', 'cat /proc/cpuinfo', 'SP_daemon -screen'):
@@ -63,40 +63,46 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertIn('pch_meta_rc=$?', command)
         self.assertNotIn('hidumper', command)
 
-    def test_usb_preflight_reports_only_an_observed_default_route(self):
-        wifi = 'default via 192.0.2.1 dev wlan12 table 1002 proto static'
-        cell = 'default dev rmnet_data0 table 1004 scope link'
+    def test_usb_preflight_resolves_only_the_netsys_default_id(self):
+        manager = 'Netsys connect manager :\n'
+        wifi = '  NetId:10  interfaces: {wlan12, }\n'
+        cell = '  NetId:101  interfaces: {rmnet0, }\n'
+        dns = '  NetId: 101\n DNS test-only: 192.0.2.53\n'
         for raw, expected in (
-                (wifi, ('wifi_associated', 'Wi-Fi')),
-                (cell + '\n' + wifi, ('wifi_associated', 'Wi-Fi')),
-                (cell, ('cellular', '移动网络')),
-                ('default dev ccmni0 table 1004', ('cellular', '移动网络')),
-                ('default dev pdp0 table 1004', ('cellular', '移动网络')),
-                (wifi + ' linkdown\n' + cell, ('cellular', '移动网络')),
-                ('192.0.2.0/24 dev wlan0\ndefault dev tun0\nunreachable default dev rmnet0', None),
-                ('default dev wlan0 linkdown\ndefault dev\ndefault dev eth0', None),
-                ('', None)):
+                (manager + '  default NetId: 10\n' + wifi + cell, ('wifi_associated', 'Wi-Fi')),
+                (manager + '  default NetId: 101\n' + wifi + cell + dns, ('cellular', '移动网络')),
+                (manager + '  default NetId: 101\n' + cell * 2, None),
+                (manager + '  default NetId: 101\n' + cell + '  NetId:101 interfaces: {', None),
+                (manager + '  default NetId: 101\n  default NetId: 10\n' + wifi + cell, None),
+                (manager + '  default NetId: 101\n' + cell.replace('rmnet0', 'rmnet0, wlan0'), None),
+                (manager + '  default NetId: 101\n' + cell.replace('rmnet0', 'tun0'), None),
+                (manager + '  default NetId: 101\n' + wifi + dns + cell, None),
+                (manager + '  default NetId: 0\n  NetId:0 interfaces: {rmnet0, }', None),
+                ('  default NetId: 101\n' + cell, None),
+                ('sh: hidumper: inaccessible or not found', None), ('', None)):
             with self.subTest(raw=raw):
-                adapter, calls = adapter_for(routes=raw)
+                adapter, calls = adapter_for(netsys=raw)
                 result = adapter.preflight('PHONE', include_metadata=True)
                 self.assertEqual('ready', result['status'])
                 metadata = result['target']['metadata']
+                self.assertNotIn('192.0.2.53', repr(result))
+                self.assertNotIn('DNS test-only', repr(result))
                 self.assertEqual('usb', metadata['transport']['value'])
                 if expected is None:
                     self.assertNotIn('network_state', metadata)
                 else:
                     self.assertEqual(dict(zip(('state', 'display_label'), expected)), metadata['network_state'])
                 self.assertEqual([(('synthetic-never-execute', '-t', 'PHONE', 'shell',
-                                    'ip route show table all'), 2)],
-                                 [call for call in calls if call[0][-1] == 'ip route show table all'])
+                                    'hidumper -s NetsysNative'), 2)],
+                                 [call for call in calls if call[0][-1] == 'hidumper -s NetsysNative'])
 
-    def test_route_failure_never_uses_partial_data_or_blocks_preparation(self):
-        response = CommandResult(('fake',), 0, 'default dev wlan0', '')
+    def test_netsys_failure_never_uses_partial_data_or_blocks_preparation(self):
+        response = CommandResult(('fake',), 0, 'Netsys connect manager :\n  default NetId: 10\n  NetId:10 interfaces: {wlan0, }', '')
         for routes in (replace(response, timed_out=True), replace(response, output_complete=False),
                        replace(response, output_limited=True), replace(response, returncode=1),
                        replace(response, stderr='Permission denied'), OSError('synthetic startup failure')):
-            with self.subTest(routes=routes):
-                adapter, calls = adapter_for(routes=routes)
+            with self.subTest(netsys=routes):
+                adapter, calls = adapter_for(netsys=routes)
                 result = adapter.preflight('PHONE', include_metadata=True)
                 self.assertEqual('ready', result['status'])
                 self.assertNotIn('network_state', result['target']['metadata'])
@@ -105,11 +111,11 @@ class HardwareMetadataTests(unittest.TestCase):
     def test_non_usb_and_lightweight_preflight_skip_route_query(self):
         for transport, include_metadata in (('TCP', True), ('UART', True), ('Wi-Fi', True), ('USB', False)):
             with self.subTest(transport=transport, include_metadata=include_metadata):
-                adapter, calls = adapter_for(transport=transport, routes='default dev wlan0')
+                adapter, calls = adapter_for(transport=transport, netsys='Netsys connect manager :\n  default NetId: 10\n  NetId:10 interfaces: {wlan0, }')
                 result = adapter.preflight('PHONE', include_metadata=include_metadata)
                 self.assertEqual('ready', result['status'])
                 self.assertNotIn('network_state', result['target']['metadata'])
-                self.assertFalse(any(argv[-1] == 'ip route show table all' for argv, _ in calls))
+                self.assertFalse(any(argv[-1] == 'hidumper -s NetsysNative' for argv, _ in calls))
 
     def test_not_requested_is_uniform_and_does_not_query(self):
         adapter, calls = adapter_for()
@@ -169,13 +175,13 @@ class HardwareMetadataTests(unittest.TestCase):
             self.assertIsNone(result['target']['metadata'][name]['value'])
             self.assertEqual('metadata_response_not_returned', result['target']['metadata'][name]['reason'])
 
-    def test_static_metadata_cache_does_not_cache_routes(self):
+    def test_static_metadata_cache_does_not_cache_network_snapshot(self):
         adapter, calls = adapter_for()
         opts = dict(include_metadata=True, metadata_cache=DeviceInfoCache(), connection_scope='one')
         first = adapter.preflight('PHONE', **opts)
         second = adapter.preflight('PHONE', **opts)
         self.assertEqual(7, len(calls))
-        self.assertEqual(2, sum(argv[-1] == 'ip route show table all' for argv, _ in calls))
+        self.assertEqual(2, sum(argv[-1] == 'hidumper -s NetsysNative' for argv, _ in calls))
         self.assertEqual('hit', second['target']['metadata']['cache']['status'])
         for name in HARDWARE_FIELDS:
             self.assertEqual(first['target']['metadata'][name], second['target']['metadata'][name])

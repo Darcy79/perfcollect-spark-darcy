@@ -14,7 +14,7 @@ class WorkspacePlatformTests(unittest.TestCase):
         snapshot = prep.snapshot()
         scenes = snapshot['platforms']['android']['application_scenes']
         self.assertEqual(scenes[0]['process_pattern'], 'appbrand')
-        self.assertEqual(snapshot['platforms']['harmonyos']['application_scenes'][0]['kind'], 'process_candidates')
+        self.assertEqual(snapshot['platforms']['harmonyos']['application_scenes'][0]['kind'], 'auto_game')
         self.assertIn('process', snapshot['platforms']['harmonyos']['target_modes'])
         self.assertEqual(snapshot['platforms']['ios']['application_scenes'], [])
         self.assertEqual(snapshot['platforms']['ios']['target_modes'], ['application'])

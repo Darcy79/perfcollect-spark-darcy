@@ -75,7 +75,7 @@ class FakeTransport:
             # Optional hardware unavailable in these legacy synthetic scenarios.
             # Keep unknown commands rejected and exercise nonblocking missing data.
             return result('')
-        if command == 'ip route show table all':
+        if command == 'hidumper -s NetsysNative':
             return result()
         if command == 'ps -ef':
             return result('[Fail]synthetic process query failure', failed=True) if name == 'process_failure' else result(

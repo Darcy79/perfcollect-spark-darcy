@@ -70,22 +70,36 @@ def _hardware_values(response):
     return result
 
 
-def network_state_from_routes(stdout):
-    """Classify only observed device default routes across routing tables."""
-    cellular = False
-    for line in stdout.splitlines():
-        tokens = line.split()
-        if not tokens or tokens[0] != 'default' or 'linkdown' in tokens or tokens.count('dev') != 1:
+def network_state_from_netsys(stdout):
+    """Resolve the default network within the connection manager's own records."""
+    lines = stdout.splitlines()
+    managers = [index for index, line in enumerate(lines)
+                if re.fullmatch(r'\s*Netsys connect manager\s*:\s*', line, re.I)]
+    if len(managers) != 1:
+        return None
+    defaults = []
+    entries = []
+    for line in lines[managers[0] + 1:]:
+        default = re.fullmatch(r'\s*default\s+NetId\s*:\s*([0-9]{1,10})\s*', line, re.I)
+        if default:
+            defaults.append(int(default[1]))
             continue
-        index = tokens.index('dev') + 1
-        if index == len(tokens):
-            continue
-        interface = tokens[index]
-        if re.fullmatch(r'wlan[0-9]+', interface):
-            return {'state': 'wifi_associated', 'display_label': 'Wi-Fi'}
-        if interface.startswith(('rmnet', 'ccmni', 'pdp')):
-            cellular = True
-    if cellular:
+        entry = re.fullmatch(r'\s*NetId\s*:\s*([0-9]{1,10})\s+interfaces\s*:\s*\{([^{}]*)\}\s*', line, re.I)
+        if not entry:
+            if (re.match(r'\s*default\s+NetId\b', line, re.I)
+                    or re.match(r'\s*NetId\s*:[^{}]*\binterfaces\b', line, re.I)):
+                return None
+            break
+        entries.append((int(entry[1]), entry[2]))
+    if len(defaults) != 1 or defaults[0] == 0:
+        return None
+    matching = [names for net_id, names in entries if net_id == defaults[0]]
+    if len(matching) != 1:
+        return None
+    names = [name.strip() for name in matching[0].rstrip().removesuffix(',').split(',')]
+    if all(re.fullmatch(r'wlan[0-9]+', name) for name in names):
+        return {'state': 'wifi_associated', 'display_label': 'Wi-Fi'}
+    if all(re.fullmatch(r'rmnet[A-Za-z0-9_.-]*', name) for name in names):
         return {'state': 'cellular', 'display_label': '移动网络'}
     return None
 

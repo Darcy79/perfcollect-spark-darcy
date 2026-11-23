@@ -27,7 +27,7 @@ class ReliabilityContractTests(unittest.TestCase):
         for phase, count in (('discover', 1), ('preflight', 5), ('apps', 4), ('collect', 11)):
             self.assertEqual(count, sum(c['phase'] == phase for c in data['commands']), phase)
         self.assertEqual([('preflight', 2)], [(c['phase'], c['timeout_s']) for c in data['commands']
-                                              if c['argv'][-1] == 'ip route show table all'])
+                                              if c['argv'][-1] == 'hidumper -s NetsysNative'])
         self.assertTrue(all(c['output_budget_bytes'] == 2097152 for c in data['commands']))
         samples = [s for e in data['collect_events'] if e['event'] == 'sample_batch' for s in e['payload']['samples']]
         self.assertTrue(all(s['target']['process_instance']['value'] for s in samples))
