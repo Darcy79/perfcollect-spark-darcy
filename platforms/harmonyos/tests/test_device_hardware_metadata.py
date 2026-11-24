@@ -44,6 +44,49 @@ def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transp
 
 
 class HardwareMetadataTests(unittest.TestCase):
+    def test_basic_metadata_at_most_two_workers_keeps_independent_failure_and_fallback(self):
+        paired = threading.Barrier(2)
+        lock = threading.Lock()
+        active = peak = 0
+        calls = []
+        model = 'param get const.product.model'
+        system = 'param get const.ohos.fullname'
+        memory = 'cat /proc/meminfo'
+        deviceinfo = 'SP_daemon -deviceinfo'
+
+        def runner(argv, timeout):
+            nonlocal active, peak
+            command = argv[-1]
+            with lock:
+                calls.append((command, timeout))
+                active += 1
+                peak = max(peak, active)
+            try:
+                self.assertEqual(('-t', 'DEVICE', 'shell'), argv[1:4])
+                if command in (model, system):
+                    paired.wait(timeout=2)
+                if command == system:
+                    return CommandResult(argv, -1, 'partial-system', '', timed_out=True, output_complete=False)
+                text = {model: 'synthetic-model', memory: 'MemTotal: 50 kB',
+                        deviceinfo: 'deviceTypeName: Synthetic SoC\nactiveMode: 10x20'}[command]
+                return CommandResult(argv, 0, text, '')
+            finally:
+                with lock:
+                    active -= 1
+
+        results = HdcClient('unused', runner=runner).device_metadata('DEVICE')
+        self.assertEqual(2, peak)
+        self.assertCountEqual([model, system, memory], [command for command, _ in calls[:3]])
+        self.assertEqual((deviceinfo, 3), calls[-1])
+        maximum = {model: 10, system: 10, memory: 2}
+        self.assertTrue(all(0 < timeout <= maximum[command] for command, timeout in calls[:3]))
+        self.assertEqual('synthetic-model', results['model'].stdout)
+        self.assertEqual('MemTotal: 50 kB', results['ram_total_bytes'].stdout)
+        self.assertTrue(results['os'].timed_out)
+        self.assertFalse(results['os'].output_complete)
+        self.assertEqual('partial-system', results['os'].stdout)
+        self.assertEqual('Synthetic SoC', results['cpu_hardware'].stdout)
+
     def test_values_units_sources_and_raw_evidence(self):
         adapter, calls = adapter_for()
         result = adapter.preflight('PHONE', include_metadata=True)
@@ -187,7 +230,9 @@ class HardwareMetadataTests(unittest.TestCase):
         adapter, calls = adapter_for(stop=stop)
         result = adapter.preflight('PHONE', stop, include_metadata=True)
         self.assertEqual('cancelled', result['status'])
-        self.assertEqual(2, len(calls))
+        self.assertIn(len(calls), (2, 3))
+        self.assertTrue(all(argv[-1] in ('param get const.product.model', 'param get const.ohos.fullname')
+                            for argv, _ in calls[1:]))
         for name in HARDWARE_FIELDS:
             self.assertIsNone(result['target']['metadata'][name]['value'])
             self.assertEqual('metadata_response_not_returned', result['target']['metadata'][name]['reason'])

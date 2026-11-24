@@ -49,6 +49,15 @@ class PlatformExportTests(unittest.TestCase):
             payload = publish(first, rows)
             self.assertEqual(json.loads(payload), rows)
             self.assertEqual(lookup(first), payload)
+            from platform_export import harmony_history_body
+            from platform_evidence import pending_chart_verification
+            rows.insert(1, {'event':'session_info','payload':{'capture_mode':'app_recording'}})
+            for events, completed in ((rows, True), (rows[:-1], False)):
+                stream_body, terminal = harmony_history_body(iter(events))
+                expected = chart_report_rows(events, compact=True)
+                expected[0]['evidence_status'] = pending_chart_verification()
+                self.assertEqual(json.loads(stream_body), expected)
+                self.assertEqual(terminal, completed)
             path.write_bytes(b'later')
             self.assertIsNone(lookup(report_key(path)))
             with patch('history_chart_cache.MAX_CACHE', 1):
@@ -93,6 +102,23 @@ class PlatformExportTests(unittest.TestCase):
             self.assertEqual(wide[1][4:], ['12', '', ''])
             self.assertEqual(wide[2][4:], ['', '0', "'=unsafe"])
             self.assertIn('device', wide[0][5])
+            from platform_capture import IOS_CONTINUOUS_PROFILE
+            from platform_export import ensure_report_exports
+            rows[0].update(platform='ios', event_capacity_profile=IOS_CONTINUOUS_PROFILE)
+            for source, sample in [('sysmon', first), ('network', second)]:
+                sample.update(observation_source=source, observation_mode='metric_update')
+            ios_path = Path(root) / 'ios.jsonl'
+            ios_path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+            ensure_report_exports(ios_path)
+            csv_bytes = ios_path.with_suffix('.csv').read_bytes()
+            self.assertEqual(csv_bytes, render_report_csv(rows).encode('utf-8'))
+            header, point, later = list(csv.reader(csv_bytes.decode('utf-8-sig').splitlines()))
+            self.assertEqual(header[4:6], ['observation_source', 'observation_mode'])
+            self.assertEqual(point[4:], ['sysmon', 'metric_update', '12', '', ''])
+            self.assertEqual(later[4:], ['network', 'metric_update', '', '0', "'=unsafe"])
+            self.assertIn('unknown', render_platform_csv(rows))
+            rows[0].pop('event_capacity_profile')
+            self.assertEqual(render_report_csv(rows), render_platform_csv(rows))
 
     def test_unfinished_and_android_legacy_are_not_mislabeled(self):
         with self.assertRaisesRegex(ValueError,'尚未收尾'):export_model(report()[:1])

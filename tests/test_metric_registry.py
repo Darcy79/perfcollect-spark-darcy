@@ -87,6 +87,14 @@ class MetricRegistryTests(unittest.TestCase):
                 self.assertEqual({**embedded['metric_templates'][index], **values},
                                  original['metrics']['custom.latency'])
             self.assertIn('自定义延迟', html)
+            # Large offline reports must unpack to exactly the same chart model.
+            import base64
+            import gzip
+            from platform_export import _platform_html
+            large = dict(embedded, samples=embedded['samples'] * 200)
+            packed_html = _platform_html(large.copy(), embedded['metric_templates'], None)
+            data = packed_html.split('<script id="report-data" type="application/gzip">', 1)[1].split('</script>', 1)[0]
+            self.assertEqual(json.loads(gzip.decompress(base64.b64decode(data))), large)
             records = list(csv.DictReader(io.StringIO(render_platform_csv(rows).lstrip('\ufeff'))))
             self.assertEqual([r['value'] for r in records], ['0', ''])
             self.assertEqual(records[0]['unit'], 'ms')

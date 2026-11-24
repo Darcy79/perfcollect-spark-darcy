@@ -39,7 +39,7 @@ def empty_sample(target_pid, *, window_s, packet_limit, frame_byte_limit, framed
 
 
 async def collect(service, result, *, stop_at_cellular=False, profile_background=False,
-                  candidate_packet_limit=None):
+                  candidate_packet_limit=None, observe_pid_epid=None):
     rows = {}
     interface_families = Counter()
     interface_types = Counter()
@@ -82,6 +82,10 @@ async def collect(service, result, *, stop_at_cellular=False, profile_background
                 try:
                     raw = plistlib.loads(body)
                     fields = packet_fields(raw)
+                    if observe_pid_epid is not None and fields[1] > 0:
+                        name = raw[25:41].partition(b'\0')[0]
+                        if name == b'en0' or (name.startswith(b'pdp_ip') and name[6:].isdigit()):
+                            observe_pid_epid(fields[2], fields[3])
                     diagnostic = False
                     if profile_background or candidate_packet_limit is not None:
                         diagnostic = (raw[45:62].partition(b'\0')[0] in DIAGNOSTIC_COMMS or

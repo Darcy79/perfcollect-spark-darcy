@@ -1383,6 +1383,33 @@
     });
   }
 
+  // Compare rendered ticks: fixed axes and ordinary data updates need no animation.
+  function animateExpandedAxes(chart) {
+    var model = chart.getModel();
+    var previous = chart.__perfAxisTicks || [];
+    var next = [];
+    model.eachComponent('yAxis', function(axisModel, index) {
+      var axis = axisModel.axis;
+      if (axis.type !== 'value' || axis.scale.isBlank()) return;
+      var extent = axis.scale.getExtent();
+      var before = previous[index];
+      var expanded = before && (extent[0] < before.min || extent[1] > before.max);
+      var ticks = new Set(axis.scale.getTicks().map(function(t) { return t.value; }));
+      next[index] = {min: extent[0], max: extent[1], ticks: ticks};
+      if (!expanded) return;
+      var view = chart.getViewOfComponentModel(axisModel);
+      view.group.traverse(function(el) {
+        // The bundled ECharts gives each numeric axis label a stable label_<value> ID.
+        if (typeof el.anid !== 'string' || !el.anid.startsWith('label_')) return;
+        var value = Number(el.anid.slice(6));
+        if (!Number.isFinite(value) || before.ticks.has(value)) return;
+        el.animateFrom({y: el.y + (value < before.min ? -6 : 6), style: {opacity: 0}},
+                       {duration: 240, easing: 'cubicOut'});
+      });
+    });
+    chart.__perfAxisTicks = next;
+  }
+
   function renderMetric(chart, spec, updateOptions) {
     var opt = metricOption(spec);
     if (chart && typeof chart.getZr === 'function' && typeof chart.on === 'function') {
@@ -1391,6 +1418,8 @@
       chart.__perfGlowRevision++;
     }
     chart.setOption(opt, updateOptions);
+    if ((chart.group === 'live' || spec.live === true) && typeof chart.getModel === 'function' &&
+        !window.matchMedia('(prefers-reduced-motion: reduce)').matches) animateExpandedAxes(chart);
   }
 
   function androidTimeAxis(rows, idxArr) {
@@ -3186,7 +3215,7 @@
         }
         var scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;
         window.PerfCharts.renderMetric(c.chart, {
-          zoom: history,
+          zoom: history, live: !history,
           xAxis: {type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1},
           yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10,formatter:c.title==='系统内存'?memoryText:undefined}},
           series: drawable.flatMap(function(item){var m=descriptors[item.key];var line={

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=215">
+<link rel="stylesheet" href="/assets/style.css?v=220">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -142,8 +142,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script src="/assets/echarts.min.js?v=215"></script>
-<script src="/assets/app.js?v=215"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=220" src="/assets/app.js?v=220"></script>
 <script>
 (function () {
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
@@ -161,6 +160,23 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   }, { limit: 600, delay: 0 });
   var currentPlatform = "android";
   var platformCardsVersion = '';
+  var chartScript = null, nextChartLoad = 0;
+  function ensureChartLibrary() {
+    if (window.echarts || chartScript || Date.now() < nextChartLoad) return;
+    chartScript = document.createElement('script');
+    chartScript.src = document.getElementById('workbench-code').dataset.chartsSrc;
+    chartScript.onerror = function() {
+      chartScript.remove();
+      chartScript = null;
+      nextChartLoad = Date.now() + 2000;
+    };
+    chartScript.onload = function() {
+      if (!window.echarts) { chartScript.onerror(); return; }
+      if (androidPlotsVisible) render();
+      if (!wzEl('platform-live').hidden) renderPlatformLive(latestStatus);
+    };
+    document.head.appendChild(chartScript);
+  }
   function renderPlatformLive(s) {
     var count = s.platform_samples || 0;
     var notices = [];
@@ -180,6 +196,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var scale={ns:1e9,us:1e6,ms:1e3,s:1}[s.platform_time_unit];
     var elapsed=scale && observed.length && s.platform_origin!=null ? (observed[observed.length-1].time-s.platform_origin)/scale : 0;
     document.getElementById('st-elapsed').textContent='时长: '+Math.round(Math.max(0,elapsed))+'s';
+    if (!window.echarts) return;
     var version=s.platform_series_cursor || s.report_name+'|'+count+'|'+s.platform_batches;
     if(version===platformCardsVersion)return;
     platformCardsVersion=version;
@@ -300,7 +317,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   }
 
   function render() {
-    if (!androidPlotsVisible || !rows.length) return;
+    if (!androidPlotsVisible || !rows.length || !window.echarts) return;
     if (!charts.fps) mountAndroidCharts();
     window.PerfCharts.renderAll(charts, rows);
     renderAndroidOverview();
@@ -649,6 +666,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         box.style.display = 'none';
       }
     }
+    if (s.phase === "waiting" && s.start_validation_error) wzEl("wz-msg").textContent = s.start_validation_error;
     var mm = wzEl('mismatch-banner');
     if (mm) {
       if (s.mismatch) {
@@ -722,6 +740,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   var appRequest = 0;
   var targetRequest = 0;
   var statusRequest = 0, statusPending = false, statusLastRequest = 0, statusPollDelay = 2000;
+  var preparationFastUntil = Date.now() + 6000;
   var connectionError = '';
   var showPreparation = false;
   var preparationGroups = [];
@@ -823,7 +842,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     reveal.inert = !wirelessSetup;
     wzEl('cp-device-hint').hidden = !selected || kind !== 'unknown';
     wzEl('cp-device-hint').textContent = '连接类型尚未确认，可以使用当前ADB连接；暂不支持从此连接准备无线。';
-    wzEl('cp-hint').hidden = !supportsWifiSetup || connectionMode !== 'wifi';
+    wzEl('cp-hint').hidden = currentPlatform !== 'android' || !supportsWifiSetup || connectionMode !== 'wifi';
     if (usesExisting) {
       wzEl('cp-guide').textContent = selected && selected.state === 'device'
         ? '使用当前已授权连接，点击「继续选择应用」。' : preparationPrompt;
@@ -847,6 +866,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   }
   wzEl('cp-platform').onchange = function() {
     var platform = this.value;
+    preparationFastUntil = Date.now() + 6000;
     ++preparationRequest; prepareSnapshot = ''; preparationDevices = []; preparationGroups = [];
     preparationCapabilities = null; preparationAvailable = false;
     preparePending = true; renderConnectionChoices();
@@ -862,6 +882,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var device = selectedPreparationDevice();
     var serial = endpoint || (device && device.serial);
     if (!serial) return;
+    preparationFastUntil = Date.now() + 6000;
     preparePending = true;
     connectionError = '';
     renderConnectionChoices();
@@ -893,6 +914,11 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     }).catch(function() { wzEl('cp-message').textContent = '返回连接失败，请重试。'; })
       .finally(function() { wzEl('cp-reset').disabled = false; });
   };
+  function loadSelectedDeviceApps(deviceKey) {
+    appDeviceKey = deviceKey;
+    appListOld = null; appList = []; currentTarget = null;
+    rebuildSelect(); loadApps(false); loadTarget();
+  }
   function updatePreparation(s) {
     var appStatus=wzEl('tb-app-status');
     var pickingApps=s.phase==='waiting';
@@ -904,6 +930,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       rebuildSelect();
     }
     var panel = document.getElementById('connection-prepare');
+    var deviceKey = JSON.stringify([s.platform || 'android', s.device || '']);
     if (!s.workspace) {
       panel.hidden = true;
       var legacyWaiting = s.phase === 'waiting';
@@ -911,7 +938,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       document.body.classList.toggle('workspace-enabled', legacyWaiting);
       var enteringWaiting=legacyWaiting && document.body.dataset.workspacePhase!=='waiting';
       document.body.dataset.workspacePhase = s.phase || 'running';
-      if(enteringWaiting)loadApps(true);
+      if (legacyWaiting && (enteringWaiting || appDeviceKey !== deviceKey)) loadSelectedDeviceApps(deviceKey);
       var legacySlot = legacyWaiting ? wzEl('workspace-target-slot') : wzEl('target-home');
       if (wzEl('target-box').parentNode !== legacySlot) legacySlot.appendChild(wzEl('target-box'));
       wzEl('target-box').hidden = false;
@@ -982,9 +1009,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         }
       }
     }
-    var deviceKey = JSON.stringify([s.platform || 'android', s.device || '']);
     if (phase === 'waiting' && (previousPhase !== phase || appDeviceKey !== deviceKey)) {
-      appDeviceKey = deviceKey;
       wzSel = null;
       liveBuffer.clear(); rows = []; render();
       window.PerfCharts.clearPin();
@@ -992,8 +1017,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       ['fps','frametime','cpu','mem','net','temp'].forEach(function(k) {
         var stat = wzEl('stat-' + k); if (stat) stat.textContent = '';
       });
-      appListOld = null; appList = []; currentTarget = null;
-      rebuildSelect(); loadApps(true); loadTarget();
+      loadSelectedDeviceApps(deviceKey);
     }
     wzEl('tb-select').disabled = !canSelectTarget(phase);
     if (previousPhase !== phase && preparing) transitionWorkspaceSize(previousHeight);
@@ -1002,6 +1026,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var request = ++preparationRequest;
     fetch('/api/preparation').then(function(r) { return r.json(); }).then(function(d) {
       if (request !== preparationRequest || phase !== workspacePhase) return;
+      // These snapshots only read local state. End the fast polling as soon as discovery settles.
+      if (phase === 'prepare' && Date.now() < preparationFastUntil && (d.discovery_pending || d.busy || !d.available)) statusPollDelay = 250;
       var caps = d.capabilities;
       preparationCapabilities = d.platform === currentPlatform && caps && Array.isArray(caps.connection_modes) && caps.connection_modes.length && caps.connection_modes.every(function(mode){return ['existing','usb','wifi','wifi_setup','wifi_endpoint'].indexOf(mode)>=0;}) ? caps : null;
       preparationPrompt = d.connection_prompt || '平台未提供连接说明，请刷新重试。';
@@ -1020,7 +1046,11 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       if (phase === 'saving') message = '正在停止采集并保存报告，请稍候；保存完成后可以开始下一次采集。';
       var showDevice = phase === 'waiting' && !preparePending && !connectionError;
       if (showDevice) message = displayModel(s, d);
-      if (preparePending) message = connectionMode === 'wifi' ? '正在准备并验证无线连接，请保留USB线…' : '正在验证手机连接…';
+      if (preparePending) {
+        var pendingDevice = selectedPreparationDevice();
+        message = connectionMode === 'wifi' && pendingDevice && pendingDevice.transport === 'usb'
+          ? '正在准备并验证无线连接，请保留USB线…' : '正在验证手机连接…';
+      }
       var publicMessage = connectionError || message;
       preparationDevices.concat(d.devices || []).forEach(function(device) {
         [device.serial, device.identity].forEach(function(id) {
@@ -1075,7 +1105,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       }
       sel.disabled = !d.available || d.busy || preparePending;
       renderConnectionChoices();
-      wzEl('cp-hint').hidden = phase !== 'prepare' || connectionMode !== 'wifi' || !preparationCapabilities || preparationCapabilities.connection_modes.indexOf('wifi_setup') < 0;
+      wzEl('cp-hint').hidden = currentPlatform !== 'android' || phase !== 'prepare' || connectionMode !== 'wifi' || !preparationCapabilities || preparationCapabilities.connection_modes.indexOf('wifi_setup') < 0;
       wzEl('cp-spinner').hidden = !(preparePending || preparationBusy || phase === 'initializing' || phase === 'starting');
     }).catch(function() {
       if (request !== preparationRequest) return;
@@ -1095,20 +1125,38 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     refreshStatus();
   };
 
+  function mergeLiveSeries(previous, status) {
+    var arrivals = status.platform_series_arrivals;
+    if (!Array.isArray(arrivals)) return true;
+    if (status.platform_series_base !== null) {
+      if (previous.platform_series_cursor !== status.platform_series_base ||
+          previous.report_name !== status.report_name || previous.platform !== status.platform ||
+          previous.run_id !== status.run_id || !Array.isArray(previous.platform_series_arrivals)) return false;
+      if (!arrivals.length) {
+        status.platform_series_arrivals = previous.platform_series_arrivals;
+        status.platform_series = previous.platform_series;
+        return true;
+      }
+      arrivals = previous.platform_series_arrivals.concat(arrivals).slice(-status.platform_display_limit);
+    }
+    status.platform_series_arrivals = arrivals;
+    // Evict by arrival before sorting independently clocked sources for plotting.
+    status.platform_series = Object.keys(status.platform_source_clocks || {}).length ?
+      arrivals.slice().sort(function (a, b) { return a.time - b.time; }) : arrivals;
+    return true;
+  }
+
   function refreshStatus() {
     if (statusPending) return;
     statusPending = true; statusLastRequest = Date.now();
     var request = ++statusRequest;
     var previous = latestStatus;
-    var cursor = Array.isArray(previous.platform_series) ? previous.platform_series_cursor || '' : '';
-    fetch('/api/status?series_cursor=' + encodeURIComponent(cursor)).then(function (r) { return r.json(); }).then(function (s) {
+    var cursor = Array.isArray(previous.platform_series_arrivals) ? previous.platform_series_cursor || '' : '';
+    fetch('/api/status?series_since=' + encodeURIComponent(cursor)).then(function (r) { return r.json(); }).then(function (s) {
       if (request !== statusRequest) return;
-      if (s.platform_series_cursor && !Array.isArray(s.platform_series)) {
-        if (s.platform_series_cursor !== cursor || s.report_name !== previous.report_name || s.platform !== previous.platform) {
-          delete previous.platform_series_cursor;
-          return; // A missing baseline must be fetched in full on the next poll.
-        }
-        s.platform_series = previous.platform_series;
+      if (!mergeLiveSeries(previous, s)) {
+        delete previous.platform_series_cursor;
+        return; // Request a fresh baseline after a session change.
       }
       latestStatus=s;
       renderAndroidOverview();
@@ -1189,6 +1237,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       }
       updateAndroidCharts(displayFormat === 'android-samples-v3' &&
         wzEl('workspace-prelude').hidden && !document.querySelector('main').hidden);
+      if (s.phase === 'waiting' || s.phase === 'starting' || androidPlotsVisible || batchVisible) ensureChartLibrary();
       if (batchVisible) {
         renderPlatformLive(s);
         wzEl('platform-live-report').href = '/report.html#name=' + encodeURIComponent(s.report_name);

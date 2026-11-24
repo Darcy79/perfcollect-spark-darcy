@@ -18,6 +18,26 @@ class IOSDeviceSpecificationTests(unittest.TestCase):
 
 
 class IOSBridgeTests(unittest.TestCase):
+    def test_known_wifi_endpoint_recovers_on_next_scan_after_identity_timeout(self):
+        from contextlib import nullcontext
+        import ios_wireless_workspace as wireless
+        from platform_paths import platform_root, use_backend_source
+        use_backend_source(platform_root('ios'), 'perfcollectios')
+        workspace = wireless.IOSWirelessWorkspace()
+        workspace.next_discovery = float('inf')
+        transport = Mock()
+        transport.revalidate_connection.side_effect = [
+            {'ok': False, 'code': 'timeout'},
+            {'ok': True, 'paired': True, 'device': {'device_id': 'phone', 'model': 'test'}}]
+        backend = Mock()
+        backend.adapter.transport = transport
+        with patch.object(wireless, 'known_endpoints', return_value={'phone': {'host': 'localhost', 'port': 1234}}), \
+             patch.object(wireless.socket, 'create_connection', return_value=nullcontext()), \
+             patch.object(wireless, 'remote_backend', return_value=backend), patch.object(wireless, 'remember_endpoint'):
+            self.assertEqual(workspace._devices(), [])
+            self.assertEqual(workspace._devices()[0]['identity'], 'phone')
+            self.assertEqual(workspace._devices()[0]['identity'], 'phone')
+        self.assertEqual(transport.revalidate_connection.call_count, 2)
 
 
     def test_environment_failure_blocks_all_device_calls_and_is_cached(self):

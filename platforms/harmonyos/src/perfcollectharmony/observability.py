@@ -24,6 +24,7 @@ class CaptureObservation:
         self._clock = clock_ns
         self._lock = threading.RLock()
         self._commands = deque(maxlen=max_commands)
+        self._inflight_commands = 0
         self._stop = None
         self._request_event = None
         self._data = {'clock_domain': 'host_monotonic_ns', 'started_host_monotonic_ns': None,
@@ -68,6 +69,7 @@ class CaptureObservation:
         with self._lock:
             self.observe_stop()
             self._data['command_count'] += 1
+            self._inflight_commands += 1
             self._data['command_inflight'] = True
             encoded = '\0'.join(argv).encode('utf-8')
             return {'command_index': self._data['command_count'] - 1,
@@ -78,7 +80,8 @@ class CaptureObservation:
     def command_finished(self, record, finished, result=None, exception=None):
         with self._lock:
             self.observe_stop()
-            self._data['command_inflight'] = False
+            self._inflight_commands -= 1
+            self._data['command_inflight'] = self._inflight_commands > 0
             if len(self._commands) == self._commands.maxlen:
                 self._data['commands_omitted'] += 1
             self._commands.append({**record, 'finished_host_monotonic_ns': finished,

@@ -6,6 +6,8 @@ Callers therefore receive both the process return code and text-level failure de
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import os
@@ -78,6 +80,38 @@ class CommandResult:
     def ok(self) -> bool:
         return (not self.timed_out and not self.output_limited and self.output_complete
                 and self.returncode == 0 and not self.text_failure)
+
+
+def _parallel_shell(client, connect_key, commands, *, budget_s, stop_event=None, read=None):
+    """At most two read-only calls in flight, each with its own result and output cap."""
+    if not isinstance(connect_key, str) or not connect_key.strip():
+        raise ValueError('explicit HDC connect key required')
+    read = client.shell if read is None else read
+    deadline = time.monotonic() + budget_s
+
+    def query(command, timeout_s):
+        if stop_event is not None and stop_event.is_set():
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return CommandResult((client.executable, '-t', connect_key, 'shell', command), -1, '', '',
+                                 timed_out=True, output_complete=False,
+                                 output_omission_reason='preparation_deadline_before_command')
+        try:
+            return read(connect_key, command, timeout_s=min(timeout_s, remaining))
+        except (OSError, HdcError) as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='harmony-preparation') as executor:
+        pending = {name: executor.submit(copy_context().run, query, command, timeout_s)
+                   for name, command, timeout_s in commands}
+        return {name: result for name, task in pending.items() if (result := task.result()) is not None}
+
+
+def app_snapshot_results(client, connect_key, stop_event=None):
+    """Independent process and ability receipts for the same explicitly selected key."""
+    return _parallel_shell(client, connect_key, (('processes', 'ps -ef', 20), ('abilities', 'aa dump -l', 20)),
+                           budget_s=20, stop_event=stop_event)
 
 
 @dataclass(frozen=True)
@@ -723,8 +757,11 @@ class HdcClient:
 
     def app_snapshot(self, connect_key: str) -> tuple[CommandResult, CommandResult]:
         """Read running processes and ability states without changing the device."""
-        processes = self.shell(connect_key, "ps -ef", timeout_s=20.0)
-        abilities = self.shell(connect_key, "aa dump -l", timeout_s=20.0)
+        responses = app_snapshot_results(self, connect_key)
+        processes, abilities = responses['processes'], responses['abilities']
+        for response in (processes, abilities):
+            if isinstance(response, Exception):
+                raise response
         return processes, abilities
 
     def app_labels(self, connect_key):
@@ -782,16 +819,15 @@ class HdcClient:
         """Read bounded metadata and keep only approved fields from deviceinfo."""
         from .device_info import deviceinfo_fields
 
-        responses = {}
         stop = stop_event if stop_event is not None else threading.Event()
-        for name, command, timeout_s in (
-                ('model', 'param get const.product.model', 10),
-                ('os', 'param get const.ohos.fullname', 10),
-                ('ram_total_bytes', 'cat /proc/meminfo', 2)):
-            if stop.is_set():
-                return responses
-            responses[name] = self._render_query(connect_key, command, stop,
-                                                 timeout_s=timeout_s, output_budget_bytes=65536)
+        def read_basic(key, command, *, timeout_s):
+            return self._render_query(key, command, stop, timeout_s=timeout_s, output_budget_bytes=65536)
+
+        responses = _parallel_shell(self, connect_key, (
+            ('model', 'param get const.product.model', 10),
+            ('os', 'param get const.ohos.fullname', 10),
+            ('ram_total_bytes', 'cat /proc/meminfo', 2),
+        ), budget_s=12, stop_event=stop, read=read_basic)
         if stop.is_set():
             return responses
         deviceinfo = self._render_query(connect_key, 'SP_daemon -deviceinfo', stop, output_budget_bytes=65536)

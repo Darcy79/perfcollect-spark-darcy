@@ -86,7 +86,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                    device=serial, device_info=device_info, connection=connection, cores=None, pid=None,
                    platform_samples=0, platform_latest={}, platform_series=[], platform_batches=0,
                    platform_session_aggregates={},
-                   platform_backend_exited=False, platform_terminal_durable=False,
+                   start_validation_error=None, platform_backend_exited=False, platform_terminal_durable=False,
                    platform_output_closed=False,
                    platform_failure_reason=None,
                    platform_source_interval_ms=None, platform_arrival_interval_ms=None, platform_metric_interval_ms={}, platform_metric_numeric_counts={},
@@ -102,60 +102,19 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                    platform_last_batch_at=None, platform_started_at=None, message=policy.target_prompt)
     while not stop.wait(.1) and not web.preparation.closed.is_set():
         request = web.take_start_request()
-        if request:
-            break
+        if stop.is_set() or web.preparation.closed.is_set():
+            return CaptureOutcome("cancelled", "before_sampling", samples=0)
+        if not request:
+            continue
+        try:
+            scene, route, selected_process, collect_ordinary = _prepare_request(
+                web, backend, serial, stop, policy, process_selection, request)
+        except TimeoutError as exc:
+            web.set_status(phase="waiting", start_validation_error=f"{exc}，可重新开始采集。")
+            continue
+        break
     else:
         return CaptureOutcome("cancelled", "before_sampling", samples=0)
-    if stop.is_set() or web.preparation.closed.is_set():
-        return CaptureOutcome("cancelled", "before_sampling", samples=0)
-    error = policy.target_error(request.get("name"), "")
-    if error:
-        raise ValueError(error)
-    scene = request.get('hosted_scene')
-    route = request.get('capture_route')
-    if route is not None and (route != 'finite_stream_probe' or getattr(backend, 'supports_stream_probe', False) is not True):
-        raise ValueError('不支持的逐样本验证入口。')
-    if (scene is not None and getattr(backend, 'supports_hosted_scene', False) is not True
-            and not (process_selection and request.get('selected_process') is not None)):
-        raise ValueError('此后端不支持宿主场景绑定。')
-    selected_process = request.get('selected_process')
-    if selected_process is not None and not process_selection:
-        raise ValueError('此后端不支持用户选择进程。')
-    profile = request.get('capture_profile')
-    if profile is not None:
-        current_profiles=getattr(backend,'capture_profiles',[])
-        setter=getattr(backend,'set_capture_profile',None)
-        if (not isinstance(current_profiles,list) or not callable(setter) or
-                profile not in {p['id'] for p in current_profiles}):
-            raise ValueError('当前后端不支持此采集方案。')
-        setter(profile)
-        options_setter=getattr(backend,'set_capture_options',None)
-        options=request.get('capture_options',{})
-        advertised=next(p for p in current_profiles if p['id']==profile)
-        if (not isinstance(options,dict) or set(options)-{p['id'] for p in advertised.get('options',[])} or
-                any(type(v) is not bool for v in options.values()) or (options and not callable(options_setter))):
-            raise ValueError('当前后端不支持这些采集选项。')
-        if callable(options_setter):
-            options_setter(options)
-        default_window=getattr(backend,'default_capture_window',None)
-        capture_notice=getattr(backend,'capture_notice',None)
-        web.set_status(platform_capture_profile=profile,platform_default_capture_window=default_window,
-                       platform_capture_notice=capture_notice)
-    elif request.get('capture_options') is not None:
-        raise ValueError('采集选项必须绑定明确的采集方案。')
-    elif callable(getattr(backend,'set_capture_options',None)):
-        backend.set_capture_options({})
-    # Revalidate the selected transport before creating any session files.
-    prepare_ordinary = getattr(backend, 'prepare_ordinary_capture', None)
-    if callable(prepare_ordinary) and route is None and selected_process is None and scene is None:
-        collect_ordinary = prepare_ordinary(serial, stop)
-    else:
-        revalidate = getattr(backend, 'revalidate_connection', None)
-        (revalidate if callable(revalidate) else backend.prepare)(serial)
-        collect_ordinary = None
-    validate_target = getattr(backend, 'validate_target', None)
-    if callable(validate_target):
-        validate_target(serial, request['name'], stop)
     if callable(get_device_info):
         device_info = get_device_info(serial)
         web.set_status(device_info=device_info)
@@ -262,8 +221,61 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                 # Exiting the backend does not imply success or output closure.
                 web.set_status(platform_backend_exited=True)
             if not receiver.ended or receiver.end_status not in ("complete", "cancelled"):
-                raise RuntimeError("采集未正常完成，原始证据已保留，请查看历史报告状态。")
+                reason = web.status.get('platform_failure_reason') or receiver.end_reason
+                raise RuntimeError(reason or "采集未正常完成，原始证据已保留，请查看历史报告状态。")
     finally:
         web.set_status(running=False)
 
     return CaptureOutcome(receiver.end_status, receiver.end_reason or "backend_" + receiver.end_status, samples=receiver.count)
+
+
+def _prepare_request(web, backend, serial, stop, policy, process_selection, request):
+    error = policy.target_error(request.get("name"), "")
+    if error:
+        raise ValueError(error)
+    scene = request.get('hosted_scene')
+    route = request.get('capture_route')
+    if route is not None and (route != 'finite_stream_probe' or getattr(backend, 'supports_stream_probe', False) is not True):
+        raise ValueError('不支持的逐样本验证入口。')
+    if (scene is not None and getattr(backend, 'supports_hosted_scene', False) is not True
+            and not (process_selection and request.get('selected_process') is not None)):
+        raise ValueError('此后端不支持宿主场景绑定。')
+    selected_process = request.get('selected_process')
+    if selected_process is not None and not process_selection:
+        raise ValueError('此后端不支持用户选择进程。')
+    profile = request.get('capture_profile')
+    if profile is not None:
+        current_profiles=getattr(backend,'capture_profiles',[])
+        setter=getattr(backend,'set_capture_profile',None)
+        if (not isinstance(current_profiles,list) or not callable(setter) or
+                profile not in {p['id'] for p in current_profiles}):
+            raise ValueError('当前后端不支持此采集方案。')
+        setter(profile)
+        options_setter=getattr(backend,'set_capture_options',None)
+        options=request.get('capture_options',{})
+        advertised=next(p for p in current_profiles if p['id']==profile)
+        if (not isinstance(options,dict) or set(options)-{p['id'] for p in advertised.get('options',[])} or
+                any(type(v) is not bool for v in options.values()) or (options and not callable(options_setter))):
+            raise ValueError('当前后端不支持这些采集选项。')
+        if callable(options_setter):
+            options_setter(options)
+        default_window=getattr(backend,'default_capture_window',None)
+        capture_notice=getattr(backend,'capture_notice',None)
+        web.set_status(platform_capture_profile=profile,platform_default_capture_window=default_window,
+                       platform_capture_notice=capture_notice)
+    elif request.get('capture_options') is not None:
+        raise ValueError('采集选项必须绑定明确的采集方案。')
+    elif callable(getattr(backend,'set_capture_options',None)):
+        backend.set_capture_options({})
+    # Resolve the selected capture route before creating any session files.
+    prepare_ordinary = getattr(backend, 'prepare_ordinary_capture', None)
+    if callable(prepare_ordinary) and route is None and selected_process is None and scene is None:
+        collect_ordinary = prepare_ordinary(serial, stop)
+    else:
+        revalidate = getattr(backend, 'revalidate_connection', None)
+        (revalidate if callable(revalidate) else backend.prepare)(serial)
+        collect_ordinary = None
+    validate_target = getattr(backend, 'validate_target', None)
+    if callable(validate_target):
+        validate_target(serial, request['name'], stop)
+    return scene, route, selected_process, collect_ordinary

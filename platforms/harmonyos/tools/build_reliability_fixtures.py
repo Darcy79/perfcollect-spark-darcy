@@ -21,7 +21,7 @@ from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.core import CaptureRequest
 from perfcollectharmony.hdc import CommandResult
 from perfcollectharmony.observability import CaptureObservation
-from build_bridge_fixtures import stable_projection
+from build_bridge_fixtures import PREPARATION_BUDGETS, stable_preparation_order, stable_projection
 from build_contract_fixtures import encode, synthetic_raw
 from build_monitor_fixtures import fixture_files as monitor_files
 from replay_cadence import run_case
@@ -186,13 +186,25 @@ def run_scenario(name):
         'device_commands_executed': False, 'discover': discovery, 'preflight': ready, 'apps': apps,
         'collect_events': events, 'collect_result': asdict(result) if result else None,
         'collect_raised': raised, 'collect_skipped': result is None and raised is None,
-        'observation': trace, 'commands': fake.commands, 'deliveries': deliveries,
+        'observation': trace, 'commands': stable_command_log(fake.commands), 'deliveries': deliveries,
         'command_cleanup_exit_order_verified': ordering if exit_time is not None else None,
         'inflight_stop_observed_inside_fake': fake.inflight_stop_observed,
         'expected': sample_expectations(events),
         'limits': 'Fake command responses, no timing/phone/remote cleanup certification.'}
     stable, pointers = stable_projection(payload)
     return stable, pointers
+
+
+def stable_command_log(commands):
+    # Concurrent fake preparation reads have no meaningful launch order or
+    # host scheduling delay in a portable protocol fixture.
+    stable = list(commands)
+    for phase, budgets in PREPARATION_BUDGETS.items():
+        slots = [index for index, row in enumerate(stable) if row['phase'] == phase and row['argv'][-1] in budgets]
+        ordered = stable_preparation_order([stable[index] for index in slots], phase, lambda row: row['argv'][-1])
+        for index, row in zip(slots, ordered):
+            stable[index] = {**row, 'timeout_s': budgets[row['argv'][-1]]}
+    return stable
 
 
 def batch_comparison():

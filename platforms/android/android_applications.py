@@ -8,11 +8,16 @@ import time
 from .android_workspace import ANDROID_CAPABILITIES
 
 LABEL_RETRY_INTERVAL = 24 * 3600.0
+_LABEL_SNAPSHOT_RECHECK_SECONDS = 15.0
 DEFAULT_CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "collector", ".app_labels.json")
 _SCENE_APP_LABELS = {package: label for package, label, _, _ in ANDROID_CAPABILITIES.application_scenes}
 # A retired service may still be writing when its replacement is attached.
 # Serialize writers across service instances; readers use atomic snapshots.
 _LABELS_FILE_LOCK = threading.Lock()
+
+
+def _file_version(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 class AndroidApplications:
@@ -22,7 +27,7 @@ class AndroidApplications:
         self.cache_path = cache_path
         self._lock = threading.Lock()
         self._labels_file_lock = _LABELS_FILE_LOCK
-        self._labels_snapshot = {}
+        self._labels_snapshot = (None, None, 0.0, {})
         self._label_retry_jitter = random.uniform(0, 3600)
         self._resolving = False
         self._abort_label = threading.Event()
@@ -64,7 +69,8 @@ class AndroidApplications:
         # 直接改缓存对象会导致下次请求 KeyError
         apps = [dict(a) for a in scanned]
         label_apps = [app for app in apps if app["pkg"] not in _SCENE_APP_LABELS]
-        labels = self._load_app_labels(serial) if label_apps else {}
+        cache_path = os.path.abspath(self.cache_path)
+        labels = self._load_app_labels(serial, cache_path=cache_path) if label_apps else {}
         # 需要解析的包：无缓存，或失败条目已过 24h 重试期。
         # 后台串行解析（adb 并发被 server 串行化，并行无效），
         # 本次下拉先显示包名，前端轮询自动刷新。
@@ -83,6 +89,7 @@ class AndroidApplications:
                 threading.Thread(
                     target=self._resolve_labels_async,
                     args=(serial, todo, adb, self._abort_label, retry_packages),
+                    kwargs={"cache_path": cache_path},
                     daemon=True,
                 ).start()
                 started = True
@@ -142,22 +149,41 @@ class AndroidApplications:
             return e["label"]
         return None
 
-    def _load_app_labels(self, serial):
+    def _load_app_labels(self, serial, *, cache_path=None):
         """读上一次原子提交的快照；不等待后台临时文件的大写入。"""
+        path = cache_path if cache_path is not None else os.path.abspath(self.cache_path)
         # Windows readers can prevent os.replace. Do not open the destination
         # while a writer owns it, and do not wait for that writer's large write.
         # Published snapshots are replaced wholesale, never mutated in place.
         if self._labels_file_lock.acquire(blocking=False):
             try:
                 try:
-                    with open(self.cache_path, encoding="utf-8") as f:
-                        data = json.load(f)
+                    version = _file_version(os.stat(path))
+                    snapshot = self._labels_snapshot
+                    # Recheck periodically even when an editor restores timestamps.
+                    if (snapshot[:2] != (path, version)
+                            or time.monotonic() - snapshot[2] >= _LABEL_SNAPSHOT_RECHECK_SECONDS):
+                        for _ in range(2):
+                            with open(path, encoding="utf-8") as f:
+                                opened_version = _file_version(os.fstat(f.fileno()))
+                                data = json.load(f)
+                            current_version = _file_version(os.stat(path))
+                            # On Windows, stat and fstat can report different ctime
+                            # semantics. Compare ctime only between path observations.
+                            if version == current_version and opened_version[:4] == version[:4]:
+                                self._labels_snapshot = (path, version, time.monotonic(),
+                                                         data if isinstance(data, dict) else {})
+                                break
+                            version = current_version
+                        else:
+                            self._labels_snapshot = (path, None, 0.0, {})
                 except Exception:
-                    data = {}
-                self._labels_snapshot = data if isinstance(data, dict) else {}
+                    self._labels_snapshot = (path, None, 0.0, {})
             finally:
                 self._labels_file_lock.release()
-        data = self._labels_snapshot
+        snapshot_path, _, _, data = self._labels_snapshot
+        if snapshot_path != path or path != os.path.abspath(self.cache_path):
+            return {}
         raw = data.get(serial, {})
         if not isinstance(raw, dict):
             return {}
@@ -168,16 +194,18 @@ class AndroidApplications:
                 out[k] = e
         return out
 
-    def _save_app_label(self, serial, pkg, entry, *, adb=None, abort=None):
+    def _save_app_label(self, serial, pkg, entry, *, adb=None, abort=None, cache_path=None):
         """持久化单个包的 label 条目（锁内读-改-写 + 临时文件 + os.replace）。
 
         原子替换保证并发/轮询下不产生半截 JSON；失败保留旧文件不丢数据。
         后台任务携带原始设备/取消代次；取消与提交的线性化点为锁内replace。
         """
+        path = cache_path if cache_path is not None else os.path.abspath(self.cache_path)
+
         def current():
-            return (abort is None or
-                    (abort is self._abort_label and not abort.is_set()
-                     and self.device_provider() is adb))
+            return path == os.path.abspath(self.cache_path) and (
+                abort is None or (abort is self._abort_label and not abort.is_set()
+                                  and self.device_provider() is adb))
 
         try:
             with self._labels_file_lock:
@@ -185,7 +213,7 @@ class AndroidApplications:
                     return
                 data = {}
                 try:
-                    with open(self.cache_path, encoding="utf-8") as f:
+                    with open(path, encoding="utf-8") as f:
                         data = json.load(f)
                 except Exception:
                     pass
@@ -195,7 +223,7 @@ class AndroidApplications:
                 cur = cur if isinstance(cur, dict) else {}
                 cur[pkg] = entry
                 data[serial] = cur
-                tmp = self.cache_path + ".tmp"
+                tmp = path + ".tmp"
                 # Compact encoding uses the JSON C encoder and writes once.
                 # Keep immediate per-app atomic persistence and the read/merge
                 # under the lock: batching could hide labels or lose results
@@ -203,11 +231,17 @@ class AndroidApplications:
                 encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 with open(tmp, "w", encoding="utf-8") as f:
                     f.write(encoded)
+                try:
+                    version = _file_version(os.stat(tmp))
+                except OSError:
+                    version = None
                 with self._lock:
                     accepted = current()
                     if accepted:
-                        os.replace(tmp, self.cache_path)
-                        self._labels_snapshot = data
+                        os.replace(tmp, path)
+                        # Tag the bytes we wrote, rather than an external replacement
+                        # that might occupy the destination by the time we stat it.
+                        self._labels_snapshot = (path, version, time.monotonic(), data)
                 if not accepted:
                     # The writer lock also covers retired/new service instances,
                     # so this cannot remove another worker's temporary file.
@@ -218,7 +252,7 @@ class AndroidApplications:
         except Exception as e:
             print(f"[!] label 缓存写入失败 {pkg}: {e}", flush=True)
 
-    def _resolve_labels_async(self, serial, todo, adb=None, abort=None, retry_packages=()):
+    def _resolve_labels_async(self, serial, todo, adb=None, abort=None, retry_packages=(), *, cache_path=None):
         """后台串行解析未缓存的应用名，每解析完一个立即持久化。
 
         成功写 {label, ts}，失败也写 {fail, ts}（带重试时间），避免每次
@@ -226,17 +260,23 @@ class AndroidApplications:
         """
         adb = adb or self.device_provider()
         abort = abort or self._abort_label
+        path = cache_path if cache_path is not None else os.path.abspath(self.cache_path)
+
+        def cancelled():
+            return (abort.is_set() or self.device_provider() is not adb
+                    or path != os.path.abspath(self.cache_path))
+
         try:
-            if abort.is_set() or self.device_provider() is not adb:
+            if cancelled():
                 return
-            labels = self._load_app_labels(serial)
+            labels = self._load_app_labels(serial, cache_path=path)
             queries = self.queries_provider()
-            if abort.is_set() or self.device_provider() is not adb:
+            if cancelled():
                 return
             aapt = queries.find_aapt(adb)
             for pkg, apk in todo:
                 # 中止标志：看板停止采集时终止剩余解析（2026-08-21）
-                if abort.is_set() or self.device_provider() is not adb:
+                if cancelled():
                     print("[-] label 解析已中止（采集停止）", flush=True)
                     break
                 # 已解析成功 / 失败未到重试期 → 跳过（防止重复昂贵解析）
@@ -248,7 +288,7 @@ class AndroidApplications:
                 lbl = ""
                 source = None
                 for candidate in ("aapt", "apk_base"):
-                    if abort.is_set() or self.device_provider() is not adb:
+                    if cancelled():
                         break
                     if candidate == "aapt" and not aapt:
                         attempts.append({"source": candidate, "reason": "not_available"})
@@ -258,7 +298,7 @@ class AndroidApplications:
                         value = (queries.aapt_label(adb, aapt, apk, diagnostics=diagnostic)
                                  if candidate == "aapt" else queries.apk_label(
                                      adb, pkg, apk, diagnostics=diagnostic,
-                                     cancelled=lambda: abort.is_set() or self.device_provider() is not adb))
+                                     cancelled=cancelled))
                         lbl = value.strip() if isinstance(value, str) else ""
                         attempt = {"source": candidate,
                                    "reason": "found" if lbl else diagnostic.get("reason", "empty_or_unreadable")}
@@ -272,7 +312,7 @@ class AndroidApplications:
                     if lbl:
                         source = candidate
                         break
-                if abort.is_set() or self.device_provider() is not adb:
+                if cancelled():
                     break
                 if lbl:
                     entry = {"label": lbl, "ts": time.time(), "source": source, "attempts": attempts}
@@ -282,7 +322,7 @@ class AndroidApplications:
                              "attempts": attempts}
                     print(f"[-] 应用名解析失败，24 小时后重试: {pkg}", flush=True)
                 labels[pkg] = entry
-                self._save_app_label(serial, pkg, entry, adb=adb, abort=abort)
+                self._save_app_label(serial, pkg, entry, adb=adb, abort=abort, cache_path=path)
         except Exception:
             import traceback
             traceback.print_exc()

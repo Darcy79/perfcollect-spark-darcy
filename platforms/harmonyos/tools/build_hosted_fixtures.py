@@ -14,7 +14,7 @@ from perfcollectharmony.batch_profiles import profile_request
 from perfcollectharmony.hdc import CommandResult
 from perfcollectharmony.hosted_target import HostedLifecycle, collect_hosted, select_host_binding, TRANSITIONS
 from perfcollectharmony.observability import CaptureObservation
-from build_reliability_fixtures import FakeTransport, sample_expectations
+from build_reliability_fixtures import FakeTransport, sample_expectations, stable_command_log
 from build_bridge_fixtures import stable_projection
 from build_contract_fixtures import encode
 
@@ -68,6 +68,7 @@ def hosted_case(scenario='host_only', *, profile='complete-10', wrapped=True, no
         return ack
     with patch('perfcollectharmony.hdc.bounded_runner', side_effect=runner):
         adapter = HarmonyAdapter.bounded('synthetic-hdc-never-execute')
+        base.phase = 'apps'
         apps = adapter.apps('PHONE')
         if apps_sink is not None:
             apps_sink(apps)
@@ -91,6 +92,7 @@ def hosted_case(scenario='host_only', *, profile='complete-10', wrapped=True, no
         'limit': 'Synthetic host only; no live WeChat or mini-program capability proof.'}
     if normalize:
         events, _ = stable_projection(events)
+        expected['capture_commands'] = stable_command_log(base.commands)
         expected, _ = stable_projection(expected)
     return events, expected
 

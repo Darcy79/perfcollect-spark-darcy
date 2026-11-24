@@ -124,7 +124,8 @@ class BatchReceiver:
                          "device_info": device_info}
             if capacity_profile is not None:
                 meta['event_capacity_profile'] = capacity_profile
-            if platform == 'harmonyos':
+            self.compress_batches = platform == 'harmonyos' or self.continuous_request is not None
+            if self.compress_batches:
                 meta['storage_encoding'] = STORAGE_ENCODING
             if self.continuous_request is not None:
                 meta['continuous_request'] = self.continuous_request
@@ -138,7 +139,7 @@ class BatchReceiver:
         try:
             if raw is None:
                 raw = encoded(value)
-            if self.platform == 'harmonyos':
+            if self.compress_batches:
                 raw = storage_record(value, raw)
             raw += b"\n"
             if self.public_file_limit is not None and self.stream.tell()+len(raw)>self.public_file_limit:
@@ -380,7 +381,7 @@ class BatchReceiver:
         self.stream.close()
 
 
-def read_events(path, *, available=None):
+def read_events(path, *, available=None, digest=None):
     """Reject truncated/oversized lines instead of presenting a successful report."""
     with open(path, "rb") as stream:
         limit, first, compressed = MAX_BYTES, True, False
@@ -395,6 +396,8 @@ def read_events(path, *, available=None):
                 return
             if len(line) > limit + 1 or not line.endswith(b"\n"):
                 raise ValueError("incomplete or oversized event line")
+            if digest is not None:
+                digest.update(line)
             value = json.loads(line)
             if first:
                 first = False
@@ -403,7 +406,10 @@ def read_events(path, *, available=None):
                     encoding = value.get('storage_encoding')
                     if encoding is not None and encoding != STORAGE_ENCODING:
                         raise ValueError('unsupported report storage encoding')
-                    compressed = encoding == STORAGE_ENCODING and value.get('platform') == 'harmonyos'
+                    compressed = encoding == STORAGE_ENCODING and (
+                        value.get('platform') == 'harmonyos' or
+                        (value.get('platform') == 'ios' and
+                         value.get('event_capacity_profile') == IOS_CONTINUOUS_PROFILE))
             yield restore_record(value, limit, compressed)
 
 
@@ -442,23 +448,24 @@ def read_report_rows(path, *, verify_evidence=True, chart_view=False):
         first = stream.readline(MAX_BYTES + 2)
         record = json.loads(first) if first.strip() else {}
         if isinstance(record, dict) and record.get('format') == FORMAT:
+            compact = chart_view == 'compact' and record.get('platform') in ('ios', 'harmonyos')
             if chart_view:
                 if verify_evidence:
                     raise ValueError('完整证据校验需要原始报告行')
                 from platform_export import chart_report_rows
-                rows = chart_report_rows(read_events(path), compact=chart_view=='compact' and record.get('platform')=='harmonyos')
+                rows = chart_report_rows(read_events(path), compact=compact)
             else:
                 rows = list(read_events(path))
             if rows[0].get("platform") == "ios":
                 from platform_live import device_cpu_observation
                 rows[0]["device_info"] = device_cpu_observation(rows[0].get("device_info"),
-                    (sample for row in rows for sample in row.get("payload", {}).get("samples", [])))
-            from platform_evidence import requires_archive
+                    (sample for row in rows for sample in row.get("payload", {}).get("samples", [])),
+                    chart_templates=rows[0]['chart_metric_templates'] if compact else None)
+            from platform_evidence import pending_chart_verification, requires_archive
             if requires_archive(rows):
                 from platform_evidence import evidence_status
-                rows[0]['evidence_status'] = (evidence_status(path, rows) if verify_evidence else {
-                    'complete': False, 'verification_pending': True,
-                    'reason': '图表已读取；完整原始证据可单独校验'})
+                rows[0]['evidence_status'] = (evidence_status(path, rows) if verify_evidence
+                                              else pending_chart_verification())
             return rows
         stream.seek(0)
         rows = [json.loads(line) for line in stream if line.strip()]

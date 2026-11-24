@@ -15,33 +15,68 @@ from types import SimpleNamespace
 
 from .dtx_budget import BudgetState, install_dtx_budget, configure_dtx_capacity
 from .capacity import capacity
-from .pmd_api import PmdSDK
+from .pmd_api import PmdSDK, validate_selected_lockdown
 from .projection import device_info
 from .transport import TransportError
+from .timeouts import bounded_cleanup, host_gate
 from .sdk_contract import verify_sources
-from .rsd_route import version_route, validate_rsd, load_owned_rsd
+from .rsd_route import version_route, validate_rsd, load_owned_rsd, require_dvt_service
+from .remote_pairing import CONNECTION_TYPE, load_remote_pairing_owner, open_remote_pairing_rsd
 from .failure_evidence import exception_evidence
 from .sysmon_profiles import validate_profile, schema_names, standard_tap_schema, STANDARD_PROFILES, PACED_PROFILES
 from .native_packets import NativePackets, install_packet_hook, iter_packet_rows
 
-async def bounded_cleanup(action,timeout):
-    """Bound the call and cancellation settlement separately; worker owns stragglers."""
-    task=asyncio.ensure_future(action())
-    try:
-        done,_=await asyncio.wait((task,),timeout=timeout)
-        if task not in done: raise TimeoutError("Owned cleanup action deadline elapsed")
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.wait((task,),timeout=.05)
-        if task.done() and not task.cancelled(): task.exception()
-        elif not task.done(): task.add_done_callback(lambda value: None if value.cancelled() else value.exception())
+
+async def open_continuous_dvt(sdk, *, serial, call, resources, set_stage, connection_type="USB",
+                              remote_pairing_endpoint=None):
+    """Open the exact paired route with the worker's bounds and cleanup stack.
+
+    The worker must verify the SDK source contract before calling and close
+    registered resources in reverse order, including after an incomplete open.
+    """
+    if connection_type == CONNECTION_TYPE:
+        provider, _, services, route = await open_remote_pairing_rsd(
+            sdk, serial=serial, endpoint=remote_pairing_endpoint, call=call,
+            resources=resources, set_stage=set_stage)
+        set_stage("rsd_service")
+        require_dvt_service(services)
+        client = None
+    elif connection_type in ("USB", "Network") and remote_pairing_endpoint is None:
+        provider, client, route = await _open_usbmux_dvt_provider(sdk, serial=serial, call=call,
+            resources=resources, set_stage=set_stage, connection_type=connection_type)
+    else:
+        raise TransportError("protocol_error", "Connection type and endpoint do not select one iOS route")
+    set_stage("dvt_open")
+    dvt = sdk.dvt(provider)
+    resources.append(("dvt", dvt.close))
+    await call(dvt.connect(), "dvt_open")
+    return dvt, client, route
 
 
-def host_gate(system, build):
-    if system != "Windows" or type(build) is not int or build < 19045:
-        raise TransportError("unsupported_version", "Production route requires Windows NT build >=19045; other hosts unreviewed")
+async def _open_usbmux_dvt_provider(sdk, *, serial, call, resources, set_stage, connection_type):
+    if not isinstance(serial, str) or not serial.strip() or len(serial) > 1024:
+        raise TransportError("protocol_error", "An explicit device UDID is required")
+    stage = connection_type.lower() + "_connect"
+    set_stage(stage)
+    client = await call(sdk.connect(serial=serial, connection_type=connection_type,
+                                   autopair=False, pair_timeout=0), stage)
+    resources.append(("lockdown", client.close))
+    set_stage(connection_type.lower() + "_identity")
+    validate_selected_lockdown(client, serial, connection_type)
+    set_stage("developer_mode")
+    if await call(client.get_developer_mode_status(), "developer_mode") is not True:
+        raise TransportError("permission_denied", "Developer mode is not enabled")
+    set_stage("version_route")
+    route = version_route(client.all_values, connection_type=connection_type)
+    provider = client
+    if route["route"] != "windows_usb_ios16":
+        set_stage("rsd_open")
+        owner = sdk.rsd_owner(client) if connection_type == "USB" else sdk.rsd_owner(client, connection_type=connection_type)
+        resources.append(("rsd", owner.aclose))
+        provider = await call(owner.aopen(), "rsd_open")
+        set_stage("rsd_identity")
+        validate_rsd(provider, serial, client.all_values, connection_type=connection_type)
+    return provider, client, route
 
 
 def device_gate(values):
@@ -123,8 +158,11 @@ class PmdDvtSDK(PmdSDK):
         # Exactly the factory used by the pinned SDK CLI; no CLI process/fallback.
         return await self.sysmon.create(dvt, interval=interval_ms)
 
-    def rsd_owner(self, client):
-        return load_owned_rsd(client, self.budget)
+    def rsd_owner(self, client, *, connection_type="USB"):
+        return load_owned_rsd(client, self.budget, connection_type=connection_type)
+
+    def remote_pairing_owner(self, serial, endpoint):
+        return load_remote_pairing_owner(serial, endpoint, self.budget)
 
     def __init__(self):
         host_gate(platform.system(), sys.getwindowsversion().build if hasattr(sys, "getwindowsversion") else None)

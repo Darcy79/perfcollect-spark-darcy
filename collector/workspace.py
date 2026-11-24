@@ -250,8 +250,8 @@ def run_workspace(args, capture):
     threading.Thread(target=discover, daemon=True, name="device-discovery").start()
     signal.signal(signal.SIGINT, lambda *_: web.request_shutdown())
     try:
-        while not prep.closed.wait(0.2):
-            if not prep.ready.is_set():
+        while not prep.closed.is_set():
+            if not prep.ready.wait(0.2) or prep.closed.is_set():
                 continue
             serial = prep.serial
             web.clear_latest()

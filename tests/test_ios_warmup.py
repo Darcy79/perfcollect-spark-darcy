@@ -54,18 +54,19 @@ class SDK:
         self.budget = Budget()
 
     async def connect(self, *, serial, connection_type, autopair, pair_timeout):
-        assert (connection_type, autopair, pair_timeout) == ('USB', False, 0)
+        assert (connection_type, autopair, pair_timeout) == (os.environ.get('TEST_IOS_ROUTE','USB'), False, 0)
         record('open_lockdown', serial)
         async def close():
             record('close_lockdown', serial)
         async def developer_mode():
             return not (is_warm and os.environ.get('FAKE_IOS_OPEN_FAIL'))
         return SimpleNamespace(udid=serial, paired=True, all_values={'Serial':serial},
-            service=SimpleNamespace(mux_device=SimpleNamespace(connection_type='USB'),
+            service=SimpleNamespace(mux_device=SimpleNamespace(connection_type=connection_type, serial=serial),
                 writer=SimpleNamespace(is_closing=lambda: False)),
             get_developer_mode_status=developer_mode, close=close)
 
-    def rsd_owner(self, client):
+    def rsd_owner(self, client, connection_type='USB'):
+        assert client.service.mux_device.connection_type == connection_type
         async def open_rsd():
             record('open_rsd', client.udid)
             return client
@@ -96,6 +97,7 @@ async def bounded(coro, *_args, **_kwargs):
     return await coro
 
 async def capture(dvt, cfg, *, sdk, emit, stop_event, on_selected, on_ready, diagnostics_lockdown):
+    assert cfg['transport']['kind'] == os.environ.get('TEST_IOS_ROUTE','USB').lower()
     serial = cfg['transport']['serial']
     assert not dvt.dtx._reader_task.done()
     assert sdk.budget.wire_bytes == (0 if is_warm else 512)
@@ -112,11 +114,16 @@ async def capture(dvt, cfg, *, sdk, emit, stop_event, on_selected, on_ready, dia
     await asyncio.wait_for(stop_event.wait(), 3)
     return {'continuous': {'status': 'stopped', 'stop_reason': 'user_requested'}}
 
+sys.path.insert(0, str(Path(worker.__file__).resolve().parents[1] / 'platforms/ios/src'))
+from perfcollectios import dvt_api
+dvt_api.PmdDvtSDK = SDK
+dvt_api.version_route = lambda *args, **kwargs: {'route':'fixture_rsd'}
+dvt_api.validate_rsd = lambda *args, **kwargs: None
 package = ModuleType('perfcollectios')
 package.activity_frame_probe = SimpleNamespace(verify_sdk_contract=lambda: None)
 sys.modules.update({
     'perfcollectios': package,
-    'perfcollectios.dvt_api': SimpleNamespace(PmdDvtSDK=SDK),
+    'perfcollectios.dvt_api': dvt_api,
     'perfcollectios.frame_trace_source': SimpleNamespace(bounded=bounded),
     'perfcollectios.rsd_route': SimpleNamespace(
         version_route=lambda *_: {'route': 'windows_usb_rsd_coredevice'},
@@ -244,7 +251,7 @@ class WarmupTests(unittest.TestCase):
         self.assertEqual(self.backend.close_warmup()['status'], 'closed')
         self.assertEqual(self.backend.close_warmup()['status'], 'idle')
         self.assertEqual(len(self.processes), 2)
-        with self.assertRaisesRegex(ValueError, 'USB'):
+        with patch.dict(os.environ, {'TEST_IOS_ROUTE':'Network'}):
             self.capture('second')
 
     def test_claim_without_parent_commit_cannot_subscribe_or_create_capture(self):

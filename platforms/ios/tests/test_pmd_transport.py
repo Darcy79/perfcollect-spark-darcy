@@ -39,7 +39,7 @@ class FakeSDK:
         self.fail = fail
         self.close_fail = close_fail
         self.client = SimpleNamespace(udid=udid, paired=paired,
-                                      service=SimpleNamespace(mux_device=SimpleNamespace(connection_type="USB")),
+                                      service=SimpleNamespace(mux_device=SimpleNamespace(connection_type="USB", serial=SERIAL)),
                                       all_values={"ProductType": "FAKE-MODEL", "ProductVersion": "synthetic", "BuildVersion": "fake"})
         async def client_close():
             self.calls.append("client_close")

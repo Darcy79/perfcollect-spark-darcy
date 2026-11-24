@@ -1,4 +1,4 @@
-"""Single-owner USB prewarm lease for the formal continuous worker."""
+"""Single-owner prewarm lease for the selected paired route."""
 from contextlib import suppress
 import io
 import queue
@@ -15,9 +15,12 @@ HANDOFF_TIMEOUT_S = 3
 
 
 class IOSWarmupLease:
-    def __init__(self, root, serial, check_environment, previous=None):
+    def __init__(self, root, serial, check_environment, previous=None, *, endpoint=None):
         self.root = root
         self.serial = serial
+        self.endpoint = dict(endpoint) if endpoint else None
+        self.connection_type = 'RemotePairing' if endpoint else 'USB'
+        self._opened = threading.Event()
         self._check_environment = check_environment
         self.diagnostics = io.BytesIO()
         self._lock = threading.Lock()
@@ -30,13 +33,13 @@ class IOSWarmupLease:
         self._worker = self._terminal = None
         self._transferred = False
         self._thread = threading.Thread(target=self._supervise, args=(previous,), daemon=True,
-                                        name='ios-usb-warmup')
+                                        name='ios-dvt-warmup')
         self._thread.start()
 
     def status(self):
         with self._lock:
             remaining = max(0, self._expires - time.monotonic()) if self._expires is not None else None
-            return {'status': self._state, 'serial': self.serial, 'connection_type': 'USB',
+            return {'status': self._state, 'serial': self.serial, 'connection_type': self.connection_type,
                     'expires_in_s': remaining if self._state == 'ready' else None,
                     'reason': self._reason, 'stage': self._stage}
 
@@ -53,7 +56,7 @@ class IOSWarmupLease:
             raise RuntimeError('iOS warmup owner did not close within its watchdog')
 
     def _matches(self, worker, message, key):
-        identity = {'serial': self.serial, 'connection_type': 'USB', 'paired': True,
+        identity = {'serial': self.serial, 'connection_type': self.connection_type, 'paired': True,
                     'worker_pid': worker.process.pid}
         return message == {key: identity}
 
@@ -103,15 +106,22 @@ class IOSWarmupLease:
             self._check_environment()
             if self._cancel.is_set():
                 return
-            worker = OwnedWorkerProcess(['--warmup', str(self.root.resolve()), self.serial], self.diagnostics)
+            args = ['--warmup', str(self.root.resolve()), self.serial]
+            if self.endpoint:
+                from ios_wireless_workspace import wireless_python
+                args.extend([self.endpoint['host'], str(self.endpoint['port'])])
+                worker = OwnedWorkerProcess(args, self.diagnostics, python=wireless_python())
+            else:
+                worker = OwnedWorkerProcess(args, self.diagnostics)
             message = self._receive(worker, time.monotonic() + OPEN_TIMEOUT_S)
             if not self._matches(worker, message, 'warmup_ready'):
                 terminal = message.get('warmup_closed') if isinstance(message, dict) else None
-                raise RuntimeError('iOS worker did not confirm the selected USB warmup owner')
+                raise RuntimeError('iOS worker did not confirm the selected warmup owner')
             with self._lock:
                 self._worker = worker
                 self._expires = time.monotonic() + WARMUP_TTL_S
                 self._state = 'ready'
+                self._opened.set()
             while True:
                 with self._lock:
                     if self._transferred:
@@ -179,6 +189,11 @@ class IOSWarmupLease:
             return False
 
     def claim(self, request_file, stop):
+        if self.endpoint:
+            deadline = time.monotonic() + OPEN_TIMEOUT_S
+            while (not self._done.is_set() and not stop.is_set() and time.monotonic() < deadline
+                   and not self._opened.wait(.05)):
+                pass
         with self._exchange:
             with self._lock:
                 worker = None if stop.is_set() else self._ready_worker()

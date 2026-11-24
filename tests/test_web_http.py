@@ -24,6 +24,62 @@ from run_lock import CaptureRunLock  # noqa: E402
 
 
 class TestWebHttp(unittest.TestCase):
+    def test_compact_history_reuses_only_self_contained_legacy_rows(self):
+        from pathlib import Path
+        from platform_capture import read_report_rows
+        meta = {'event': 'meta', 'platform': 'android', 'schema_version': 3,
+                'frame_interval_mode': 'surfaceflinger_observed'}
+        path = Path(self.tempdir.name) / 'run.jsonl'
+        sample = {'t_ms': 0, 'frame_intervals_ns': [16666667]}
+        url = '/api/report?view=charts&compact=1&name=run.jsonl'
+        with patch('history_chart_cache.MIN_REPORT', 1), patch(
+                'platform_capture.read_report_rows', wraps=read_report_rows) as read:
+            for expected_reads in (1, 2):
+                path.write_text(json.dumps(meta) + '\n' + json.dumps(sample) + '\n', encoding='utf-8')
+                read.reset_mock()
+                for _ in range(2):
+                    self.assertEqual(self.request_json('GET', url), (200, [meta, sample]))
+                self.assertEqual(read.call_count, expected_reads)
+                meta.pop('frame_interval_mode', None)
+
+    def test_platform_series_deltas_recover_from_missed_and_expired_cursors(self):
+        from platform_live import LiveBatchProjection
+        live = LiveBatchProjection(3)
+        self.server.set_status(platform='ios', capture_format='perfcollect-platform-v1',
+                               report_name='a', run_id='a')
+        def publish(*times):
+            samples = [{'observation_source': 'sysmon', 'source_timestamp': {'unit':'ms','value':t},
+                        'metrics': {'cpu': {'value': None if t == 2 else t, 'unit': '%'}}} for t in times]
+            self.server.set_status(**live.accept(samples, 0, readonly_status=True))
+        def fetch(cursor=''):
+            return self.request_json('GET', '/api/status?series_since=' + cursor)[1]
+        publish(5, 2)
+        base = fetch()
+        self.assertIsNone(base['platform_series_base'])
+        self.assertEqual([p['time'] for p in base['platform_series_arrivals']], [5, 2])
+        self.assertIsNone(base['platform_series_arrivals'][1]['values']['cpu'])
+        self.assertNotIn('platform_series', base)
+        _, legacy = self.request_json('GET', '/api/status')
+        self.assertEqual([p['time'] for p in legacy['platform_series']], [2, 5])
+        self.assertNotIn('_series_window', legacy)
+        cursor = base['platform_series_cursor']
+        self.assertEqual(fetch(cursor)['platform_series_arrivals'], [])
+        publish(2)
+        publish(1)
+        self.assertEqual(fetch(cursor)['platform_series_base'], cursor)
+        self.assertEqual([p['time'] for p in fetch(cursor)['platform_series_arrivals']], [2, 1])
+        publish(6, 7)
+        restored = fetch(cursor)
+        self.assertIsNone(restored['platform_series_base'])
+        self.assertEqual([p['time'] for p in restored['platform_series_arrivals']], [1, 6, 7])
+        self.assertEqual(restored['platform_session_aggregates']['cpu']['count'], 4)
+        self.server.set_status(report_name='b', run_id='b')
+        publish(8)
+        self.assertIsNone(fetch(restored['platform_series_cursor'])['platform_series_base'])
+        # JS cannot reliably sort large neighboring int64 timestamps from different sources.
+        publish(2**53+1, 2**53)
+        self.assertIn('platform_series', fetch())
+
     def test_android_session_jank_survives_display_ring_and_resets_for_new_target(self):
         with patch('web.RING_SIZE', 1):
             for count in (2, 0, 3):
@@ -508,7 +564,14 @@ class TestWebHttp(unittest.TestCase):
             self.assertIn('owned-case/owned-raw/segments.jsonl',archive.namelist())
             self.assertIn('owned-case/owned-raw/manifest.json',archive.namelist())
             html = archive.read('owned-case/capture.html').decode('utf-8')
-            self.assertIn('原始证据校验通过', html)
+            import base64
+            import gzip
+            import re
+            kind, data = re.search(r'<script id="report-data" type="([^"]+)">([^<]+)</script>', html).groups()
+            if kind == 'application/gzip':
+                data = gzip.decompress(base64.b64decode(data))
+            status = json.loads(data)['meta']['evidence_status']
+            self.assertIn('原始证据校验通过', status['reason'])
         _,runs=self.request_json('GET','/api/runs')
         self.assertEqual(len(runs),1)
         self.assertFalse(any('segments.jsonl' in r['name'] for r in runs))

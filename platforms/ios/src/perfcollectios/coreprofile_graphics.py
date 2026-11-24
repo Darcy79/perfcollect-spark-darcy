@@ -503,7 +503,7 @@ def window_metrics(window, reason=None):
 class CoreProfileProjector(Projector):
     """Keep CoreProfile points in the existing app_frames archive and ACK lane."""
 
-    def __init__(self, source, binding, timebase, **kwargs):
+    def __init__(self, source, binding, timebase, *, publication_allowed=None, **kwargs):
         # No Activity VM is constructed for this source mode.
         super().__init__(source, binding, activity=False, **kwargs)
         self.windows = GraphicsWindows(timebase) if timebase is not None else None
@@ -516,6 +516,8 @@ class CoreProfileProjector(Projector):
         self.last_event_host_ns = None
         self.saw_stream = False
         self.last_missing_reason = None
+        self.publication_allowed = publication_allowed
+        self.last_unpublished_reason = None
         self.counts = Counter()
         self.terminal_reason = None
 
@@ -568,9 +570,14 @@ class CoreProfileProjector(Projector):
             rows.close()
 
     def _publish_window(self, entry, window, reason, *, ingress_gap=None):
-        if window is None and reason == self.last_missing_reason and ingress_gap is None:
+        publish = self.publication_allowed is None or self.publication_allowed()
+        previous_reason = self.last_missing_reason if publish else self.last_unpublished_reason
+        if window is None and reason == previous_reason and ingress_gap is None:
             return
-        self.last_missing_reason = reason
+        if publish:
+            self.last_missing_reason = reason
+        else:
+            self.last_unpublished_reason = reason
         self.source.archive.budget.count('windows', self.source.archive.config['limits']['max_windows'])
         payload = None
         if window is not None:
@@ -582,11 +589,15 @@ class CoreProfileProjector(Projector):
         ref = self.source.append_derived(DERIVED['app_frames'], {
             'format': WINDOW_FORMAT, 'native_window': window, 'metrics': metrics,
             'reason': reason, 'coverage': 'source_status' if window is None else 'observed_primary_stream_prefix',
+            **({'publication': 'withheld_before_sysmon_ack'} if not publish else {}),
             **(payload or {}),
             **({'ingress_gap': ingress_gap} if ingress_gap is not None else {}),
         }, entry['source_seq'])
-        self.publish(metrics, entry, native_window=window, derived_ref=ref, payload=payload)
-        self.counts['missing_points' if window is None else 'emitted_windows'] += 1
+        if publish:
+            self.publish(metrics, entry, native_window=window, derived_ref=ref, payload=payload)
+            self.counts['missing_points' if window is None else 'emitted_windows'] += 1
+        else:
+            self.counts['unpublished_before_sysmon_ack'] += 1
 
     def process(self, entry):
         self.oldest_pending = entry['observed_host_perf_ns']

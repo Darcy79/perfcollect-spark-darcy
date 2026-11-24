@@ -68,9 +68,10 @@ class VersionRoutingTests(unittest.TestCase):
 
 
 class OwnershipTests(unittest.TestCase):
-    def make(self, *, fail=False, foreign=False):
+    def make(self, *, fail=False, foreign=False, connection_type="USB", service_route=None, service_serial=SERIAL):
         calls = []
         class Service:
+            mux_device = SimpleNamespace(serial=service_serial, connection_type=service_route or connection_type)
             async def close(self): calls.append("proxy_service_close")
         class Client:
             udid = SERIAL
@@ -88,7 +89,7 @@ class OwnershipTests(unittest.TestCase):
                 return "synthetic-rsd"
             async def aclose(self): calls.append("owned_tunnel_close")
         module.UserspaceRsdTunnel = Tunnel
-        return OwnedUsbRsd(Client(), module, Proxy), module, calls, original
+        return OwnedUsbRsd(Client(), module, Proxy, connection_type=connection_type), module, calls, original
 
     def test_existing_user_owner_never_adopted_or_closed(self):
         owner, module, calls, original = self.make(foreign=True)
@@ -114,6 +115,30 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(args, {"serial": SERIAL, "autopair": False, "remotepairing_fallback": False})
             self.assertEqual(calls.count("owned_tunnel_close"), 1)
             self.assertIs(module._create_no_root_tunnel_provider, original)
+
+    def test_network_requires_exact_mux_service_before_creating_proxy(self):
+        for service_route, service_serial in (("Network", SERIAL), ("USB", SERIAL), ("Network", "OTHER")):
+            with self.subTest(service_route=service_route, service_serial=service_serial):
+                owner, module, calls, original = self.make(connection_type="Network",
+                    service_route=service_route, service_serial=service_serial)
+                expected = service_route == "Network" and service_serial == SERIAL
+
+                async def exercise():
+                    if expected:
+                        self.assertEqual(await owner.aopen(), "synthetic-rsd")
+                    else:
+                        with self.assertRaises(TransportError) as ctx:
+                            await owner.aopen()
+                        self.assertEqual(ctx.exception.code, "device_unavailable")
+                    await owner.aclose()
+
+                asyncio.run(exercise())
+                self.assertIn(("start_service", "com.apple.internal.devicecompute.CoreDeviceProxy"), calls)
+                self.assertIn(("tunnel_args", {"serial": SERIAL, "autopair": False,
+                                              "remotepairing_fallback": False}), calls)
+                self.assertEqual(("proxy", SERIAL) in calls, expected)
+                self.assertEqual(calls.count("proxy_service_close"), 1)
+                self.assertIs(module._create_no_root_tunnel_provider, original)
 
     def test_constructor_failure_restores_selector_and_rsd_close_attempts_both_components(self):
         owner, module, calls, original = self.make()

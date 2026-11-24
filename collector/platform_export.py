@@ -1,4 +1,6 @@
 """Self-contained batch report using the public platform charts, without Android formulas."""
+import base64
+import gzip
 import json
 from pathlib import Path
 import re
@@ -40,18 +42,22 @@ def ensure_report_exports(report):
     rows = read_report_rows(report, verify_evidence=False)
     if not rows or rows[-1].get('event') != 'session_end':
         return
+    wide = _uses_wide_csv(meta)
+    if wide:
+        rows = chart_report_rows(rows, compact=True)
     for dest, render in missing:
         with tempfile.NamedTemporaryFile(dir=report.parent, delete=False, suffix='.tmp') as tmp:
             temporary = Path(tmp.name)
         try:
             if dest.suffix == '.csv':
                 with temporary.open('w', encoding='utf-8-sig', newline='') as stream:
-                    if meta.get('platform') == 'harmonyos':
-                        write_harmony_csv(chart_report_rows(rows, compact=True), stream)
+                    if wide:
+                        _write_wide_csv(rows, stream)
                     else:
                         write_platform_csv(rows, stream)
             else:
-                temporary.write_bytes(render(rows).encode('utf-8'))
+                html = _platform_html(export_model(rows), rows[0]['chart_metric_templates'], None) if wide else render(rows)
+                temporary.write_bytes(html.encode('utf-8'))
             _publish_export(temporary, dest)
         finally:
             temporary.unlink(missing_ok=True)
@@ -130,7 +136,7 @@ class RecordingExport:
 def _stream_harmony_exports(report, missing, key, available=None):
     """Project batches once and derive both local exports from the finished projection."""
     from platform_capture import read_events
-    from platform_evidence import requires_archive
+    from platform_evidence import pending_chart_verification, requires_archive
     from history_chart_cache import publish, report_key
     with ExitStack() as stack:
         paths = {}
@@ -157,12 +163,11 @@ def _stream_harmony_exports(report, missing, key, available=None):
         if not packed or packed[-1]['event'] != 'session_end':
             return
         if requires_archive(packed):
-            packed[0]['evidence_status'] = {'complete': False, 'verification_pending': True,
-                                            'reason': '图表已读取；完整原始证据可单独校验'}
+            packed[0]['evidence_status'] = pending_chart_verification()
         html = _platform_html(export_model(packed), packed[0]['chart_metric_templates'], None)
         paths['.html'].write_bytes(html.encode('utf-8'))
         if csv_file:
-            write_harmony_csv(packed, csv_file)
+            _write_wide_csv(packed, csv_file)
             csv_file.close()
         for dest, _ in missing:
             _publish_export(paths[dest.suffix], dest)
@@ -170,7 +175,13 @@ def _stream_harmony_exports(report, missing, key, available=None):
         if key is None or key == final_key:
             publish(final_key, packed)
 
-def write_harmony_csv(packed, stream):
+def _uses_wide_csv(meta):
+    from platform_capture import IOS_CONTINUOUS_PROFILE
+    return meta.get('platform') == 'harmonyos' or (
+        meta.get('platform') == 'ios' and meta.get('event_capacity_profile') == IOS_CONTINUOUS_PROFILE)
+
+
+def _write_wide_csv(packed, stream):
     """Analysis sheet: one row per observation. Keep scope and unit changes distinct."""
     templates = packed[0]['chart_metric_templates']
     columns = {}
@@ -186,6 +197,8 @@ def write_harmony_csv(packed, stream):
                 indices[pair] = columns.setdefault(signature, len(columns))
     writer = csv.writer(stream)
     header = ['sample_id', 'source_time', 'time_unit', 'clock_domain']
+    observation_fields = ('observation_source', 'observation_mode') if packed[0]['platform'] == 'ios' else ()
+    header.extend(observation_fields)
     for key, unit, scope, source, statistic in columns:
         header.append(_csv_cell(' | '.join(str(v or '') for v in (key, unit, scope, source, statistic))))
     writer.writerow(header)
@@ -198,14 +211,15 @@ def write_harmony_csv(packed, stream):
                 value = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
             values[indices[key, index]] = _csv_cell(value)
         writer.writerow([_csv_cell(sample.get('sample_id')), _csv_cell(stamp['value']),
-                         _csv_cell(stamp['unit']), _csv_cell(stamp.get('clock_domain')), *values])
+                         _csv_cell(stamp['unit']), _csv_cell(stamp.get('clock_domain')),
+                         *(_csv_cell(sample.get(k)) for k in observation_fields), *values])
 
 
 def render_report_csv(rows):
-    if rows[0].get('platform') != 'harmonyos':
+    if not _uses_wide_csv(rows[0]):
         return render_platform_csv(rows)
     stream = io.StringIO(newline='')
-    write_harmony_csv(chart_report_rows(rows, compact=True), stream)
+    _write_wide_csv(chart_report_rows(rows, compact=True), stream)
     return '\ufeff' + stream.getvalue()
 
 
@@ -322,6 +336,26 @@ def chart_report_rows(rows, compact=False):
     return list(_chart_rows(rows, compact))
 
 
+def harmony_history_body(events):
+    """Serialize projected points as they arrive. The shared template table finishes last."""
+    from platform_evidence import pending_chart_verification, requires_archive
+    rows = _chart_rows(events, compact=True)
+    meta = next(rows)
+    verify = requires_archive([meta])
+    body = io.BytesIO()
+    end = None
+    for row in rows:
+        end = row['event']
+        if end == 'session_info':
+            verify = verify or requires_archive([meta, row])
+        body.write(b',')
+        body.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+    if verify:
+        meta['evidence_status'] = pending_chart_verification()
+    header = json.dumps(meta, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return b''.join((b'[', header, body.getbuffer(), b']')), end == 'session_end'
+
+
 def _chart_rows(rows, compact):
     stream = iter(rows)
     meta = next(stream, None)
@@ -373,6 +407,12 @@ def _platform_html(model, templates, assets_dir):
     def script(name):
         return re.sub(r'</script', r'<\\/script', (assets / name).read_text(encoding='utf-8'), flags=re.I)
     data = json.dumps(model, ensure_ascii=False, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+    data_type = 'application/json'
+    if len(data) >= 65536:
+        packed = base64.b64encode(gzip.compress(data.encode('utf-8'), compresslevel=3, mtime=0))
+        if len(packed) < len(data):
+            data = packed.decode('ascii')
+            data_type = 'application/gzip'
     style = (assets / 'style.css').read_text(encoding='utf-8')
     return '''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>PerfCollect 离线性能报告</title>
@@ -381,11 +421,17 @@ body{padding:20px;box-sizing:border-box}main{max-width:1600px;margin:auto}h1{fon
 </style></head><body><main><h1 id="title"></h1><p id="context"></p><p id="outcome"></p>
 <p id="scope"></p><p>内嵌标准化观测与终态；完整原始命令证据请同时保存原始 ZIP。人工场景备注不证明独立小程序归属。</p>
 <div id="quality"></div><div id="cards"></div><p id="empty"></p></main>
-<script id="report-data" type="application/json">''' + data + '''</script>
+<script id="report-data" type="''' + data_type + '''">''' + data + '''</script>
 <script>''' + script('echarts.min.js') + '''</script><script>''' + script('app.js') + '''</script>
 <script>
-(function(){
- var d=JSON.parse(document.getElementById('report-data').textContent), samples=d.samples;
+(async function(){
+ var node=document.getElementById('report-data'), text=node.textContent;
+ if(node.type==='application/gzip'){
+   var bytes=Uint8Array.from(atob(text),function(c){return c.charCodeAt(0);});
+   var stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+   text=await new Response(stream).text();
+ }
+ var d=JSON.parse(text), samples=d.samples;
  samples.forEach(function(sample){Object.keys(sample.metrics).forEach(function(key){
    var pair=sample.metrics[key];
    sample.metrics[key]={...d.metric_templates[pair[0]],...pair[1]};
@@ -399,5 +445,5 @@ body{padding:20px;box-sizing:border-box}main{max-width:1600px;margin:auto}h1{fon
  var model=window.PerfReportModel.fromSamples(samples,meta);
  window.PerfPlatformSummary.render(document.getElementById('quality'),samples);
  if(samples.length)window.PerfPlatformCards.render(document.getElementById('cards'),model.descriptors,model.points,model.origin,model.unit,model.changed,true,meta.session_id,meta.platform,false,d.network_observations);
-})();
+})().catch(function(error){document.getElementById('empty').textContent='离线报告加载失败：'+error.message;});
 </script></body></html>'''

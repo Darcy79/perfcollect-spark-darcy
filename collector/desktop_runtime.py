@@ -7,7 +7,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -38,6 +37,8 @@ def watch_parent(shutdown, stream=None):
 
 
 def request(port, path, *, data=None, token=None, timeout=5):
+    import urllib.request
+
     headers = {'Authorization': 'Bearer ' + token} if token else {}
     req = urllib.request.Request(f'http://127.0.0.1:{int(port)}{path}', data=data, headers=headers)
     # Local traffic must not follow the machine's HTTP proxy configuration.

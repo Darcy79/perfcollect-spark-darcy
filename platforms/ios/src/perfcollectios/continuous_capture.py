@@ -16,6 +16,7 @@ from .continuous_codec import encode
 from .continuous_storage import Archive,DeliveryArchive,SOURCES
 from .continuous_projection import Projector,Binding
 from .continuous_sources import TapSource,ServiceSource
+from .frame_trace_source import _StopRequested
 
 _TARGET_REVALIDATION_INTERVAL_S = 5
 _TARGET_REVALIDATION_TIMEOUT_S = 2
@@ -92,7 +93,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     config.synthetic=True; the SDK fixture itself may still use real channels.
     """
     capture_entry=time.perf_counter_ns()
-    probe.validate_capture(config)
+    probe.validate_capture(config, owned=True)
     temperature_enabled=config.get('temperature_enabled',False)
     if type(temperature_enabled) is not bool:raise ValueError('temperature_enabled must be boolean')
     temperature_options={}
@@ -111,6 +112,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     if coreprofile_enabled!=(policy.get('frame_source')==COREPROFILE_FRAME_SOURCE):
         raise ValueError('CoreProfile capture flag differs from the continuous frame source')
     if coreprofile_enabled:host_enqueue_enabled=queue_reference_enabled=False
+    early_coreprofile=coreprofile_enabled and config['transport']['kind']=='remote_pairing'
+    startup_controls_done=asyncio.Event() if early_coreprofile else None
     manual=policy.get('end_condition')==MANUAL_END_CONDITION
     if manual and (not callable(getattr(stop_event,'is_set',None)) or not callable(on_ready)):
         raise ValueError('Manual capture requires an owned stop event and a ready callback')
@@ -170,6 +173,10 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     freshness={'warned':False,'maximum_oldest_pending_age_s':0,'backlog_data_bytes_peak':0,'public_render_latency':'not_measured_by_worker'}
     receipt={'format':'ios-continuous-receipt-v2' if lean else 'ios-continuous-receipt-v1','run_id':policy['run_id'],'profile':request['profile'],
         'status':'failed','stop_reason':None,'error':None,'outer_owner_audit':{'status':'pending'}}
+    if config['app_id'] == 'com.tencent.xin' and policy['sources']['network']['enabled']:
+        from .wechat_network import main_process_scope
+        receipt['wechat_network_attribution'] = (config.get('_wechat_network_attribution')
+                                                 or main_process_scope(config['pid']))
     if lean:
         receipt.update(schema_version=2,raw_retention={'capacity_bytes':policy['raw_retention_bytes'],'raw_history_complete':False,
             'index_file':'raw-window-index.json','raw_file':'raw-window.bin'})
@@ -276,6 +283,13 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         owner=ActivityReadOwner(read,budget=sdk.budget);owners[source]=owner
         closing=None
         idle_reported_at=None
+
+        async def close_owned():
+            if startup_controls_done is not None:
+                await startup_controls_done.wait()
+            async with asyncio.timeout(policy['stop_grace_s']):
+                await adapter.stop_receiving()
+
         async def check_coreprofile_idle():
             nonlocal idle_reported_at
             if closing is not None or stop.is_set() or source_stop[source].is_set():return
@@ -292,8 +306,6 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         try:
             while True:
                 if (stop.is_set() or source_stop[source].is_set()) and closing is None:
-                    async def close_owned():
-                        async with asyncio.timeout(policy['stop_grace_s']):await adapter.stop_receiving()
                     closing=asyncio.create_task(close_owned())
                 if closing is not None and closing.done() and not owner.pending and not adapter.pending():
                     await closing;break
@@ -323,6 +335,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                     if lean and projectors[source].source_unavailable:
                         projector=projectors[source]
                         reason=projector.source_unavailable['reason']
+                        if reason==INGRESS_GAP and startup_controls_done is not None:
+                            # Re-subscription opens a new control channel.
+                            await startup_controls_done.wait()
                         if (reason==INGRESS_GAP and closing is None and not stop.is_set()
                                 and not (stop_event and stop_event.is_set())
                                 and callable(getattr(adapter,'reopen_after_gap',None))
@@ -345,9 +360,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 else:fail(exc,source+'.receive')
         finally:
             if closing is None:
-                async def close_after_failure():
-                    async with asyncio.timeout(policy['stop_grace_s']):await adapter.stop_receiving()
-                closing=asyncio.create_task(close_after_failure())
+                closing=asyncio.create_task(close_owned())
             try:await closing
             except Exception as exc:
                 if coreprofile_enabled and source=='app_frames' and not sdk.budget.failed.is_set():
@@ -535,10 +548,10 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     async def start_coreprofile():
         from .coreprofile_graphics import CoreProfileSource
         source='app_frames'
-        adapter=None
+        adapter=projector=None
+        channels_before=set(connection._channels) if early_coreprofile else None
         try:
-            # The other sources already have readers and delivery. Keep an
-            # optional handshake inside its own slice of the startup budget.
+            # Keep an optional handshake inside its own startup budget.
             async with asyncio.timeout(min(10.0,max(0,startup_remaining()-.75))):
                 adapter=(_adapters or {}).get(source)
                 if adapter is None:adapter=CoreProfileSource(dvt,getattr(validate_target,'info',None))
@@ -549,6 +562,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 state=archive.sources[source]
                 state.schema=adapter.schema
                 projector=CoreProfileProjector(state,binding,adapter.timebase,meter=meter,
+                    publication_allowed=(lambda: delivery.ACKs_by_source['sysmon']>0) if early_coreprofile else None,
                     synthetic=config.get('synthetic') is True,on_projection=lambda:loop.call_soon_threadsafe(projection_ready.set))
         except Exception as exc:
             if sdk.budget.failed.is_set():raise
@@ -560,6 +574,26 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                     async with asyncio.timeout(min(.6,max(0,startup_remaining()-.05))):await adapter.stop_receiving()
                 except Exception:statuses[source]['cleanup_error']='coreprofile_partial_start_cleanup_failed'
             return
+        finally:
+            if early_coreprofile and projector is None:
+                from .dtx_budget import COREPROFILE_IDENTIFIER
+                from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfoService
+                # The SDK reserves a channel before awaiting the open reply.
+                # Cancel a new reservation if it never became an owned service.
+                for code,channel in list(connection._channels.items()):
+                    if (code in channels_before or code in connection._services or channel.identifier not in
+                            (COREPROFILE_IDENTIFIER,DeviceInfoService.IDENTIFIER)):
+                        continue
+                    try:
+                        if channel.identifier==COREPROFILE_IDENTIFIER and getattr(adapter,'ingress',None) is not None:
+                            retired=getattr(connection,'_perfcollect_retired_coreprofile',None)
+                            if retired is None:
+                                retired=connection._perfcollect_retired_coreprofile={}
+                            retired[code]=adapter.ingress
+                        async with asyncio.timeout(.5):
+                            await connection.cancel_channel(channel)
+                    except Exception:
+                        statuses[source]['cleanup_error']='coreprofile_partial_open_cancel_unconfirmed'
         projectors[source]=projector
         statuses[source]['status']='running'
         receipt['coreprofile_graphics']['status']='running'
@@ -601,7 +635,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         if not delayed_activity and not await start_adapter():return
         projector=Projector(archive.sources[source],binding,process_attrs=getattr(adapter,'process_attrs',()),
             overhead=SysmonOverhead(overhead_bindings) if source=='sysmon' else None,meter=meter,
-            synthetic=config.get('synthetic') is True,native_sysmon=formal_compact)
+            synthetic=config.get('synthetic') is True,native_sysmon=formal_compact,
+            network_attribution=receipt.get('wechat_network_attribution') if source=='network' else None)
         if source=='app_frames' and host_enqueue_enabled:
             from .host_enqueue_source import DIRECTORY,descriptor
             from .fps_candidates import decode_snapshot,process_fields
@@ -655,13 +690,21 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 # Sysmon publishes only after checking the target row and writing
                 # its evidence. Its delivery need not wait for other sources.
                 delivery_task=asyncio.create_task(deliver())
+            if early_coreprofile:
+                if stop_event is not None and stop_event.is_set():raise _StopRequested()
+                await start_coreprofile()
             while not binding.sysmon_observed:
                 if first_error is not None:raise RuntimeError(first_error['reason'])
+                if early_coreprofile and stop_event is not None and stop_event.is_set():raise _StopRequested()
                 await asyncio.sleep(.01)
-            startup_timing['sysmon_target_seen_host_perf_ns']=time.perf_counter_ns()
+            startup_timing['sysmon_target_seen_host_perf_ns']=(binding.first_sysmon_confirmed_host_perf_ns
+                                                            if early_coreprofile else time.perf_counter_ns())
             if coreprofile_enabled:
+                if early_coreprofile and stop_event is not None and stop_event.is_set():raise _StopRequested()
                 await start_source('graphics');await start_source('network')
-                await start_coreprofile();source_started=time.perf_counter_ns()
+                if early_coreprofile:startup_controls_done.set()
+                else:await start_coreprofile()
+                source_started=time.perf_counter_ns()
             elif queue_reference_enabled and checked.get('wechat_queue_roles') is not None:
                 # Finish shared DTX setup before Activity can start filling its two queues.
                 await start_source('graphics');await start_source('network')
@@ -708,11 +751,14 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             if stop_event and stop_event.is_set():receipt['stop_reason']='user_requested'
             elif manual:raise RuntimeError('Manual capture stopped without a stop reason')
             else:receipt['stop_reason']='diagnostic_elapsed' if policy['mode']=='receive_diagnostic' else 'duration_elapsed'
+    except _StopRequested:
+        receipt['stop_reason']='user_requested'
     except asyncio.CancelledError as exc:fail(exc,'parent_cancel');receipt['stop_reason']='parent_terminated';raise
     except Exception as exc:fail(exc,'startup' if not startup_done else 'capture')
     finally:
         shutdown_started=loop.time()
         stop.set()
+        if startup_controls_done is not None:startup_controls_done.set()
         if network_confirmation is not None:
             network_confirmation.request_stop()
         receivers=[group.receive for group in source_tasks.values()]

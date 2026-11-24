@@ -5,10 +5,10 @@ from pathlib import Path
 from .transport import TransportError
 
 
-def worker_selftest():
+def worker_selftest(*, remote_pairing=False):
     """Worker only: its audit hook is intentionally permanent until child exit."""
     from .environment_check import diagnose_environment
-    environment = diagnose_environment(additional_requirements=("openpyxl",))
+    environment = diagnose_environment(additional_requirements=() if remote_pairing else ("openpyxl",))
     if not environment["ok"]:
         raise TransportError("tool_unavailable", "Static environment gate blocked no-device selftest",
                              evidence={"stage":"static_environment", "issues":environment["issues"]})
@@ -44,6 +44,10 @@ def worker_selftest():
         owner = load_owned_rsd(None, sdk.budget)  # import/hooks only; never aopen or create a tunnel
         if owner.handle is not None or owner.service is not None:
             raise RuntimeError("Unexpected active resource in import-only check")
+        remote_capability = {}
+        if remote_pairing:
+            from .remote_pairing import remote_pairing_runtime
+            remote_capability["remote_pairing"] = remote_pairing_runtime()
         if blocked:
             raise RuntimeError("SDK import attempted prohibited I/O")
         return {"ok":True, "provenance":sdk.execution, "source_version":sdk.source_version,
@@ -55,10 +59,13 @@ def worker_selftest():
                         "network_contract":sdk.network_contract,
                         "sdk_imported":True, "device_commands":False, "tunnel_opened":False,
                         "external_or_device_io_attempts":blocked, "suppressed_local_import_probes":suppressed_probes,
-                        "real_device_validation":"not_run"}}
+                        "real_device_validation":"not_run", **remote_capability}}
     except Exception as exc:
-        raise TransportError("tool_unavailable", "No-device SDK import selftest failed",
+        capability = remote_pairing and isinstance(exc, TransportError)
+        raise TransportError(exc.code if capability else "tool_unavailable",
+            str(exc) if capability else "No-device SDK import selftest failed",
             evidence={"stage":"sdk_import", "error_type":type(exc).__name__, "details":str(exc)[:1024],
                       "blocked_io_attempts":blocked, "blocked_io_stacks":blocked_stacks,
                       "suppressed_local_import_probes":suppressed_probes,
-                      "device_operation_requested":False}) from exc
+                      "device_operation_requested":False,
+                      **({"capability": exc.evidence} if capability and isinstance(exc.evidence, dict) else {})}) from exc

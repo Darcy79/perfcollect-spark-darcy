@@ -318,11 +318,13 @@ class ContinuousBackendTests(unittest.TestCase):
             self.assertTrue(options['on_selected']({'pid':4329}))
             return {'continuous':{}}
 
+        with patch.object(sys,'path',[str(Path(__file__).resolve().parents[1]/'platforms/ios/src'), *sys.path]):
+            from perfcollectios import dvt_api
         package=ModuleType('perfcollectios')
         package.activity_frame_probe=SimpleNamespace(verify_sdk_contract=Mock())
         bindings={'perfcollectios':package,
             'perfcollectios.ios_target_preparation':SimpleNamespace(capture_bundle_frames_owned=capture),
-            'perfcollectios.dvt_api':SimpleNamespace(PmdDvtSDK=lambda:sdk),
+            'perfcollectios.dvt_api':dvt_api,
             'perfcollectios.frame_trace_source':SimpleNamespace(bounded=bounded),
             'perfcollectios.rsd_route':SimpleNamespace(
                 version_route=lambda *_:{'route':'windows_usb_rsd_coredevice'},validate_rsd=Mock())}
@@ -330,7 +332,9 @@ class ContinuousBackendTests(unittest.TestCase):
             'serial':'fixture-device','app_id':'com.synthetic.metrics','output':str(self.root/'source'),
             'continuous_request':request_for('fixture',60,coreprofile=True),'network_state_enabled':True}
         accepted=Mock(return_value=True)
-        with patch.dict(sys.modules,bindings),patch('ios_backend.verify_sources') as verify:
+        with patch.dict(sys.modules,bindings),patch('ios_backend.verify_sources') as verify, \
+             patch.object(dvt_api,'PmdDvtSDK',return_value=sdk), \
+             patch.object(dvt_api,'version_route',return_value={'route':'fixture_rsd'}),patch.object(dvt_api,'validate_rsd'):
             result=asyncio.run(execute(request,Mock(),self.stop,accepted))
         verify.assert_called_once_with(self.root)
         accepted.assert_called_once_with({'pid':4329})

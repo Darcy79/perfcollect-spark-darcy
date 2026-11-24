@@ -4,6 +4,13 @@ from pathlib import Path
 from workspace_platforms import WorkspacePlatform, PreparationCapabilities
 
 
+def legacy_chart_is_self_contained(header):
+    """The Android v3 writer can embed its complete frame history in the primary file."""
+    return (header.get('event') == 'meta' and header.get('schema_version') == 3
+            and header.get('platform') == 'android' and not header.get('format')
+            and header.get('frame_interval_mode') == 'surfaceflinger_observed')
+
+
 def restore_legacy_report_rows(path, rows):
     """Route offline legacy reports without constructing a device backend."""
     header = rows[0] if rows and isinstance(rows[0], dict) else {}
@@ -50,6 +57,9 @@ def default_ios_backend():
 
 def builtin_platforms(backends):
     from android_workspace import ANDROID_CAPABILITIES
+    from ios_wireless_workspace import IOSWirelessWorkspace
+    wireless_ios = IOSWirelessWorkspace()
+    selected_ios = None
 
     def ios():
         if backends.ios is None:
@@ -59,8 +69,36 @@ def builtin_platforms(backends):
     def capture_ios(web, serial, android_capture):
         from platform_workspace import run_platform_capture
         from ios_workspace import IOS_CAPTURE_POLICY
-        return run_platform_capture(web, serial, ios(), platform='ios',
+        return run_platform_capture(web, serial, selected_ios or ios(), platform='ios',
                                     policy=IOS_CAPTURE_POLICY)
+
+    def ios_devices():
+        backend = ios()
+        if backends.ios_factory is not default_ios_backend:
+            return backend.devices()
+        probe = wireless_ios.start_probe()
+        try:
+            usb = backend.devices()
+        except (RuntimeError, OSError):
+            # Discovery of one transport can fail while a paired route is live.
+            wifi = probe.result()
+            if wifi:
+                return wifi
+            raise
+        if usb:
+            return usb + wireless_ios.recent_rows()
+        return probe.result()
+
+    def prepare_ios(serial, wireless, identity):
+        nonlocal selected_ios
+        selected_ios = None
+        if serial.startswith(wireless_ios.prefix):
+            serial, selected_ios = wireless_ios.prepare(serial, identity)
+            return serial
+        if wireless:
+            serial, selected_ios = wireless_ios.setup(serial, identity)
+            return serial
+        return ios().prepare(serial)
 
     def harmony():
         if backends.harmony is None:
@@ -105,13 +143,13 @@ def builtin_platforms(backends):
             wireless_preparing_message='正在验证无线调试连接…'),
         'ios': WorkspacePlatform(
             label='iOS',
-            capabilities=PreparationCapabilities(connection_modes=('usb',), target_modes=('application',)),
+            capabilities=PreparationCapabilities(connection_modes=('usb', 'wifi', 'wifi_setup'), target_modes=('application',)),
             connection_prompt='请通过USB连接iPhone并信任电脑；采集依赖设备服务及开发者模式。',
-            devices=lambda: ios().devices(),
-            prepare=lambda serial, wireless, identity: ios().prepare(serial),
+            devices=ios_devices,
+            prepare=prepare_ios,
             reset=lambda: getattr(backends.ios, 'reset', lambda: None)(),
             capture=capture_ios,
             discovery_message=lambda devices: '请选择iOS设备。' if devices else '未发现可用iPhone，请检查USB连接、信任状态与iOS工具链。',
-            wireless_error='iOS当前仅开放USB采集。'),
+            wireless_error='请选择已配对的 iPhone 无线连接。'),
 
     }

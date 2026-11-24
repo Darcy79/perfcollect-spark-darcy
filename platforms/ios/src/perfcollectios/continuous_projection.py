@@ -26,6 +26,8 @@ def gauge(value,unit,source,*,scope='process',statistic='gauge',reason=None):
 class Binding:
     def __init__(self,target):
         self.target=dict(target);self.native_instance=None;self.identity_gate=None;self.sysmon_observed=False;self.last_process_observed=None;self.sysmon_missing_since=None
+        self.process_missing_generation=0
+        self.first_sysmon_confirmed_host_perf_ns=None
     def update(self,decoded,source,seq):
         if type(decoded.get('pid')) is not int or decoded['pid']!=self.target['process_id']:raise ValueError('Sysmon PID changed')
         instance={k:decoded[k] for k in ('uniqueID','startAbsTime') if type(decoded.get(k)) is int and decoded[k]>=0}
@@ -37,14 +39,24 @@ class Binding:
             if self.target.get('process_instance') is None:self.target={**self.target,'process_instance':observed}
             self.identity_gate=source.append_derived('target-liveness.jsonl',{'pid':decoded['pid'],
                 'native_instance':instance,'process_instance':self.target.get('process_instance')},seq)
+        if self.first_sysmon_confirmed_host_perf_ns is None:
+            self.first_sysmon_confirmed_host_perf_ns=time.perf_counter_ns()
         self.sysmon_observed=True
 
 
 class Projector:
-    def __init__(self,source,binding,*,process_attrs=(),overhead=None,meter=None,synthetic=False,on_projection=None,activity=True,native_sysmon=False):
+    def __init__(self,source,binding,*,process_attrs=(),overhead=None,meter=None,synthetic=False,on_projection=None,activity=True,native_sysmon=False,
+                 network_attribution=None):
         self.source=source;self.binding=binding;self.attrs=list(process_attrs);self.overhead=overhead
         self.on_projection=on_projection;self.meter=meter;self.synthetic=synthetic;self.first=True;self.previous_network={};self.frame=None;self.current=None;self.oldest_pending=None
         self.source_unavailable=None;self.network_replies=0;self.network_empty_replies=0
+        self.network_attribution=None
+        self.network_deltas=None
+        if network_attribution is not None:
+            from .wechat_network import MainProcessDeltas
+            self.network_attribution={key:network_attribution[key] for key in (
+                'format','status','scope','coverage','host_total_available','miniapp_attribution')}
+            self.network_deltas=MainProcessDeltas()
         self.sysmon_cpu_context=None
         self.cpu_counter=CpuCounterContinuity() if source.source=='sysmon' else None
         self.sysmon_missing_count=0;self.sysmon_missing_since=None
@@ -153,7 +165,9 @@ class Projector:
             values=processes.get(pid,processes.get(str(pid)))
             if pid not in processes and str(pid) not in processes:
                 self.sysmon_missing_count+=1
-                if self.sysmon_missing_since is None:self.sysmon_missing_since=entry['observed_host_perf_ns']
+                if self.sysmon_missing_since is None:
+                    self.sysmon_missing_since=entry['observed_host_perf_ns']
+                    self.binding.process_missing_generation+=1
                 self.binding.sysmon_missing_since=self.sysmon_missing_since
                 elapsed=entry['observed_host_perf_ns']-self.sysmon_missing_since
                 self.source.append_derived(DERIVED['sysmon'],{
@@ -222,6 +236,8 @@ class Projector:
         pid=self.binding.target['process_id']
         self.network_replies+=1
         def diagnostic(reason,returned_pid=None,*,unavailable=False):
+            if self.network_deltas is not None:
+                self.network_deltas.clear()
             value={'kind':'network_source_diagnostic','reason':reason,'selected_pid':pid,
                 'returned_pid':returned_pid,'reply_index':self.network_replies,
                 'source_seq':entry['source_seq'],'native_ref':entry['native_ref'],
@@ -255,20 +271,33 @@ class Projector:
             if self.network_replies==1:
                 self.first=False;diagnostic('first_reply_PID_mismatch_quarantined',returned_pid);return
             diagnostic('selected_PID_mismatch_after_first_reply',returned_pid,unavailable=True);return
-        record=packet[pid];metrics={}
+        record=packet[pid];metrics={};attribution=None;identity_gap=False
+        if self.network_deltas is not None:
+            instance=tuple(sorted(self.binding.native_instance.items()))
+            observed=self.binding.last_process_observed
+            identity_gap=(self.binding.sysmon_missing_since is not None or observed is None
+                          or entry['observed_host_perf_ns']-observed>=5_000_000_000)
+            continuity=None if identity_gap else (instance,self.binding.process_missing_generation)
+            attribution={**self.network_attribution, 'members': [{
+                'pid':pid, 'native_instance':None if identity_gap else dict(instance),
+                'counters':self.network_deltas.update(record, continuity, entry, warmup=self.first)}]}
         for field,key in [('net.rx.bytes','network.process_rx_bytes'),('net.tx.bytes','network.process_tx_bytes')]:
             value,availability,quality,reason=_counter_state(record,field)
             reset=value is not None and field in self.previous_network and value<self.previous_network[field]
-            metrics[key]=gauge(None if self.first else value,'bytes','pymobiledevice3.network_statistics.'+field,
+            metrics[key]=gauge(None if self.first or identity_gap else value,'bytes','pymobiledevice3.network_statistics.'+field,
                 statistic='cumulative_counter',reason='First reply belongs to an earlier sampling window' if self.first else
+                'Selected process identity not current in Sysmon' if identity_gap else
                 'Native cumulative counter regressed; no rate calculated' if reset else reason)
             metrics[key]['counter_continuity']='reset' if reset else 'initial' if field not in self.previous_network else 'continuous'
-            if value is not None:self.previous_network[field]=value
+            if identity_gap:self.previous_network.pop(field,None)
+            elif value is not None:self.previous_network[field]=value
         self.first=False
         native_time=_native_time(record)
         ref=self.source.append_derived(DERIVED['network'],{'native_time':native_time,'source_deltas':_source_deltas(record),
-            'metrics':metrics,'instance_binding':'durable Sysmon gate; Network reply independently confirms PID only'},entry['source_seq'])
-        self.publish(metrics,entry,native_timestamp=native_time,derived_ref=ref)
+            'metrics':metrics,'instance_binding':'durable Sysmon gate; Network reply independently confirms PID only',
+            **({'network_attribution':attribution} if attribution is not None else {})},entry['source_seq'])
+        self.publish(metrics,entry,native_timestamp=native_time,derived_ref=ref,
+                     payload={'network_attribution':attribution} if attribution is not None else None)
     def graphics(self,packet,entry):
         if type(packet) is not dict:return
         if not any(key in packet for key in ('CoreAnimationFramesPerSecond','Device Utilization %','Renderer Utilization %','Tiler Utilization %')):return

@@ -5,7 +5,30 @@ import math
 import json
 from operator import itemgetter
 from statistics import median
+from uuid import uuid4
+
 from frame_tails import FrameTails
+
+
+class LiveSeriesWindow:
+    """Immutable-by-publication arrival window shared with the HTTP status snapshot."""
+
+    def __init__(self, stream_id, total, arrivals):
+        self.stream_id = stream_id
+        self.total = total
+        self.arrivals = arrivals
+
+    def response(self, generation, since):
+        prefix = f'{self.stream_id}.{generation}.'
+        suffix = since[len(prefix):] if since.startswith(prefix) else ''
+        first = self.total - len(self.arrivals)
+        start = int(suffix) if suffix.isascii() and suffix.isdecimal() and len(suffix) < 16 else -1
+        matched = first <= start <= self.total
+        return {
+            'platform_series_cursor': prefix + str(self.total),
+            'platform_series_base': since if matched else None,
+            'platform_series_arrivals': self.arrivals[start-first:] if matched else self.arrivals,
+        }
 
 
 class LiveBatchProjection:
@@ -13,6 +36,8 @@ class LiveBatchProjection:
         if type(limit) is not int or limit < 1:
             raise ValueError('positive point limit required')
         self.points = deque(maxlen=limit)
+        self.stream_id = uuid4().hex
+        self.browser_time_order_safe = True
         self.batches = 0
         self.descriptors = {}
         self.changed = set()
@@ -94,6 +119,8 @@ class LiveBatchProjection:
             for key,value in values.items():
                 self.numeric_counts[key]=self.numeric_counts.get(key,0)+(value is not None)
             point={'time':sample['source_timestamp']['value'], 'values':values}
+            if type(point['time']) is int and abs(point['time']) > (1 << 53) - 1:
+                self.browser_time_order_safe = False
             weights = {key: metric['aggregation']['weight'] for key, metric in sample['metrics'].items()
                        if isinstance(metric.get('aggregation'), dict)
                        and type(metric['aggregation'].get('weight')) in (int, float)
@@ -131,9 +158,12 @@ class LiveBatchProjection:
             self.metric_medians[key] = median(self.metric_intervals[key])
         aggregates = {key: value.copy() for key, value in self.aggregates.items()}
         aggregates['frame_tails'] = self.frame_tails.summary()
+        arrivals = list(self.points)
         # Each latest metric is detached from its input and replaced on update.
         # The web status encoder only reads these nested values.
-        return {'platform_latest':dict(self.latest) if readonly_status else deepcopy(self.latest),
+        return {**({'_series_window': LiveSeriesWindow(self.stream_id, self.total, arrivals)}
+                   if readonly_status and (not self.sources or self.browser_time_order_safe) else {}),
+                'platform_latest':dict(self.latest) if readonly_status else deepcopy(self.latest),
                 'platform_session_aggregates':aggregates,
                 'platform_metric_numeric_counts':dict(self.numeric_counts),
                 'platform_metric_interval_ms':dict(self.metric_medians),
@@ -148,14 +178,17 @@ class LiveBatchProjection:
                 'platform_origin':self.origin, 'platform_display_limit':self.points.maxlen,
                 'platform_display_omitted':self.total - len(self.points),
                 'platform_time_unit':samples[-1]['source_timestamp']['unit'],
-                'platform_series':sorted(self.points,key=itemgetter('time')) if self.sources else list(self.points), 'platform_changed_metrics':sorted(self.changed)}
+                'platform_series':sorted(arrivals,key=itemgetter('time')) if self.sources else arrivals, 'platform_changed_metrics':sorted(self.changed)}
 
 
-def device_cpu_observation(device, samples):
+def device_cpu_observation(device, samples, *, chart_templates=None):
     """Enrich same-session device metadata from an existing Sysmon CPU metric."""
     result = deepcopy(device) if isinstance(device, dict) else {}
     for sample in samples:
         metric = sample.get('metrics', {}).get('cpu.process_percent_of_device_capacity', {})
+        if chart_templates is not None and metric:
+            # cpu_count and its provenance are descriptor fields, not point values.
+            metric = chart_templates[metric[0]]
         count = metric.get('cpu_count')
         if (type(count) is int and 0 < count <= 4096 and
                 metric.get('cpu_count_source') == 'pymobiledevice3.sysmontap.CPUCount'):

@@ -6,6 +6,26 @@ import time
 from .transport import TransportError
 
 
+async def bounded_cleanup(action,timeout):
+    """Bound the call and cancellation settlement separately; worker owns stragglers."""
+    task=asyncio.ensure_future(action())
+    try:
+        done,_=await asyncio.wait((task,),timeout=timeout)
+        if task not in done: raise TimeoutError("Owned cleanup action deadline elapsed")
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait((task,),timeout=.05)
+        if task.done() and not task.cancelled(): task.exception()
+        elif not task.done(): task.add_done_callback(lambda value: None if value.cancelled() else value.exception())
+
+
+def host_gate(system, build):
+    if system != "Windows" or type(build) is not int or build < 19045:
+        raise TransportError("unsupported_version", "Production route requires Windows NT build >=19045; other hosts unreviewed")
+
+
 def seconds(value):
     if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 60:
         raise ValueError("Timeout must be finite in (0,60] seconds")

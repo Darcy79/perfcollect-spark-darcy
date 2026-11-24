@@ -1,8 +1,8 @@
 """One read-only operation per child process. Not launched by import/describe.
 
 Input/output are bounded JSON, never a shell command; SDK stdout is redirected to stderr.
-No pairing, DDI, developer-mode change or application launch. Versioned DVT may
-explicitly create its own no-root USB userspace tunnel; no external service adopted.
+Uses existing pairing only. A selected route may open a worker-owned userspace tunnel.
+No DDI mount, developer-mode change, application launch or external tunnel adoption.
 """
 import asyncio
 import contextlib
@@ -17,8 +17,47 @@ from .transport import TransportError
 from .capacity import capacity
 
 
+REMOTE_PAIRING = "RemotePairing"
+SELFTESTS = ("sdk_selftest", "remote_pairing_selftest")
+DISCOVER_PAIRED = "discover_remote_pairing"
+OBSERVE_SELECTED_USB = "observe_remote_pairing_usb"
+
+
+def _validate_route(request):
+    remote = request.get("connection_type") == REMOTE_PAIRING
+    if "remote_pairing_endpoint" in request and not remote:
+        raise TransportError("protocol_error", "RemotePairing endpoint requires explicit RemotePairing selection")
+    operation = request.get("operation")
+    if operation in (DISCOVER_PAIRED, OBSERVE_SELECTED_USB):
+        if "remote_pairing_endpoint" in request or request.get("app_id") is not None:
+            raise TransportError("protocol_error", "Endpoint discovery accepts no app or endpoint")
+        if operation == DISCOVER_PAIRED and (not remote or request.get("device_id") is not None):
+            raise TransportError("protocol_error", "Bonjour discovery requires RemotePairing and no device target")
+        if operation == OBSERVE_SELECTED_USB and request.get("connection_type", "USB") != "USB":
+            raise TransportError("protocol_error", "USB SRV observation must use the explicitly selected USB route")
+        return
+    if remote and operation not in ("prepare_device", "prepare_workspace", "apps", "remote_pairing_selftest"):
+        raise TransportError("protocol_error", "Operation is unavailable for explicit RemotePairing endpoints")
+    if operation == "remote_pairing_selftest" and not remote:
+        raise TransportError("protocol_error", "RemotePairing selftest requires explicit RemotePairing selection")
+
+
 async def dispatch(request, sdk):
-    if request.get("operation") in ("dvt_preflight", "dvt_sample"):
+    _validate_route(request)
+    operation = request.get("operation")
+    if operation == DISCOVER_PAIRED:
+        from .remote_pairing_discovery import discover_bonjour
+        data = await discover_bonjour()
+    elif operation == OBSERVE_SELECTED_USB:
+        from .remote_pairing_discovery import observe_selected_usb
+        data = await observe_selected_usb(sdk, request.get("device_id"))
+    elif request.get("connection_type") == REMOTE_PAIRING:
+        from .remote_pairing import prepare_remote_pairing
+        if operation not in ("prepare_device", "prepare_workspace", "apps") or request.get("app_id") is not None:
+            raise TransportError("protocol_error", "RemotePairing preparation accepts only a device target")
+        data = await prepare_remote_pairing(sdk, serial=request.get("device_id"),
+            endpoint=request.get("remote_pairing_endpoint"), with_apps=operation != "prepare_device")
+    elif request.get("operation") in ("dvt_preflight", "dvt_sample"):
         from .dvt_api import perform_dvt_operation
         data = await perform_dvt_operation(request, sdk)
     else:
@@ -86,26 +125,33 @@ def main():
         request = json.loads(raw)
         if not isinstance(request, dict):
             raise TransportError("protocol_error", "Worker request must be an object")
-        workspace = request.get("operation") == "prepare_workspace"
+        _validate_route(request)
+        operation = request.get("operation")
+        workspace = operation == "prepare_workspace" or (operation == "apps"
+            and request.get("connection_type") == REMOTE_PAIRING)
         from .sysmon_profiles import validate_profile
         validate_profile(request.get("sysmon_profile","minimal"),batch_size=request.get("batch_size",1),
                          native_cpu_probe=request.get("native_cpu_probe",False))
         ipc_limit = capacity(request.get("sysmon_profile","minimal")).ipc
         with contextlib.redirect_stdout(sys.stderr):
-            if request.get("operation") == "sdk_selftest":
-                if request.get("device_id") is not None or request.get("app_id") is not None:
-                    raise TransportError("protocol_error", "No-device selftest accepts no device/app target")
+            if operation in SELFTESTS:
+                if (request.get("device_id") is not None or request.get("app_id") is not None
+                        or "remote_pairing_endpoint" in request):
+                    raise TransportError("protocol_error", "No-device selftest accepts no device/app/endpoint target")
                 from .runtime_check import worker_selftest
-                result = worker_selftest()
-            elif request.get("operation") in ("dvt_preflight", "dvt_sample"):
+                result = worker_selftest(remote_pairing=operation == "remote_pairing_selftest")
+            elif operation in ("dvt_preflight", "dvt_sample"):
                 if not isinstance(request.get("cancel_path"), str) or not request["cancel_path"]:
                     raise TransportError("protocol_error", "Production DVT operations require bounded runner cancellation channel")
                 Path(request["cancel_path"] + ".phase").write_text("startup", encoding="ascii")
                 from .dvt_api import PmdDvtSDK
                 sdk = PmdDvtSDK()
+            elif request.get("connection_type") == REMOTE_PAIRING and operation != DISCOVER_PAIRED:
+                from .remote_pairing import RemotePairingPreparationSDK
+                sdk = RemotePairingPreparationSDK(identity_only=operation == "prepare_device")
             else:
                 sdk = PmdSDK()
-            if request.get("operation") != "sdk_selftest":
+            if operation not in SELFTESTS:
                 result = asyncio.run(dispatch_with_cancel(request, sdk))
     except Exception as exc:
         trace = traceback.format_exc(limit=12)

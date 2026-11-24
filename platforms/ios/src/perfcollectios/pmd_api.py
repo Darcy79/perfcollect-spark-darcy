@@ -156,6 +156,19 @@ async def _confirm_workspace_cellular(client, diagnostics, wifi):
             'observed_at': {'value': time.perf_counter_ns(), 'unit': 'ns', 'clock_domain': 'host.perf_counter'}}
 
 
+def validate_selected_lockdown(client, serial, connection_type):
+    if client.udid != serial:
+        raise TransportError("device_unavailable", "Connected identity differs from explicitly selected device")
+    if client.paired is not True:
+        raise TransportError("unauthorized", "Existing pairing is unavailable; pairing will not be initiated",
+            evidence={"gate":"existing_trust","paired":client.paired if type(client.paired) is bool else None,"pairing_attempted":False})
+    mux_device = getattr(getattr(client, "service", None), "mux_device", None)
+    if getattr(mux_device, "connection_type", None) != connection_type:
+        raise TransportError("device_unavailable", "Observed transport differs from explicitly selected USB/Network route")
+    if connection_type == "Network" and getattr(mux_device, "serial", None) != serial:
+        raise TransportError("device_unavailable", "Observed Network usbmux serial differs from explicitly selected device")
+
+
 async def perform_operation(request, sdk):
     """One SDK context per operation. All open resources close even on Lookup failure."""
     operation = request.get("operation")
@@ -192,14 +205,7 @@ async def perform_operation(request, sdk):
     client = service = None
     try:
         client = await sdk.connect(serial=serial, connection_type=connection_type, autopair=False, pair_timeout=0)
-        if client.udid != serial:
-            raise TransportError("device_unavailable", "Connected identity differs from explicitly selected device")
-        if client.paired is not True:
-            raise TransportError("unauthorized", "Existing pairing is unavailable; pairing will not be initiated",
-                evidence={"gate":"existing_trust","paired":client.paired if type(client.paired) is bool else None,"pairing_attempted":False})
-        mux_device = getattr(getattr(client, "service", None), "mux_device", None)
-        if getattr(mux_device, "connection_type", None) != connection_type:
-            raise TransportError("device_unavailable", "Observed transport differs from explicitly selected USB/Network route")
+        validate_selected_lockdown(client, serial, connection_type)
         connection_confirmed = time.perf_counter_ns()
         values = client.all_values
         if not isinstance(values, dict):

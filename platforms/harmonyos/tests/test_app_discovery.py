@@ -1,4 +1,5 @@
 from http.client import HTTPConnection
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -9,6 +10,7 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
 from perfcollectharmony.app_discovery import parse_running_apps,discover_apps,discover_devices
+from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.hdc import CommandResult,HdcClient,HdcError
 from perfcollectharmony.controller import CaptureController
 from perfcollectharmony.web import make_server
@@ -59,10 +61,64 @@ class AppDiscoveryTests(unittest.TestCase):
 
     def test_snapshot_only_uses_read_only_commands_at_device_boundary(self):
         commands=[]
+        paired = threading.Barrier(2)
         def runner(args,timeout):
-            commands.append((args,timeout));return CommandResult(tuple(args),0,'','')
-        HdcClient('hdc',runner).app_snapshot('DEVICE')
-        self.assertEqual([(('hdc','-t','DEVICE','shell','ps -ef'),20.0),(('hdc','-t','DEVICE','shell','aa dump -l'),20.0)],commands)
+            commands.append((args,timeout))
+            paired.wait(timeout=2)
+            return CommandResult(tuple(args), 0, args[-1], 'separate stderr')
+        client = HdcClient('hdc', runner)
+        with self.assertRaisesRegex(ValueError, 'explicit HDC connect key'):
+            client.app_snapshot('')
+        processes, abilities = client.app_snapshot('DEVICE')
+        expected = [('hdc','-t','DEVICE','shell',command) for command in ('ps -ef', 'aa dump -l')]
+        self.assertCountEqual(expected, [argv for argv, _ in commands])
+        self.assertTrue(all(0 < timeout <= 20 for _, timeout in commands))
+        self.assertEqual(expected, [result.argv for result in (processes, abilities)])
+        self.assertEqual(['ps -ef', 'aa dump -l'], [result.stdout for result in (processes, abilities)])
+
+    def test_sdk_preserves_independent_failure_and_other_receipt_on_usb_and_tcp(self):
+        base = CommandResult(('fixture',), 0, 'prefix', 'separate stderr')
+        failures = ((replace(base, returncode=7), 'unknown_failure'),
+                    (replace(base, timed_out=True, output_complete=False), 'timeout'),
+                    (replace(base, output_limited=True, output_complete=False), 'output_budget_exceeded'),
+                    (replace(base, output_complete=False), 'incomplete_transport'),
+                    (OSError('synthetic launch failure'), 'tool_unavailable'))
+        for transport, key in (('USB', 'USB-TEST'), ('TCP', '192.0.2.11:5555')):
+            for failed_name, failed_command in (('processes', 'ps -ef'), ('abilities', 'aa dump -l')):
+                for bad, code in failures:
+                    with self.subTest(transport=transport, field=failed_name, code=code):
+                        paired = threading.Barrier(2)
+                        calls = []
+
+                        def runner(argv, timeout):
+                            if argv[1:4] == ('list', 'targets', '-v'):
+                                return CommandResult(argv, 0, f'{key} {transport} Connected\nOTHER USB Connected', '')
+                            calls.append(argv)
+                            self.assertEqual(('-t', key, 'shell'), argv[1:4])
+                            paired.wait(timeout=2)
+                            if argv[-1] == failed_command:
+                                if isinstance(bad, Exception):
+                                    raise bad
+                                return replace(bad, argv=argv)
+                            text = PROCESSES if argv[-1] == 'ps -ef' else ABILITIES
+                            return CommandResult(argv, 0, text, 'valid stderr')
+
+                        result = HarmonyAdapter(HdcClient('unused', runner=runner)).apps(key)
+                        self.assertCountEqual(['ps -ef', 'aa dump -l'], [argv[-1] for argv in calls])
+                        if failed_name == 'processes':
+                            self.assertEqual(('failed', [], code),
+                                             (result['status'], result['apps'], result['failure']['code']))
+                            self.assertEqual(ABILITIES, result['evidence']['abilities']['stdout'])
+                        else:
+                            self.assertEqual(('complete', code), (result['status'], result['warning']['code']))
+                            self.assertTrue(all(app['foreground'] is None for app in result['apps']))
+                            self.assertEqual(PROCESSES, result['evidence']['processes']['stdout'])
+                        if isinstance(bad, CommandResult):
+                            rejected = result['evidence'][failed_name]
+                            for field in ('returncode', 'stdout', 'stderr', 'timed_out', 'output_limited', 'output_complete'):
+                                self.assertEqual(getattr(bad, field), rejected[field])
+                        else:
+                            self.assertNotIn(failed_name, result['evidence'])
 
     def test_devices_preserve_raw_evidence_and_unusable_states(self):
         result=discover_devices(client_for(targets='A USB Ready Phone hdc\nB USB Offline Phone hdc\nCOM1 UART Ready unknown hdc'))

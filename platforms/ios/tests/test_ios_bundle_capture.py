@@ -1,8 +1,10 @@
 """Exact bundle main selection on one formal owned SDK connection."""
 import asyncio
+from collections import Counter
 import copy
 import json
 from pathlib import Path
+import sys
 import tempfile
 import types
 import unittest
@@ -31,8 +33,24 @@ class BundleDvt(MultiDvt):
         self.mode=mode
         self.bundle_queries=0
         self.process_queries=0
+        self.frame_producers={}
+        self.network_pids=[]
+
+    async def frames_on(self,code):
+        self.frame_producers[code]=asyncio.current_task()
+        await super().frames_on(code)
+
+    async def reply(self,identifier,code):
+        # Model a producer which stops before acknowledging channel cancellation.
+        producer=self.frame_producers.pop(code,None)
+        if producer is not None:
+            producer.cancel()
+            await asyncio.gather(producer,return_exceptions=True)
+        await super().reply(identifier,code)
 
     async def dispatch(self,channel_code,method,args,expects_reply=True):
+        if method in ('startSamplingForPIDs:','sampleAttributes:forPIDs:','stopSamplingForPIDs:'):
+            self.network_pids.append(list(args[-1]))
         if method=='processIdentifierForBundleIdentifier:':
             self.bundle_queries+=1
         if method=='runningProcesses':
@@ -44,7 +62,10 @@ class BundleDvt(MultiDvt):
             row={'pid':3040,'name':'synthetic-main','path':'/synthetic/Main','uniqueID':999,'startAbsTime':100}
             if self.mode=='conflict':row['bundleIdentifier']='com.synthetic.other'
             if self.mode=='changed' and self.process_queries>1:row['uniqueID']=1000
-            self.rpc_reply(identifier,NSMutableArray([row]))
+            rows=[row]
+            if self.mode=='wechat_network':
+                rows.append({'pid':4255,'name':'arbitrary-helper','path':'/synthetic/Helper','uniqueID':888})
+            self.rpc_reply(identifier,NSMutableArray(rows))
             return identifier
         return await super().dispatch(channel_code,method,args,expects_reply)
 
@@ -71,12 +92,20 @@ class BundleTests(unittest.TestCase):
                 discover.assert_not_called()
         asyncio.run(run())
 
-    def scenario(self,mode='valid',*,hold_activity_for_ACK=False):
+    def scenario(self,mode='valid',*,hold_activity_for_ACK=False,transport_kind=None):
         async def run():
             with guarded_sdk() as (_,budget),tempfile.TemporaryDirectory() as temp:
                 dvt=BundleDvt(mode)
                 cfg={**configuration(Path(temp)/'capture'),**request()}
                 cfg.pop('pid')
+                if transport_kind is not None:
+                    cfg['transport']['kind']=transport_kind
+                    cfg.update(temperature_enabled=True,network_state_enabled=True,synthetic=False)
+                client=None
+                if mode=='wechat_network':
+                    cfg.update(app_id='com.tencent.xin',wechat_network_attribution_enabled=True,synthetic=False)
+                    client=types.SimpleNamespace(udid=cfg['transport']['serial'],paired=True,
+                        service=types.SimpleNamespace(mux_device=types.SimpleNamespace(connection_type='USB')))
                 cfg['continuous']['duration_s']=3
                 if hold_activity_for_ACK:
                     cfg['continuous'].update(schema_version=2,raw_retention_bytes=DEFAULT_RAW_RETENTION_BYTES,
@@ -120,7 +149,11 @@ class BundleTests(unittest.TestCase):
                                     sdk=types.SimpleNamespace(budget=budget),stop_event=stop,on_selected=selected)
                         else:
                             result=await prep.capture_bundle_frames_owned(dvt,cfg,emit=emit,
-                                sdk=types.SimpleNamespace(budget=budget),stop_event=stop,on_selected=selected)
+                                sdk=types.SimpleNamespace(budget=budget),stop_event=stop,on_selected=selected,
+                                diagnostics_lockdown=client)
+                    if mode=='wechat_network':
+                        self.assertTrue(dvt.network_pids)
+                        self.assertTrue(all(pids==[3040] for pids in dvt.network_pids))
                     self.assertEqual(len(selections),1)
                     self.assertEqual(selections[0]['selected_process']['pid'],3040)
                     timings=json.loads((Path(cfg['output'])/'selection-timing.json').read_bytes())
@@ -130,6 +163,42 @@ class BundleTests(unittest.TestCase):
                     await asyncio.gather(task,return_exceptions=True)
                     await dvt.close()
         return asyncio.run(run())
+
+    def test_wechat_binding_preserves_raw_association_without_merging_helper(self):
+        counts=Counter({(4255,3040):7,(3040,3040):2})
+        with patch('perfcollectios.wechat_network._scan',return_value=('observed',counts,{})) as scan:
+            result,points,bundles,processes,_,_=self.scenario(mode='wechat_network')
+        scan.assert_awaited_once()
+        self.assertEqual((bundles,processes),(1,2))
+        receipt=result['continuous']
+        attribution=receipt['wechat_network_attribution']
+        self.assertEqual(attribution['scope'],'wechat_main_process_only')
+        self.assertEqual(attribution['queried_pids'],[3040])
+        self.assertFalse(attribution['host_total_available'])
+        self.assertEqual(attribution['observed_members'][0]['pid'],4255)
+        self.assertEqual(attribution['observed_members'][0]['association'],'observed_pid_epid_for_same_instance')
+        self.assertFalse(attribution['observed_members'][0]['included_in_counters'])
+        self.assertEqual(receipt['delivery']['locally_confirmed_ACKs'],len(points))
+        network=[point['sample'] for point in points if point['source']=='network']
+        self.assertTrue(network)
+        for sample in network:
+            self.assertEqual(sample['payload']['network_attribution']['coverage'],'partial')
+            self.assertEqual([row['pid'] for row in sample['payload']['network_attribution']['members']],[3040])
+            self.assertEqual(sample['metrics']['network.process_rx_bytes']['statistic'],'cumulative_counter')
+        self.assertTrue(all('network_attribution' not in point['sample'].get('payload',{})
+                            for point in points if point['source']!='network'))
+        sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'collector'))
+        try:
+            from ios_continuous_points import PointAdmission
+            req=request()
+            req['continuous']['duration_s']=3
+            target={**network[0]['target'],'process_instance':None}
+            admission=PointAdmission(req,target)
+            for seq, point in enumerate(points):
+                self.assertTrue(admission.admit({'seq':seq,'point':point},
+                    lambda sample, refs: {'durable':True})['durable'])
+        finally:
+            sys.path.pop(0)
 
     def test_one_owned_discovery_no_preparation_and_all_four_sources(self):
         result,points,bundles,processes,configs,timing=self.scenario()
@@ -143,6 +212,34 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(set(timing['device_queries']),{'connect_wall_ns','bundle_pid_wall_ns','running_processes_wall_ns'})
         self.assertEqual(set(timing['host_discovery_phases']),{
             'host_verify_wall_ns','host_snapshot_archive_wall_ns','close_metadata_channels_wall_ns'})
+
+    def test_network_capture_reuses_owned_bundle_source_pipeline_and_skips_usb_auxiliaries(self):
+        with patch('perfcollectios.temperature_sidecar.supervise') as temperature, patch(
+                'perfcollectios.network_state_sidecar.capture') as network_state:
+            result,points,bundles,processes,_,_=self.scenario(transport_kind='network')
+        temperature.assert_not_called()
+        network_state.assert_not_called()
+        self.assertEqual((bundles,processes),(1,1))
+        self.assertEqual({point['source'] for point in points},{'app_frames','sysmon','graphics','network'})
+        receipt=result['continuous']
+        self.assertEqual(receipt['delivery']['locally_confirmed_ACKs'],len(points))
+        self.assertEqual(receipt['tail_integrity']['status'],'confirmed_drained')
+        self.assertEqual(receipt['temperature_source']['status'],'unsupported_transport')
+        self.assertEqual(receipt['network_state_source']['status'],'no_owned_paired_usb')
+
+    def test_remote_pairing_capture_reuses_owned_pipeline(self):
+        with patch('perfcollectios.temperature_sidecar.supervise') as temperature, patch(
+                'perfcollectios.network_state_sidecar.capture') as network_state:
+            result,points,bundles,processes,_,_=self.scenario(transport_kind='remote_pairing')
+        temperature.assert_not_called()
+        network_state.assert_not_called()
+        self.assertEqual((bundles,processes),(1,1))
+        self.assertEqual({point['source'] for point in points},{'app_frames','sysmon','graphics','network'})
+        receipt=result['continuous']
+        self.assertEqual(receipt['delivery']['locally_confirmed_ACKs'],len(points))
+        self.assertEqual(receipt['tail_integrity']['status'],'confirmed_drained')
+        self.assertEqual(receipt['temperature_source']['status'],'unsupported_transport')
+        self.assertEqual(receipt['network_state_source']['status'],'no_owned_paired_usb')
 
     def test_first_bound_sysmon_point_does_not_wait_for_activity(self):
         result,points,bundles,processes,_,selection=self.scenario(hold_activity_for_ACK=True)

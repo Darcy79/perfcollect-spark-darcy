@@ -131,7 +131,7 @@ def verify_sdk_contract():
     return {'sdk_version': SDK_VERSION, 'sdk_imported': False, 'device_commands': False, 'source_checks': checked}
 
 
-def validate_capture(config):
+def validate_capture(config, *, owned=False):
     required = ('execute', 'allow_all_process', 'review', 'app_id', 'pid', 'output', 'transport')
     if any(key not in config for key in required) or config['execute'] is not True or config['allow_all_process'] is not True:
         raise ValueError('capture requires explicit execution and all-process authorization')
@@ -142,11 +142,12 @@ def validate_capture(config):
     if type(config['pid']) is not int or not 1 <= config['pid'] <= 2**31 - 1:
         raise ValueError('pid must be a positive int32')
     transport = config['transport']
-    if type(transport) is not dict or transport.get('kind') not in ('usb', 'rsd'):
-        raise ValueError('one explicit USB or RSD transport is required')
-    if transport['kind'] == 'usb':
-        if type(transport.get('serial')) is not str or not transport['serial']:
-            raise ValueError('USB requires an explicit serial; first-device selection is forbidden')
+    allowed = ('usb', 'rsd', 'network', 'remote_pairing') if owned else ('usb', 'rsd')
+    if type(transport) is not dict or transport.get('kind') not in allowed:
+        raise ValueError('one explicit transport supported by this capture entry is required')
+    if transport['kind'] in ('usb', 'network', 'remote_pairing'):
+        if type(transport.get('serial')) is not str or not transport['serial'].strip():
+            raise ValueError('Selected transport requires an explicit device serial')
     elif (type(transport.get('host')) is not str or not transport['host']
           or type(transport.get('port')) is not int or not 1 <= transport['port'] <= 65535):
         raise ValueError('RSD requires an explicit host and port; no tunnel is created')

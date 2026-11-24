@@ -50,6 +50,13 @@ class LiveProjectionTests(unittest.TestCase):
         point={'metrics':{'cpu.process_percent_of_device_capacity':{
             'cpu_count':6,'cpu_count_source':'pymobiledevice3.sysmontap.CPUCount'}}}
         self.assertEqual(device_cpu_observation(device,[point])['cpu_count'],6)
+        from platform_export import ChartMetricPacker
+        packer = ChartMetricPacker()
+        unknown = {'sample_id': 'first', 'metrics': {}}
+        points = [unknown, dict(point, sample_id='second')]
+        packed = [packer.pack(item) for item in points]
+        self.assertEqual(device_cpu_observation(device, points),
+                         device_cpu_observation(device, packed, chart_templates=packer.templates))
         self.assertNotIn('cpu_count',device)
         point['metrics']['cpu.process_percent_of_device_capacity']['cpu_count']=True
         self.assertNotIn('cpu_count',device_cpu_observation(device,[point]))

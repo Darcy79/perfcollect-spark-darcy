@@ -320,6 +320,14 @@ class CoreProfileDvt(MultiDvt):
         self.coreprofile_startup = []
         self.seen_taps = 0
         self.residual_channel = None
+        self.release_sysmon = asyncio.Event()
+        self.manual_ready = asyncio.Event()
+        self.first_sysmon_acked = asyncio.Event()
+
+    async def memory_on(self, code):
+        if self.scenario in ('early_wireless', 'early_cancel'):
+            await self.release_sysmon.wait()
+        await super().memory_on(code)
 
     async def dispatch(self, channel_code, method, args, expects_reply=True):
         if method in ('machTimeInfo', '_channelCanceled:'):
@@ -376,6 +384,12 @@ class CoreProfileDvt(MultiDvt):
             extra = record(TRACE_LOST_EVENTS, ticks[-1] + MS)
             raw += extra
         self.wire(code, raw[4096 + 17:], data=True)
+        if self.scenario == 'early_wireless':
+            await self.manual_ready.wait()
+            await self.first_sysmon_acked.wait()
+            if code in self.dtx._channels:
+                self.wire(code, b''.join(record(EVENT, ticks[-1] + index * 20 * MS)
+                                         for index in range(1, 60)), data=True)
         if self.scenario == 'sustained' or (self.scenario == 'recover' and tap_number == 1):
             await asyncio.sleep(.20)
             for index in range(1, 180):
@@ -392,7 +406,7 @@ class CoreProfileDvt(MultiDvt):
 
 class OwnedCaptureTests(unittest.TestCase):
     def run_case(self, scenario, *, compact=True, app_id='com.tencent.xin', doc=False, duration=1, manual=False,
-                 on_emit=None):
+                 on_emit=None, transport_kind='usb'):
         async def run():
             with guarded_sdk() as (_, budget), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / 'capture'
@@ -421,6 +435,7 @@ class OwnedCaptureTests(unittest.TestCase):
                     stop = asyncio.Event()
                     def on_ready(event):
                         ready.append(event)
+                        dvt.manual_ready.set()
                         nonlocal safety_stop
                         safety_stop = loop.call_later(12 if overload else .8, stop.set)
                         return True
@@ -429,8 +444,18 @@ class OwnedCaptureTests(unittest.TestCase):
                     policy['sources'][name]['interval_ms'] = 200
                 config = {**configuration(root), **params, 'app_id': app_id,
                           'coreprofile_graphics_enabled': True, 'synthetic': not doc}
+                config['transport']['kind'] = transport_kind
+                target_checks = []
+                async def validate():
+                    self.assertFalse(dvt.requests)
+                    target_checks.append(True)
+                    return await binding()
+
                 def emit(point):
                     nonlocal gap_stamp, gap_count, recovered_window
+                    if scenario == 'early_wireless' and point['source'] == 'app_frames':
+                        self.assertTrue(dvt.release_sysmon.is_set())
+                        self.assertTrue(any(row['source']=='sysmon' for row in points))
                     points.append(point)
                     if on_emit is not None:on_emit(point)
                     if overload and manual:
@@ -453,18 +478,35 @@ class OwnedCaptureTests(unittest.TestCase):
                 def slow_projection(projector, entry):
                     if overload and entry['kind']=='data' and len(entry['_payload']) < 100:
                         time.sleep(.018)
-                    return original_process(projector, entry)
+                    result = original_process(projector, entry)
+                    if (scenario == 'early_wireless' and
+                            projector.windows.counts['windows'] and
+                            projector.counts['unpublished_before_sysmon_ack']):
+                        loop.call_soon_threadsafe(dvt.release_sysmon.set)
+                    return result
 
                 original_process = CoreProfileProjector.process
+                from perfcollectios.continuous_storage import DeliveryArchive
+                original_deliver = DeliveryArchive.deliver_next
+                def record_durable_sysmon(delivery):
+                    delivered = original_deliver(delivery)
+                    if scenario == 'early_wireless' and delivered and delivered['point']['source']=='sysmon':
+                        loop.call_soon_threadsafe(dvt.first_sysmon_acked.set)
+                    return delivered
+
                 try:
-                    with patch.object(CoreProfileProjector, 'process', slow_projection), patch('perfcollectios.continuous_projection.ContinuousDecoder',
+                    with patch.object(DeliveryArchive, 'deliver_next', record_durable_sysmon), patch.object(
+                            CoreProfileProjector, 'process', slow_projection), patch('perfcollectios.continuous_projection.ContinuousDecoder',
                                side_effect=AssertionError('Activity decoder was opened')):
                         receipt = await run_continuous_metrics_owned(
                             dvt, SimpleNamespace(budget=budget), config,
-                            emit=emit, validate_target=binding, **stop_options,
+                            emit=emit, validate_target=validate if scenario == 'early_wireless' else binding,
+                            **stop_options,
                         )
                     self.assertEqual(receipt['delivery']['locally_confirmed_ACKs'], len(points))
                     self.assertIsNone(receipt['error'], receipt.get('error'))
+                    if scenario == 'early_wireless':
+                        self.assertEqual(target_checks, [True])
                     self.assertIn('sysmon', {point['source'] for point in points})
                     self.assertNotIn('native_activity', receipt)
                     if manual:
@@ -485,7 +527,10 @@ class OwnedCaptureTests(unittest.TestCase):
                     for point in points:
                         sample = point['sample']
                         if point['source'] != 'app_frames' or sample['native_window'] is None:
-                            self.assertNotIn('payload', sample)
+                            if point['source']=='network' and app_id=='com.tencent.xin':
+                                self.assertEqual(set(sample['payload']), {'network_attribution'})
+                            else:
+                                self.assertNotIn('payload', sample)
                             continue
                         ref = point['evidence_refs']['derived'][0]
                         path = root / 'segments' / 'app_frames' / f"{ref['segment_id']:06d}" / ref['file']
@@ -518,6 +563,102 @@ class OwnedCaptureTests(unittest.TestCase):
                     if safety_stop is not None:safety_stop.cancel()
                     await dvt.close()
         return asyncio.run(run())
+
+    def test_remote_pairing_starts_coreprofile_while_sysmon_target_is_pending(self):
+        receipt, points, configs = self.run_case('early_wireless', manual=True, app_id='com.example.game',
+                                                 transport_kind='remote_pairing')
+        timing = receipt['startup_timing']
+        ready = timing['source_ready_host_perf_ns']
+        began = timing['source_start_began_host_perf_ns']
+        ordered = [timing['initial_liveness_verified_host_perf_ns'], ready['sysmon'],
+                   began['app_frames'], ready['app_frames'], timing['sysmon_target_seen_host_perf_ns'],
+                   began['graphics'], ready['graphics'], began['network'], ready['network'],
+                   timing['manual_ready_host_perf_ns']]
+        self.assertEqual(ordered, sorted(ordered))
+        self.assertGreater(timing['sysmon_target_seen_host_perf_ns'], ready['app_frames'])
+        self.assertEqual(len(configs), 1)
+        self.assertGreater(receipt['coreprofile_graphics']['message_counts'][
+            'unpublished_before_sysmon_ack'], 0)
+        self.assertTrue(any(point['sample']['native_window'] is not None for point in points))
+        self.assertEqual(receipt['tail_integrity']['status'], 'confirmed_drained')
+
+    def test_remote_pairing_early_coreprofile_failure_keeps_required_sources_ready(self):
+        receipt, _, configs = self.run_case('bad_timebase', manual=True, app_id='com.example.game',
+                                            transport_kind='remote_pairing')
+        self.assertFalse(configs)
+        self.assertEqual(receipt['coreprofile_graphics']['reason'], 'invalid_native_mach_timebase')
+        self.assertIn('manual_ready_host_perf_ns', receipt['startup_timing'])
+        self.assertGreater(receipt['sources']['sysmon']['source_observations'], 0)
+
+    def test_remote_pairing_stop_and_parent_cancel_release_early_start_resources(self):
+        async def run(parent_cancel):
+            claimed = asyncio.Event()
+            stop = asyncio.Event()
+            ready = []
+            points = []
+            reservation = []
+            cancelled = []
+
+            class Dvt(CoreProfileDvt):
+                async def dispatch(self, channel_code, method, args, expects_reply=True):
+                    if (parent_cancel and method == '_requestChannelWithCode:identifier:'
+                            and args[1].endswith('coreprofilesessiontap')):
+                        reservation.append(int(args[0]))
+                        claimed.set()
+                        await asyncio.Future()
+                    if method == '_channelCanceled:':
+                        cancelled.append(int(args[0]))
+                    return await super().dispatch(channel_code, method, args, expects_reply)
+
+            async def start(source):
+                await actual_start(source)
+                if not parent_cancel:
+                    claimed.set()
+
+            actual_start = CoreProfileSource.start
+            with guarded_sdk() as (_, budget), tempfile.TemporaryDirectory() as directory:
+                dvt = Dvt('early_cancel')
+                root = Path(directory) / 'capture'
+                params = request()
+                policy = params['continuous']
+                policy.update(duration_s=None, end_condition=MANUAL_END_CONDITION, progress_timeout_s=4,
+                              schema_version=2, raw_retention_bytes=4 * 1024**2,
+                              delivery_encoding=PROJECTION_REF_ENCODING, frame_source=COREPROFILE_FRAME_SOURCE)
+                policy['sources']['app_frames']['required'] = False
+                config = {**configuration(root), **params, 'app_id': 'com.example.game',
+                          'coreprofile_graphics_enabled': True}
+                config['transport']['kind'] = 'remote_pairing'
+                with patch.object(CoreProfileSource, 'start', start):
+                    task = asyncio.create_task(run_continuous_metrics_owned(
+                        dvt, SimpleNamespace(budget=budget), config, emit=lambda point: points.append(point) or True,
+                        validate_target=binding, stop_event=stop, on_ready=lambda event: ready.append(event) or True))
+                    try:
+                        await asyncio.wait_for(claimed.wait(), 4)
+                        if parent_cancel:
+                            task.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await asyncio.wait_for(task, 8)
+                            self.assertEqual(len(reservation), 1)
+                            self.assertNotIn(reservation[0], dvt.dtx._channels)
+                            self.assertIn(reservation[0], cancelled)
+                        else:
+                            stop.set()
+                            receipt = await asyncio.wait_for(task, 8)
+                            self.assertEqual(receipt['stop_reason'], 'user_requested')
+                            self.assertIsNone(receipt['error'])
+                            self.assertEqual(receipt['tail_integrity']['status'], 'confirmed_drained')
+                        self.assertFalse(ready)
+                        self.assertFalse(points)
+                        self.assertFalse(any(channel.identifier.endswith('coreprofilesessiontap')
+                                             for channel in dvt.dtx._channels.values()))
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        await dvt.close()
+        for parent_cancel in (False, True):
+            with self.subTest(parent_cancel=parent_cancel):
+                asyncio.run(run(parent_cancel))
 
     def test_one_owned_channel_projects_and_acks_in_both_archive_versions(self):
         for compact, app_id in ((True, 'com.tencent.xin'), (False, 'com.example.game')):

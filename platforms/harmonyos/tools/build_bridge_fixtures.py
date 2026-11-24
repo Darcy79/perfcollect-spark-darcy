@@ -22,6 +22,18 @@ from build_contract_fixtures import encode, synthetic_raw
 SCENARIOS = {'online': None, 'unauthorized': 'device_unauthorized',
     'offline': 'device_unavailable', 'tool_missing': 'tool_missing',
     'target_disappeared': 'target_disappeared', 'budget': 'output_budget_exceeded', 'timeout': 'timeout'}
+PREPARATION_BUDGETS = {
+    'preflight': {'param get const.product.model': 10, 'param get const.ohos.fullname': 10, 'cat /proc/meminfo': 2},
+    'apps': {'ps -ef': 20, 'aa dump -l': 20},
+}
+
+
+def stable_preparation_order(rows, phase, command):
+    """Synthetic preparation steps have a stable order independent of thread scheduling."""
+    order = tuple(PREPARATION_BUDGETS[phase])
+    matching = (row for row in rows if command(row) in order)
+    ordered = iter(sorted(matching, key=lambda row: order.index(command(row))))
+    return [next(ordered) if command(row) in order else row for row in rows]
 
 
 def fake_runner(scenario, commands=None):
@@ -85,7 +97,9 @@ def bridge_fixture_files():
         events = []
         discovery = adapter.discover()
         preflight = adapter.preflight('PHONE', include_metadata=True)
+        commands[:] = stable_preparation_order(commands, 'preflight', lambda row: row[-1])
         apps = adapter.apps('PHONE')
+        commands[:] = stable_preparation_order(commands, 'apps', lambda row: row[-1])
         result = adapter.collect(CaptureRequest('bridge-' + scenario, 'PHONE', 'com.example.app',
             duration_s=0, chunk_rounds=2, max_batches=1), events.append)
         for event in events:

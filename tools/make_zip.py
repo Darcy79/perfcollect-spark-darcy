@@ -58,7 +58,7 @@ LAUNCHER_PINS = os.path.join(ROOT, "tools", "desktop_launcher", "artifact-pins.j
 
 # 排除规则
 EXCLUDE_DIRS = {
-    "docs-local", ".venv-ios", ".uv-cache", "probe-output", "work-pycache",
+    "docs-local", ".venv-ios", ".venv-ios-wireless", ".uv-cache", "probe-output", "work-pycache",
     "__pycache__", "output", ".git", ".github", "share", "build", "dist",
     "packaging", "staging", "installer_output", ".venv", "venv", ".idea",
 }

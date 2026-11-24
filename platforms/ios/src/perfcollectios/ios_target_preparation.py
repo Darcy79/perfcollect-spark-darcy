@@ -13,6 +13,14 @@ def discovery_instance(row):
     return {k:row[k] for k in ('uniqueID','startAbsTime','startDate') if row.get(k) is not None}
 
 
+def discovery_identity_key(row):
+    from .app_sync_diagnostic import encode_sdk
+    from .fps_candidates import decode_snapshot
+
+    value = discovery_instance(row)
+    return digest(decode_snapshot(encode_sdk(value))) if value else None
+
+
 def validate_selection(selection,fresh_catalog,*,now_ns=None):
     now_ns=time.monotonic_ns() if now_ns is None else now_ns
     if selection.get('schema')!='ios-selected-process-v1' or selection.get('preparation_finished') is not True:
@@ -62,7 +70,7 @@ async def capture_bundle_frames_owned(dvt,config,*,emit,sdk,stop_event=None,
     app_id=config.get('app_id')
     if type(app_id) is not str or not app_id or len(app_id)>255 or any(c.isspace() for c in app_id):
         raise ValueError('Exact bundle identifier required')
-    activity.validate_capture({**config,'pid':1 if config.get('pid') is None else config['pid']})
+    activity.validate_capture({**config,'pid':1 if config.get('pid') is None else config['pid']}, owned=True)
     from .continuous_contract import MANUAL_END_CONDITION,PROFILE,validate_request
     if config.get('profile')!=PROFILE:
         raise ValueError('Bundle main capture requires the continuous profile')
@@ -78,7 +86,11 @@ async def capture_bundle_frames_owned(dvt,config,*,emit,sdk,stop_event=None,
     network_state_enabled = config.get('network_state_enabled', False)
     if type(network_state_enabled) is not bool:
         raise ValueError('network_state_enabled must be boolean')
-    if network_state_enabled:
+    defer_network_confirmation = False
+    if app_id == 'com.tencent.xin' and config['transport']['kind'] == 'usb':
+        from .wechat_network import requested as wechat_network_requested
+        defer_network_confirmation = wechat_network_requested(config)
+    if network_state_enabled and not defer_network_confirmation:
         from .network_state_sidecar import DIRECTORY, SessionConfirmation
         client = diagnostics_lockdown if diagnostics_lockdown is not None else getattr(dvt, 'lockdown', None)
         confirmation = SessionConfirmation(config, client, getattr(sdk, 'diagnostics', None), output=root/DIRECTORY)
@@ -129,7 +141,26 @@ async def _capture_preparing_target(dvt, config, root, app_id, call_started, *, 
                         and config.get('wechat_host_queue_sample_enabled') is True
                         and config.get('coreprofile_graphics_enabled') is not True else None))
     try:
+        attribution = None
+        network_state_enabled = config.get('network_state_enabled',False)
+        if app_id == 'com.tencent.xin':
+            from .wechat_network import prepare
+
+            async def refresh_instances():
+                rows = await validator.snapshot()
+                validator.initial_rows = rows
+                return rows
+
+            startup_s = config['continuous']['startup_timeout_s']
+            remaining = startup_s - (time.perf_counter_ns() - call_started) / 1e9
+            client = diagnostics_lockdown if diagnostics_lockdown is not None else getattr(dvt, 'lockdown', None)
+            attribution = await prepare(config, checked['pid'], client=client, stop_event=stop_event,
+                before=fresh.raw, snapshot=refresh_instances, instance_key=discovery_identity_key,
+                accepted=on_selected is not None, startup_remaining=remaining)
+            if attribution['status'] == 'probe_close_unconfirmed':
+                network_state_enabled = False
         result=await run_continuous_metrics_owned(dvt,sdk,{**config,'pid':checked['pid'],'output':str(root/'continuous'),
+            'network_state_enabled':network_state_enabled,'_wechat_network_attribution':attribution,
             '_startup_started_host_perf_ns':call_started,'_target_accepted_host_perf_ns':target_accepted},
             emit=emit,validate_target=validator,stop_event=stop_event,on_ready=on_ready,
             diagnostics_lockdown=diagnostics_lockdown, network_confirmation=confirmation)
@@ -171,37 +202,35 @@ class OwnedSelectionValidator:
         channel._unwrap_reply=unwrap
         self.reply_hook=(channel,original)
 
+    async def snapshot(self):
+        await self.info.connect()
+        self._offload_reply_decode()
+        return await self.info.service.running_processes()
+
     async def __call__(self):
         from .app_sync_diagnostic import encode_sdk
-        from .fps_candidates import decode_snapshot
         if not self.started and not self.selection['prepared_monotonic_ns']<=time.monotonic_ns()<self.selection['expires_monotonic_ns']:
             raise ValueError('Selection expired before capture start')
         started=time.perf_counter_ns()
         rows=self.initial_rows;self.initial_rows=None
         reused=rows is not None
         if not reused:
-            await self.info.connect()
-            self._offload_reply_decode()
-            rows=await self.info.service.running_processes()
+            rows=await self.snapshot()
         if len(self.query_timings)<64:self.query_timings.append({
             'wall_ns':time.perf_counter_ns()-started,'reused_owned_selection_snapshot':reused})
         if not isinstance(rows,list) or len(rows)>4096:raise ValueError('Invalid process liveness snapshot')
         hits=[r for r in rows if type(r) is dict and r.get('pid')==self.selection['pid']]
         if len(hits)!=1:raise ValueError('Selected PID missing/ambiguous')
         row=hits[0];fields=process_fields(row)
-        identity=decode_snapshot(encode_sdk(discovery_instance(row)))
-        key=digest(identity) if identity else None
+        key=discovery_identity_key(row)
         if fields['name']!=self.selection['name'] or fields['path']!=self.selection['path'] or (self.selection.get('discovery_identity_hash') and key!=self.selection['discovery_identity_hash']):
             raise ValueError('Selected process instance changed')
         self.started=True
-        result={'pid':self.selection['pid'],'instance_key':key,'instance_status':'observed_fields' if identity else 'unknown',
+        result={'pid':self.selection['pid'],'instance_key':key,'instance_status':'observed_fields' if key else 'unknown',
                 'source':'DeviceInfo.runningProcesses','snapshot_only':True,'native_selected_row':encode_sdk(row)}
         if self.queue_host_pid is not None:
             from .wechat_queue_reference import roles_from_snapshot
-            def instance_digest(process):
-                instance=discovery_instance(process)
-                return digest(decode_snapshot(encode_sdk(instance))) if instance else None
-            result['wechat_queue_roles']=roles_from_snapshot(rows,instance_digest,host_pid=self.queue_host_pid)
+            result['wechat_queue_roles']=roles_from_snapshot(rows,discovery_identity_key,host_pid=self.queue_host_pid)
         return result
 
     async def close(self):

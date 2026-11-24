@@ -34,10 +34,7 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
-import webbrowser
 import zipfile
 from collections import OrderedDict
 from datetime import datetime
@@ -139,6 +136,10 @@ class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
 
 def open_browser_when_ready(port, path="/", timeout=5.0, opener=None):
     """后台等待本地 HTTP 服务实际响应后，再打开对应页面。"""
+    import urllib.error
+    import urllib.request
+    import webbrowser
+
     page_url = f"http://127.0.0.1:{port}{path}"
     health_url = f"http://127.0.0.1:{port}/api/status"
     opener = opener or webbrowser.open
@@ -234,6 +235,8 @@ class WebServer:
         self._seq = 0               # 采样序号：SSE 用它作增量游标（替代 count）
         self._series_epoch = uuid.uuid4().hex
         self._series_revision = 0
+        self._series_generation = 0
+        self._series_window = None
         self.status = {"running": False, "device": "", "pid": None,
                        "run_id": "", "report_name": "", "started_at": None,
                        "target": None, "process_pattern": "",
@@ -340,12 +343,15 @@ class WebServer:
             if len(self.latest) > RING_SIZE:
                 self.latest = self.latest[-RING_SIZE:]
 
-    def set_status(self, **kw):
+    def set_status(self, *, _series_window=None, **kw):
         with self._lock:
-            if 'platform_series' in kw or any(
-                    key in kw and kw[key] != self.status.get(key)
-                    for key in ('platform', 'capture_format', 'run_id', 'report_name')):
+            identity_changed = any(key in kw and kw[key] != self.status.get(key)
+                                   for key in ('platform', 'capture_format', 'run_id', 'report_name'))
+            if identity_changed or 'platform_series' in kw:
                 self._series_revision += 1
+                if identity_changed or _series_window is None:
+                    self._series_generation = self._series_revision
+                self._series_window = _series_window
             self.status.update(kw)
 
     def set_pending_target(self, package, process_pattern=""):
@@ -438,6 +444,7 @@ class WebServer:
                 return False, '正在读取候选CPU/内存，请等待完成。'
             if self.preparation:
                 self.status["phase"] = "starting"
+                self.status.pop("start_validation_error", None)
             self._start_req = {**selected, "ts": time.time()}
             if capture_profile is not None:
                 self._start_req['capture_profile'] = capture_profile
@@ -621,13 +628,18 @@ class WebServer:
                     metric = query.get('live_metric')
                     with server._lock:
                         status = dict(server.status)
-                        if ('series_cursor' in query and metric is None and status.get('report_name')
+                        if (metric is None and status.get('report_name')
                                 and status.get('capture_format') == 'perfcollect-platform-v1'
                                 and isinstance(status.get('platform_series'), list)):
-                            cursor = f'{server._series_epoch}.{server._series_revision}'
-                            status['platform_series_cursor'] = cursor
-                            if query['series_cursor'] == [cursor]:
+                            if 'series_since' in query and server._series_window is not None:
                                 del status['platform_series']
+                                status.update(server._series_window.response(
+                                    server._series_generation, query['series_since'][0]))
+                            elif 'series_cursor' in query:
+                                cursor = f'{server._series_epoch}.{server._series_revision}'
+                                status['platform_series_cursor'] = cursor
+                                if query['series_cursor'] == [cursor]:
+                                    del status['platform_series']
                     if metric is not None:
                         key = metric[0]
                         # Registered cross-platform cards now exceed 16 keys.
@@ -1374,17 +1386,33 @@ class WebServer:
                             with open(fp, 'rb') as stream:
                                 first = stream.readline(8 * 1024 * 1024 + 2)
                             meta = json.loads(first)
-                            if meta.get('platform') == 'harmonyos' and meta.get('format') == 'perfcollect-platform-v1':
+                            from builtin_platforms import legacy_chart_is_self_contained
+                            if legacy_chart_is_self_contained(meta):
+                                return self._load_cached_rows(name, fp, st)
+                            if meta.get('platform') in ('ios', 'harmonyos') and meta.get('format') == 'perfcollect-platform-v1':
                                 key = report_key(fp)
                                 cached = lookup(key)
                                 if cached is not None:
                                     return cached
+                                if meta['platform'] == 'harmonyos':
+                                    import hashlib
+                                    from platform_capture import read_events
+                                    from platform_export import harmony_history_body
+                                    from history_chart_cache import publish_body
+                                    digest = hashlib.sha256()
+                                    body, complete = harmony_history_body(read_events(fp, digest=digest))
+                                    if digest.digest() == key:
+                                        return publish_body(key, body, complete)
+                                    return read_report_rows(fp, verify_evidence=False, chart_view=chart_view)
                         rows = read_report_rows(fp, verify_evidence=False, chart_view=chart_view)
                         if key is not None and report_key(fp) == key:
                             return publish(key, rows)
                         return rows
                     except Exception as error:
                         return {"error": str(error)}
+                return self._load_cached_rows(name, fp, st)
+
+            def _load_cached_rows(self, name, fp, st):
                 # 按 (mtime_ns, size) 缓存解析结果（2026-08-21）：历史 jsonl 不可变，
                 # 反复点开同一报告不再全文读 + JSON 解析（1MB jsonl ~50ms → 0）。
                 # 缓存读写在 _report_lock 内（2026-08-24）：ThreadingHTTPServer 并发时

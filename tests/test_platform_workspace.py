@@ -23,6 +23,23 @@ def until(predicate):
 
 
 class PlatformWorkspaceTests(unittest.TestCase):
+    def test_preflight_timeout_keeps_target_page_until_user_starts_again(self):
+        self.backend.revalidate_connection = Mock(side_effect=[TimeoutError('设备复核超时'), None])
+        attempts = 0
+        def take_request():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                self.assertEqual(self.web.status['phase'], 'waiting')
+                self.assertIn('设备复核超时', self.web.status['start_validation_error'])
+                self.assertFalse(list(Path(self.temp.name).rglob('*.jsonl')))
+                return None
+            return {'name': PACKAGE}
+        self.web.take_start_request = take_request
+        run_platform_capture(self.web, 'FAKE-HARMONY', self.backend,
+                             platform='harmonyos', policy=HARMONY_CAPTURE_POLICY)
+        self.assertEqual(self.backend.revalidate_connection.call_count, 2)
+
     def test_warmup_owner_is_closed_after_capture_or_preparation_failure(self):
         self.backend.warmup=Mock()
         self.backend.close_warmup=Mock()

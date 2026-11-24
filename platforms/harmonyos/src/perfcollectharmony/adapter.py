@@ -13,7 +13,7 @@ from .frame_jank import frame_interval_fields
 from .metrics import SCALAR_FIELDS
 from .provenance import CONTRACT_VERSION, METRIC_CONTRACT, TIMING_CONTRACT
 from .failures import FAILURE_CODES, classify_failure, stop_state
-from .hdc import HdcClient, HdcError, HdcTarget
+from .hdc import HdcClient, HdcError, HdcTarget, app_snapshot_results
 from .app_discovery import parse_running_apps
 from .observability import CURRENT_OBSERVATION, ObservedStop
 from .device_info import OPTIONAL_METADATA_FIELDS, network_state_from_netsys, resolve_metadata, target_metadata
@@ -172,28 +172,25 @@ class HarmonyAdapter:
             return finish({**ready, 'apps': []})
         evidence = dict(ready['evidence'])
         try:
-            for name, command in (('processes', 'ps -ef'), ('abilities', 'aa dump -l')):
-                if stop_event is not None and stop_event.is_set():
-                    return finish({'status': 'cancelled', 'apps': [], 'evidence': evidence, 'stop': stop_state(stop_event)})
-                try:
-                    result = self.client.shell(connect_key, command, timeout_s=20)
-                except (OSError, HdcError) as exc:
-                    if name == 'processes':
-                        raise
-                    # Ability state is optional; retain the process list already read.
-                    abilities = ''
-                    warning = {**classify_failure(exception=exc),
-                               'stage': 'abilities', 'evidence_unavailable_reason': 'command_did_not_return_a_result'}
-                    continue
-                evidence[name] = asdict(result)
-                if name == 'processes' and not result.ok:
-                    return finish({'status': 'failed', 'apps': [], 'failure': classify_failure(result=result), 'evidence': evidence})
-                if name == 'processes':
-                    processes = result.stdout
-                else:
-                    abilities = result.stdout if result.ok else ''
-                    warning = None if result.ok else classify_failure(result=result)
-            apps = parse_running_apps(processes, abilities)
+            snapshot = app_snapshot_results(self.client, connect_key, stop_event)
+            evidence.update({name: asdict(receipt) for name, receipt in snapshot.items()
+                             if not isinstance(receipt, Exception)})
+            if stop_event is not None and stop_event.is_set():
+                return finish({'status': 'cancelled', 'apps': [], 'evidence': evidence, 'stop': stop_state(stop_event)})
+            processes, abilities = snapshot['processes'], snapshot['abilities']
+            if isinstance(processes, Exception):
+                raise processes
+            if not processes.ok:
+                return finish({'status': 'failed', 'apps': [], 'failure': classify_failure(result=processes),
+                               'evidence': evidence})
+            if isinstance(abilities, Exception):
+                warning = {**classify_failure(exception=abilities), 'stage': 'abilities',
+                           'evidence_unavailable_reason': 'command_did_not_return_a_result'}
+                ability_text = ''
+            else:
+                warning = None if abilities.ok else classify_failure(result=abilities)
+                ability_text = abilities.stdout if abilities.ok else ''
+            apps = parse_running_apps(processes.stdout, ability_text)
             labels = None; digest = None; reason = 'label_query_not_requested'; cache_status = 'disabled'
             if include_labels:
                 cached = label_cache.get(connection_scope, connect_key, language_scope, user_scope) if label_cache else None

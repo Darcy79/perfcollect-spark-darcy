@@ -759,9 +759,65 @@ const actionChecks = [];
   eq(report.includes('未知系统'), false, '元数据缺失不作为第四种系统展示');
 }
 
+// Live status uses arrival order for eviction and source time for presentation.
+{
+  const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+  const merge = new Function(html.slice(html.indexOf('  function mergeLiveSeries('),
+    html.indexOf('  function refreshStatus()')) + ';return mergeLiveSeries;')();
+  const clocks = {frames:{}, network:{}};
+  const state = (cursor, base, rows) => ({platform:'ios', run_id:'a', report_name:'a', platform_display_limit:3,
+    platform_source_clocks:clocks, platform_series_cursor:cursor, platform_series_base:base,
+    platform_series_arrivals:rows.map(([time,v])=>({time, values:{fps:v}}))});
+  const initial = state('a.2', null, [[20,60],[10,null]]);
+  eq(merge({},initial),true,'首屏恢复到达顺序窗口');
+  const next = state('a.4','a.2',[[10,0],[5,90]]);
+  eq(merge(initial,next),true,'同一基线追加');
+  eq(JSON.stringify(next.platform_series.map(p=>[p.time,p.values.fps])),
+    JSON.stringify([[5,90],[10,null],[10,0]]),'按到达顺序淘汰并稳定排列乱序与同时间样本');
+  const idle = state('a.4','a.4',[]);
+  merge(next,idle);
+  eq(idle.platform_series===next.platform_series,true,'仅更新控制信息时复用绘图窗口');
+  eq(merge(initial,state('a.5','a.4',[[1,7]])),false,'游标过期不可误追加');
+  const swapped = state('a.5','a.2',[[1,7]]); swapped.run_id='b';
+  eq(merge(initial,swapped),false,'同名但不同会话拒绝混合');
+  const harmony = state('h.2',null,[[20,60],[10,30]]);
+  harmony.platform_source_clocks = {};
+  merge({},harmony);
+  eq(harmony.platform_series[0].time,20,'单流鸿蒙保持原有批次顺序');
+}
+
 // Preparation controls: protect connection routing and manual process selection.
 {
   const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'index.html'), 'utf8');
+  eq(/<script\s+src=["'][^"']*echarts/.test(source), false, '进入准备页不阻塞于绘图库');
+  const loader = source.slice(source.indexOf('  var chartScript ='), source.indexOf('  function renderPlatformLive('));
+  const scripts = [], painted = [], clock = {now:() => elapsed};
+  let elapsed = 0;
+  const browser = {}, panel = {hidden:false};
+  const fakeDocument = {head:{appendChild(s){scripts.push(s);}}, createElement(){return {remove(){}};},
+    getElementById(){return {dataset:{chartsSrc:'/assets/echarts.js'}};}};
+  const fixture = new Function('document','window','Date','wzEl','render','renderPlatformLive',
+    'var androidPlotsVisible=false, latestStatus={};' + loader +
+    'return {load:ensureChartLibrary,select:(android,s)=>{androidPlotsVisible=android;latestStatus=s;}};')(
+      fakeDocument,browser,clock,()=>panel,()=>painted.push('android'),s=>painted.push(s.run));
+  fixture.load(); fixture.load();
+  eq(scripts.length,1,'预热与首个样本共用同一次图表加载');
+  scripts[0].onerror(); fixture.load();
+  eq(scripts.length,1,'加载失败时限制重试频率');
+  elapsed=3000; fixture.load();
+  eq(scripts.length,2,'图表库临时不可用后可恢复');
+  fixture.select(false,{run:'A'});fixture.select(false,{run:'B'});
+  browser.echarts={};scripts[1].onload();fixture.load();
+  eq(painted.join(','),'B','图表就绪读取当前报告，不绘制过期批次');
+  eq(scripts.length,2,'加载成功后复用同一版本');
+  const selectDeviceApps=source.slice(source.indexOf('  function loadSelectedDeviceApps('),source.indexOf('  function updatePreparation('));
+  const ordinary=new Function('rebuildSelect','loadApps','loadTarget',
+    'var appDeviceKey="old",appListOld="old",appList=[1],currentTarget="old";'+selectDeviceApps+
+    'loadSelectedDeviceApps("new");return [appDeviceKey,appList.length,appListOld,currentTarget];');
+  const forces=[];
+  eq(JSON.stringify(ordinary(()=>{},force=>forces.push(force),()=>{})),JSON.stringify(['new',0,null,null]),'换机先清空旧设备的应用列表和目标');
+  eq(JSON.stringify(forces),'[false]','目标页普通进入读取所选设备目录缓存');
+  eq(/getElementById\('tb-refresh'\)\.onclick = function \(\) \{ loadApps\(true\)/.test(source), true,'手动刷新仍强制读取设备');
   const selectionFunction = source.slice(source.indexOf('  function canSelectTarget('), source.indexOf('\n', source.indexOf('  function canSelectTarget(')));
   const allowSelection = new Function('targetCapabilities','phase','targetPending','startPending', selectionFunction + '; return canSelectTarget(phase);');
   eq(allowSelection(null,'waiting',false,false),false,'缺失目标能力禁止选择');

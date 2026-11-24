@@ -9,6 +9,42 @@ from workspace_platforms import WorkspacePlatform, PreparationCapabilities
 
 
 class WorkspacePlatformTests(unittest.TestCase):
+    def test_ios_scans_both_transports_and_returns_usb_while_wifi_is_pending(self):
+        from threading import Event
+        from unittest.mock import patch
+        from builtin_platforms import BuiltinBackends, builtin_platforms
+        import ios_wireless_workspace as wireless
+
+        wifi_started, finish_wifi = Event(), Event()
+        usb = {'serial': 'test-phone', 'transport': 'usb'}
+        wifi = {'serial': 'remote-pairing:test-phone', 'transport': 'wifi'}
+        def scan_wifi():
+            wifi_started.set()
+            if not finish_wifi.wait(3):
+                raise AssertionError('USB discovery was blocked by Wi-Fi')
+            return [wifi]
+        def scan_usb():
+            self.assertTrue(wifi_started.wait(3))
+            return [usb]
+        backends = BuiltinBackends()
+        backends.ios = Mock()
+        backends.ios.devices.side_effect = scan_usb
+        router = wireless.IOSWirelessWorkspace()
+        with patch.object(wireless, 'IOSWirelessWorkspace', return_value=router), \
+             patch.object(wireless, 'wireless_python', return_value=Mock(is_file=lambda: True)), \
+             patch.object(router, '_devices', side_effect=scan_wifi) as scan:
+            registry = builtin_platforms(backends)
+            try:
+                self.assertEqual(registry['ios'].devices(), [usb])
+                pending = router.start_probe()
+                self.assertEqual(scan.call_count, 1)
+            finally:
+                finish_wifi.set()
+            self.assertEqual(pending.result(timeout=3), [wifi])
+            self.assertEqual(router.recent_rows(), [wifi])
+            backends.ios.devices.side_effect = lambda: []
+            self.assertEqual(registry['ios'].devices(), [wifi])
+
     def test_application_scenes_are_platform_owned_and_snapshots_are_isolated(self):
         prep = Preparation(Mock())
         snapshot = prep.snapshot()
@@ -35,7 +71,7 @@ class WorkspacePlatformTests(unittest.TestCase):
         self.assertEqual(prep.snapshot()['devices'][0]['serial'], 'IOS-FIXTURE')
         factory.assert_called_once_with()
         self.assertIsNone(prep.backends.android_instance)
-        self.assertEqual(prep.choose('IOS-FIXTURE', wireless=True), (False, 'iOS当前仅开放USB采集。'))
+        self.assertIsNone(prep.platforms['ios'].prepare_error(True))
         self.assertTrue(prep.choose('IOS-FIXTURE')[0])
         self.assertTrue(prep.ready.wait(2))
         from unittest.mock import patch
@@ -88,7 +124,7 @@ class WorkspacePlatformTests(unittest.TestCase):
         snapshot = prep.snapshot()
         self.assertEqual(snapshot['capabilities']['connection_modes'], ['usb', 'wifi_setup'])
         self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['usb', 'wifi', 'wifi_endpoint'])
-        self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['usb'])
+        self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['usb', 'wifi', 'wifi_setup'])
         self.assertIsNone(prep.backends.ios)
         self.assertIsNone(prep.backends.android_instance)
         self.assertIsNone(prep.backends.harmony)

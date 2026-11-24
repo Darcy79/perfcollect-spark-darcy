@@ -50,6 +50,11 @@ def requires_archive(rows):
         for r in rows)
 
 
+def pending_chart_verification():
+    return {'complete': False, 'verification_pending': True,
+            'reason': '图表已读取；完整原始证据可单独校验'}
+
+
 def _owned_archive(report, rows):
     root = Path(report).resolve().parent
     terminal = next((r['payload'] for r in reversed(rows) if r.get('event') == 'session_end'), {})

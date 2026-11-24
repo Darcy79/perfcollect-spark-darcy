@@ -25,6 +25,7 @@ from .projection import app_info
 from .capacity import capacity
 
 PREPARED_APPS_TTL_S = 30
+TRANSPORT_KINDS = {"USB": "usb", "Network": "network", "RemotePairing": "remote_pairing"}
 
 
 def pmd_describe():
@@ -69,13 +70,17 @@ class BoundedWorkerRunner:
         # command override is for offline worker tests, never a shell string.
         self.command = tuple(command or (sys.executable, "-m", "perfcollectios.pmd_worker"))
         self.execution = execution
-        if connection_type not in ("USB", "Network"):
-            raise ValueError("connection_type must be USB or Network")
+        if not isinstance(connection_type, str) or connection_type not in TRANSPORT_KINDS:
+            raise ValueError("connection_type must be USB, Network or RemotePairing")
         self.connection_type = connection_type
         self.request_options = dict(request_options or {})
         self.capacity = capacity(self.request_options.get("sysmon_profile","minimal"))
-        if set(self.request_options) - {"interval_ms", "batch_size", "route_policy", "timeout_policy", "target_policy", "native_cpu_probe", "sysmon_profile"}:
-            raise ValueError("Only reviewed capture and timeout options may be configured")
+        allowed_options = {"interval_ms", "batch_size", "route_policy", "timeout_policy", "target_policy",
+                           "native_cpu_probe", "sysmon_profile"}
+        if connection_type == "RemotePairing":
+            allowed_options.add("remote_pairing_endpoint")
+        if set(self.request_options) - allowed_options:
+            raise ValueError("Only options for the selected worker route may be configured")
         from .timeouts import TimeoutPolicy
         self.timeout_policy = TimeoutPolicy(**self.request_options.get("timeout_policy", {}))
         self.cooperative_cancel = cooperative_cancel
@@ -288,9 +293,15 @@ def _device_snapshot(result, device_id, connection_type=None):
         raise TransportError("protocol_error", "Snapshot device object missing")
     if data["device"].get("device_id") != device_id:
         raise TransportError("device_unavailable", "Snapshot does not belong to selected device")
-    if connection_type is not None and data["device"].get("transport") != connection_type.lower():
+    if connection_type is not None and data["device"].get("transport") != TRANSPORT_KINDS[connection_type]:
         raise TransportError("device_unavailable", "Snapshot transport differs from selected connection type")
+    if connection_type == "RemotePairing" and not _confirmed_pairing(data):
+        raise TransportError("unauthorized", "Selected connection pairing is not confirmed")
     return data
+
+
+def _confirmed_pairing(data):
+    return data.get("paired") is True and data["device"].get("paired") is True
 
 
 def _user_apps(data, app_id=None):
@@ -303,6 +314,13 @@ def _user_apps(data, app_id=None):
     return lookup
 
 
+def _workspace_user_apps(data):
+    catalog = data.get("app_catalog")
+    if not isinstance(catalog, dict):
+        raise TransportError("protocol_error", "Workspace app catalog missing")
+    return _user_apps(catalog)
+
+
 def _snapshot(result, device_id, app_id=None, connection_type=None):
     data = _device_snapshot(result, device_id, connection_type)
     return data, _user_apps(data, app_id)
@@ -310,8 +328,10 @@ def _snapshot(result, device_id, app_id=None, connection_type=None):
 
 class PymobiledeviceTransport:
     def __init__(self, runner=None, *, sample_interval_s=2.0, connection_type="USB", apps_cache_ttl_s=2.0):
-        if connection_type not in ("USB", "Network"):
-            raise ValueError("connection_type must be USB or Network")
+        if not isinstance(connection_type, str) or connection_type not in TRANSPORT_KINDS:
+            raise ValueError("connection_type must be USB, Network or RemotePairing")
+        if connection_type == "RemotePairing" and runner is None:
+            raise ValueError("RemotePairing requires a runner configured for the selected endpoint")
         self.runner = runner if runner is not None else BoundedWorkerRunner(connection_type=connection_type)
         if getattr(self.runner, "connection_type", "USB") != connection_type:
             raise ValueError("Injected runner connection_type must match transport")
@@ -335,9 +355,13 @@ class PymobiledeviceTransport:
         result["execution"] = self.execution
         result["refresh_period_s"] = "unknown"
         result["minimum_idle_interval_s"] = self.sample_interval_s
-        result["connection_modes"] = ["existing_" + self.connection_type.lower()]
-        result["transport"] = "pymobiledevice3 " + self.connection_type + " lockdown / installation_proxy.Lookup (inventory only)"
-        result["wireless_performance"] = "unavailable; Network here provides inventory only"
+        result["connection_modes"] = ["existing_" + TRANSPORT_KINDS[self.connection_type]]
+        if self.connection_type == "RemotePairing":
+            result["transport"] = "pymobiledevice3 RemotePairing RSD / installation_proxy.Lookup (inventory only)"
+            result["wireless_performance"] = "handled by the separate continuous DVT worker"
+        else:
+            result["transport"] = "pymobiledevice3 " + self.connection_type + " lockdown / installation_proxy.Lookup (inventory only)"
+            result["wireless_performance"] = "unavailable; Network here provides inventory only"
         result["apps_cache"] = {"ttl_s": self.apps_cache_ttl_s, "max_devices": 4, "max_encoded_bytes": 2 * MAX_IPC_BYTES,
                                 "force_refresh": "transport.apps(..., force=True)", "capture_uses_cache": False}
         if self.execution == "synthetic":
@@ -350,7 +374,7 @@ class PymobiledeviceTransport:
             result = self.runner.run("discover", None, None, stop_event, timeout_s)
             devices = result["data"].get("devices")
             if not isinstance(devices, list) or any(not isinstance(d, dict) or not isinstance(d.get("serial"), str)
-                    or not d["serial"] or d.get("device_id") != d["serial"] or d.get("transport") != self.connection_type.lower()
+                    or not d["serial"] or d.get("device_id") != d["serial"] or d.get("transport") != TRANSPORT_KINDS[self.connection_type]
                     for d in devices):
                 raise TransportError("protocol_error", "Missing discovery device list")
             return {"ok": True, "devices": devices, "execution": self.execution, "real_device_support": False}
@@ -370,9 +394,10 @@ class PymobiledeviceTransport:
 
     def revalidate_connection(self, device_id, stop_event, timeout_s):
         try:
-            result = self.runner.run("trust_status", device_id, None, stop_event, timeout_s)
+            operation = "prepare_device" if self.connection_type == "RemotePairing" else "trust_status"
+            result = self.runner.run(operation, device_id, None, stop_event, timeout_s)
             data = _device_snapshot(result, device_id, self.connection_type)
-            if data.get("paired") is not True or data["device"].get("paired") is not True:
+            if not _confirmed_pairing(data):
                 raise TransportError("unauthorized", "Selected connection pairing is not confirmed")
             return {"ok": True, "device": data["device"], "paired": True}
         except TransportError as exc:
@@ -436,10 +461,7 @@ class PymobiledeviceTransport:
                 reply["apps_error"] = data["apps_error"]
             else:
                 try:
-                    catalog = data.get("app_catalog")
-                    if not isinstance(catalog, dict):
-                        raise TransportError("protocol_error", "Workspace app catalog missing")
-                    projected = self._project_apps(_user_apps(catalog), PREPARED_APPS_TTL_S)
+                    projected = self._project_apps(_workspace_user_apps(data), PREPARED_APPS_TTL_S)
                 except TransportError as exc:
                     reply["apps_error"] = {"code": exc.code, "reason": str(exc)}
             return reply
@@ -467,7 +489,17 @@ class PymobiledeviceTransport:
                         return reply
                 ticket = self._begin_apps_locked(device_id, clear=force)
             result = self.runner.run("apps", device_id, None, stop_event, timeout_s)
-            _, native = _snapshot(result, device_id, connection_type=self.connection_type)
+            data = _device_snapshot(result, device_id, self.connection_type)
+            if self.connection_type == "RemotePairing":
+                if "apps_error" in data:
+                    error = data["apps_error"]
+                    if (not isinstance(error, dict) or not isinstance(error.get("code"), str)
+                            or not isinstance(error.get("reason"), str)):
+                        raise TransportError("protocol_error", "Workspace app catalog error is malformed")
+                    raise TransportError(error["code"], error["reason"], evidence=error)
+                native = _workspace_user_apps(data)
+            else:
+                native = _user_apps(data)
             projected = self._project_apps(native, self.apps_cache_ttl_s)
             return projected[0]
         except TransportError as exc:

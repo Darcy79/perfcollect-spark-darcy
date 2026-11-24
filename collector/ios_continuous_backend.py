@@ -70,9 +70,9 @@ class IOSContinuousBackend(IOSBackend):
         super().__init__(adapter,production=production,environment_checker=environment_checker)
 
     def warmup(self, serial, connection_type=None):
-        """Begin preparing an owned USB service in the background."""
+        """Open the selected device's DVT route while the user selects a target."""
         if not isinstance(serial, str) or not serial or len(serial) > 1024 or any(c.isspace() for c in serial):
-            raise ValueError('Explicit USB device ID required')
+            raise ValueError('Explicit iOS device ID required')
         selected = getattr(self.adapter.transport, 'connection_type', None)
         requested = selected if connection_type is None else connection_type
         with self._warmup_lock:
@@ -80,16 +80,19 @@ class IOSContinuousBackend(IOSBackend):
             if self._capture_active:
                 return {'status': 'busy', 'reason': 'capture_active'}
             if (self._continuous_worker is not run_worker or self.execution != 'device_capture'
-                    or requested != 'USB' or selected != 'USB'):
+                    or requested != selected or selected not in ('USB', 'RemotePairing')):
                 if previous is not None:
                     previous.cancel()
-                return {'status': 'unavailable', 'serial': serial, 'connection_type': requested, 'reason': 'usb_only'}
+                return {'status': 'unavailable', 'serial': serial, 'connection_type': requested, 'reason': 'unsupported_route'}
+            endpoint = (self.adapter.transport.runner.request_options['remote_pairing_endpoint']
+                        if selected == 'RemotePairing' else None)
             if previous is not None:
                 status = previous.status()
-                if previous.serial == serial and previous.reusable(status):
+                if previous.serial == serial and previous.endpoint == endpoint and previous.reusable(status):
                     return status
                 previous.cancel()
-            self._warmup = IOSWarmupLease(self._ios_source, serial, self._check_environment, previous)
+            self._warmup = IOSWarmupLease(self._ios_source, serial, self._check_environment, previous,
+                                          endpoint=endpoint)
             return self._warmup.status()
 
     def warmup_status(self):
@@ -131,6 +134,19 @@ class IOSContinuousBackend(IOSBackend):
             lease = self._warmup
         return bool(connection_type == 'USB' and lease is not None and lease.serial == serial and lease.probe())
 
+    def prepare_ordinary_capture(self, serial, stop):
+        # The production worker verifies the selected UDID and paired route on
+        # the DVT connection it actually uses, before accepting any target.
+        # A separate short-lived SDK connection here can time out on its own.
+        device = self._device_info.get(serial, {}).get('metadata') or {}
+        connection = getattr(self.adapter.transport, 'connection_type', None)
+        expected = {'USB': 'usb', 'RemotePairing': 'remote_pairing'}.get(connection)
+        if (self._continuous_worker is run_worker and self.execution == 'device_capture'
+                and expected and device.get('device_id') == serial and device.get('transport') == expected):
+            return self.collect
+        self.revalidate_connection(serial)
+        return self.collect
+
     def _run_continuous(self, serial, package, folder, stop, **callbacks):
         with self._warmup_lock:
             if self._capture_active:
@@ -140,15 +156,20 @@ class IOSContinuousBackend(IOSBackend):
         try:
             connection_type = getattr(self.adapter.transport, 'connection_type', None)
             if lease is not None:
-                if lease.serial != serial or connection_type != 'USB':
+                if lease.serial != serial or connection_type != lease.connection_type:
                     lease.close()
                 elif self._continuous_worker is run_worker:
                     callbacks['warmup'] = lease
-            if self._continuous_worker is run_worker and connection_type not in (None, 'USB'):
-                raise ValueError('正式 iOS 采集当前需要显式 USB 连接')
+            if self._continuous_worker is run_worker:
+                callbacks['connection_type'] = 'USB' if connection_type is None else connection_type
+                if connection_type == 'RemotePairing':
+                    callbacks['remote_pairing_endpoint'] = self.adapter.transport.runner.request_options['remote_pairing_endpoint']
             if serial in self._device_info:
-                # Network type is a connection snapshot, including an inconclusive read.
-                callbacks['on_network_state']=None
+                network = self._device_info[serial].get('network_state') or {}
+                # A negative Wi-Fi snapshot alone does not identify cellular.
+                # Keep the existing one-shot confirmation for this specific USB case.
+                if connection_type != 'USB' or network.get('state') not in ('wifi_not_associated', 'wifi_link_inactive'):
+                    callbacks['on_network_state']=None
             return self._continuous_worker(self._ios_source, serial, package, folder, stop, **callbacks)
         finally:
             try:

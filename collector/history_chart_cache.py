@@ -50,7 +50,11 @@ def lookup(key):
 
 def publish(key, rows):
     body = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if len(body) <= MAX_RESPONSE and rows[-1].get('event') == 'session_end':
+    return publish_body(key, body, rows[-1].get('event') == 'session_end')
+
+
+def publish_body(key, body, complete):
+    if len(body) <= MAX_RESPONSE and complete:
         blob = zlib.compress(body, 1)
         try:
             db = _connect()

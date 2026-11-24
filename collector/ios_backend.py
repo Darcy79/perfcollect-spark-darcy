@@ -92,8 +92,8 @@ def _worker_interpreter(python, env):
 class OwnedWorkerProcess:
     """One child PID and bounded stdout/stderr readers, transferred with its pipes."""
 
-    def __init__(self, arguments, stderr):
-        python = Path(os.environ.get('PERFCOLLECT_IOS_PYTHON') or sys.executable)
+    def __init__(self, arguments, stderr, python=None):
+        python = Path(python or os.environ.get('PERFCOLLECT_IOS_PYTHON') or sys.executable)
         if not python.is_file():
             raise ValueError('iOS专用解释器未准备')
         env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONDONTWRITEBYTECODE': '1'}
@@ -161,14 +161,14 @@ class OwnedWorkerProcess:
 
 
 @contextmanager
-def _capture_worker(folder, request_file, stop, warmup):
+def _capture_worker(folder, request_file, stop, warmup, python=None):
     with (folder/'stderr.log').open('wb') as stderr:
         worker = warmup.claim(request_file, stop) if warmup is not None else None
         reused = worker is not None
         if worker is None:
             if warmup is not None and stop.is_set():
                 raise IOSWorkerDeadline('cancelled_before_start')
-            worker = OwnedWorkerProcess([str(request_file)], stderr)
+            worker = OwnedWorkerProcess([str(request_file)], stderr, python=python)
         try:
             yield worker
         except IOSWorkerDeadline:
@@ -186,7 +186,13 @@ def _capture_worker(folder, request_file, stop, warmup):
 
 
 def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_point, on_selected,
-               on_temperature=None, on_network_state=None, warmup=None):
+               on_temperature=None, on_network_state=None, warmup=None, connection_type='USB', remote_pairing_endpoint=None):
+    if (connection_type == 'RemotePairing') != (remote_pairing_endpoint is not None):
+        raise ValueError('RemotePairing requires a dedicated endpoint')
+    if connection_type not in ('USB','Network','RemotePairing') or (
+            warmup is not None and (connection_type != warmup.connection_type or
+                                    remote_pairing_endpoint != warmup.endpoint)):
+        raise ValueError('Invalid iOS worker connection or warmup route')
     continuous_request=validate_worker_policy(continuous_request)
     policy = continuous_request['continuous']
     timed_seconds = parent_deadline_seconds(continuous_request)
@@ -196,16 +202,21 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
     folder=Path(folder).resolve();folder.mkdir(parents=True,exist_ok=False)
     request={'mode':'capture','ios_source':str(root),'serial':serial,'app_id':app_id,
              'output':str(folder/'source'),'result_file':str(folder/'result.json'),
-             'target_mode':'bundle_main','continuous_request':continuous_request}
-    if on_temperature is not None:
+             'target_mode':'bundle_main','continuous_request':continuous_request,'connection_type':connection_type}
+    wireless_python = None
+    if connection_type == 'RemotePairing':
+        request['remote_pairing_endpoint'] = dict(remote_pairing_endpoint)
+        from ios_wireless_workspace import wireless_python as resolve_wireless_python
+        wireless_python = str(resolve_wireless_python())
+    if on_temperature is not None and connection_type != 'RemotePairing':
         request['temperature_enabled']=True
         request['temperature_interval_s']=2
-    if on_network_state is not None:
+    if on_network_state is not None and connection_type != 'RemotePairing':
         request['network_state_enabled']=True
     request_file = folder/'request.json'
     request_file.write_text(json.dumps(request,ensure_ascii=False),encoding='utf-8')
     point_limit=policy['limits']['max_points']
-    with _capture_worker(folder, request_file, stop, warmup) as worker:
+    with _capture_worker(folder, request_file, stop, warmup, wireless_python) as worker:
         process, messages = worker.process, worker.messages
         started=time.monotonic()
         deadline = None if manual else started + timed_seconds
@@ -288,7 +299,7 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
     if warmup is not None:
         if warmup.status()['status'] == 'claimed':
             if (result.get('warmup') or {}).get('worker_pid') != process.pid:
-                raise ValueError('iOS worker did not prove reuse of the claimed USB owner')
+                raise ValueError('iOS worker did not prove reuse of the claimed DVT connection')
         else:
             result['warmup'] = {'reused': False, 'fallback': warmup.status()}
     watchdog_errors = {'startup_timeout': 'iOS持续多源启动超时',
@@ -414,11 +425,11 @@ class IOSBackend:
     def prepare(self, serial):
         self._device_info.pop(serial, None)
         self._check_environment(refresh=True)
-        if self._adapter_injected:
+        if self._adapter_injected and getattr(self.adapter.transport,'connection_type',None) != 'RemotePairing':
             result = self._checked(self.adapter.preflight(serial, timeout_s=30))
         else:
             result = self._checked(self.adapter.transport.prepare_workspace(
-                serial, threading.Event(), WORKSPACE_PREPARE_TIMEOUT_S))
+                serial, threading.Event(), 40 if self._is_remote_pairing() else WORKSPACE_PREPARE_TIMEOUT_S))
             if result.get('paired') is not True or (result.get('device') or {}).get('device_id') != serial:
                 raise ValueError('iOS 所选设备身份或配对状态未确认')
         device = result.get('device') or {}
@@ -426,7 +437,7 @@ class IOSBackend:
                                      'market_name':_market_name(device.get('model')),
                                      **nominal_ram(device.get('model')),
                                      **{k:device.get(k) for k in ('cpu_hardware','cpu_count','screen_resolution','ram_total_bytes')},
-                                     'connection':{'label':device.get('transport') or 'USB'},
+                                     'connection':{'label':'Wi-Fi' if device.get('transport') == 'remote_pairing' else device.get('transport') or 'USB'},
                                      'metadata':deepcopy(device)}
         if 'apps_error' in result:
             self._device_info[serial]['apps_error'] = deepcopy(result['apps_error'])
@@ -437,6 +448,9 @@ class IOSBackend:
                 'wifi_link_inactive':('wifi_link_state_only','Wi-Fi 链路未连接'),
                 'wifi_associated':('wifi_association_only','Wi-Fi 已连接'),
                 'wifi_not_associated':('wifi_association_only','Wi-Fi 未连接')}
+        if device.get('transport') == 'remote_pairing':
+            self._device_info[serial]['network_state'] = {'state':'wifi','display_label':'Wi-Fi','source':'selected_connection'}
+            return serial
         label=labels.get(network.get('value'))
         if (network.get('availability')=='supported' and label
                 and network.get('semantics')==label[0]):
@@ -448,6 +462,9 @@ class IOSBackend:
             self._device_info[serial]['network_state']={'state':'unknown','display_label':'网络未获取'}
         return serial
 
+    def _is_remote_pairing(self):
+        return getattr(self.adapter.transport, 'connection_type', None) == 'RemotePairing'
+
     def revalidate_connection(self, serial):
         """Check selected connection and existing trust without refreshing metadata or apps."""
         self._check_environment()
@@ -455,16 +472,20 @@ class IOSBackend:
         connection_type = getattr(transport, 'connection_type', None)
         prepared = (self._device_info.get(serial) or {}).get('metadata') or {}
         revalidate = getattr(transport, 'revalidate_connection', None)
-        if connection_type not in ('USB', 'Network') or not callable(revalidate):
+        if connection_type not in ('USB', 'Network', 'RemotePairing') or not callable(revalidate):
             raise RuntimeError('iOS 已选连接缺少身份复核能力')
-        if prepared.get('transport') not in (None, connection_type.lower()):
+        expected = 'remote_pairing' if connection_type == 'RemotePairing' else connection_type.lower()
+        if prepared.get('transport') not in (None, expected):
             raise RuntimeError('iOS 已选连接方式已变更，请重新准备设备')
         if self._revalidate_owned_connection(serial, connection_type):
             return serial
-        result = self._checked(revalidate(serial, threading.Event(), DEVICE_INFO_TIMEOUT_S))
+        reply = revalidate(serial, threading.Event(), 30 if self._is_remote_pairing() else DEVICE_INFO_TIMEOUT_S)
+        if reply.get('code') == 'timeout' and not reply.get('ok'):
+            raise TimeoutError(f'iOS {connection_type} 启动前设备身份复核超时')
+        result = self._checked(reply)
         device = result.get('device') or {}
         if (result.get('paired') is not True or device.get('device_id') != serial
-                or device.get('transport') != connection_type.lower()):
+                or device.get('transport') != expected):
             raise RuntimeError('iOS 已选连接的设备身份或配对状态未确认')
         return serial
 
@@ -478,14 +499,14 @@ class IOSBackend:
 
     def apps(self, serial):
         self._check_environment()
-        return self.adapter.apps(serial, timeout_s=15)
+        return self.adapter.apps(serial, timeout_s=40 if self._is_remote_pairing() else 15)
 
     def refresh_apps(self, serial):
         self._check_environment()
         transport = self.adapter.transport
-        if not self._adapter_injected:
-            return transport.apps(serial, threading.Event(), 15, force=True)
+        if not self._adapter_injected or self._is_remote_pairing():
+            return transport.apps(serial, threading.Event(), 40 if self._is_remote_pairing() else 15, force=True)
         invalidate_apps = getattr(transport, 'invalidate_apps', None)
         if callable(invalidate_apps):
             invalidate_apps(serial)
-        return self.adapter.apps(serial, timeout_s=15)
+        return self.adapter.apps(serial, timeout_s=40 if self._is_remote_pairing() else 15)

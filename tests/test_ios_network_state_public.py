@@ -65,9 +65,14 @@ class NetworkStateTests(unittest.TestCase):
             worker=Mock()
             backend._continuous_worker=worker
             callback=Mock()
+            backend.adapter.transport.connection_type='USB'
             for state in ('cellular','wifi_associated','unknown'):
                 backend._device_info['example']={'network_state':{'state':state}}
                 backend._run_continuous('example','example.app',case.root,case.stop,on_network_state=callback)
                 self.assertIsNone(worker.call_args.kwargs['on_network_state'])
+            for state in ('wifi_not_associated','wifi_link_inactive'):
+                backend._device_info['example']={'network_state':{'state':state}}
+                backend._run_continuous('example','example.app',case.root,case.stop,on_network_state=callback)
+                self.assertIs(worker.call_args.kwargs['on_network_state'],callback)
         finally:
             case.tearDown()
