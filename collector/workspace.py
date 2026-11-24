@@ -187,6 +187,7 @@ class Preparation:
                     if self.closed.is_set():
                         return
                     self.serial = selected
+                    self.state["prepared_connection"] = {"device": selected, "selected_serial": serial}
                     self.accepting = False
                     self.state["message"] = registration.wireless_ready_message if wireless else registration.ready_message
                     self.ready.set()
@@ -206,6 +207,7 @@ class Preparation:
         self.web.take_start_request()
         with self.lock:
             self.serial = None
+            self.state.pop("prepared_connection", None)
             self.ready.clear()
             self.accepting = True
             self.state["message"] = message or self.platforms[self.platform].connection_prompt

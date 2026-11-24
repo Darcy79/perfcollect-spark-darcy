@@ -141,6 +141,9 @@
   // 线用 DOM 元素画（独立于 ECharts），坐标换算失败时按像素比例兜底。
   var _pinCharts = [];
   var _pinIdx = null;
+  if(window.addEventListener)window.addEventListener('keydown',function(e){
+    if(e.key==='Escape' && _pinIdx!==null)_pinUnlockAll();
+  });
   // v58（性能/所见=所报）：降采样与缓存状态
   //   _dispIdx：降采样显示索引（null=全量）——renderAll 对长报告抽稀后置入，pin/缩放按显示索引换算
   //   _catTimes：缓存类目轴数据，替代点击/定位时的 chart.getOption() 全量深拷贝
@@ -253,7 +256,7 @@
         console.log('[PerfCollect] 点击 x=' + Math.round(x) + ' y=' + Math.round(y) +
                     ' → idx=' + idx + ' localX=' + Math.round(localX));
         if (idx === null || idx < 0) return;
-        if (_pinIdx === idx) { console.log('[PerfCollect] 再点同点 → 解锁'); _pinUnlockAll(); }
+        if (pinClickTarget(_pinIdx, idx) === null) { console.log('[PerfCollect] 再点同点 → 解锁'); _pinUnlockAll(); }
         else { console.log('[PerfCollect] 锁定 index=' + idx); _pinLockAll(idx); }
       });
       dom.addEventListener('dblclick', function () { console.log('[PerfCollect] 双击 → 解锁'); _pinUnlockAll(); });
@@ -340,6 +343,10 @@
 
   // v58：显示索引 → 全量索引（降采样后 _pinRows 仍为全量，快照取数需换算）
   function _pinFullIdx(idx) { return _dispIdx ? _dispIdx[idx] : idx; }
+
+  function pinClickTarget(current, next) {
+    return current === next ? null : next;
+  }
 
   function _pinLockAll(idx) {
     _pinIdx = idx;
@@ -2098,6 +2105,13 @@
 
   // 按 Label ID 增量更新位置/宽度：实时采样继续推动当前段增长，正在输入的节点不销毁。
   // 分段使用轨道右侧独立按钮；点击任意已落盘色块只负责改名，彻底隔离两种操作。
+  function revealHistoryLabels(el, current) {
+    requestAnimationFrame(function(){
+      if (!current() || !el) return;
+      el.classList.remove('label-pending');
+      el.classList.add('label-reveal');
+    });
+  }
   function renderLabelTimeline(elId, rows, annotations, options) {
     var el = document.getElementById(elId);
     if (!el) return;
@@ -2205,7 +2219,8 @@
       var canRename = !!(a.id && typeof options.onRename === 'function');
       segment.classList.toggle('editable', canRename);
       segment.tabIndex = canRename ? 0 : -1;
-      segment.title = canRename ? '点击色块修改名称' : String(a.text || 'Label');
+      segment.title = String(a.text || 'Label');
+      segment.setAttribute('aria-label', segment.title);
       var labelName = segment.querySelector('.label-segment-name');
       var edit = segment.querySelector('.label-segment-edit');
       if (!segment.querySelector('input') && labelName) labelName.textContent = String(a.text || 'Label');
@@ -2391,6 +2406,8 @@
     summaryCardHtml: summaryCardHtml,
     eventDelta: eventDelta,
     pinSnapshotHtml: pinSnapshotHtml,
+    revealHistoryLabels: revealHistoryLabels,
+    pinClickTarget: pinClickTarget,
     createSliderElements: createSliderElements,
     moveTimeRange: moveTimeRange,
     centerTimeRange: centerTimeRange,
@@ -2765,7 +2782,7 @@
       if(metricView(key,descriptors[key])&&!registered)return;
       var value=stats(key);if(!value||!finite(value[field]))return;
       var pssLabel=key==='mem_pss_kb' && gamePssLabel(descriptors[key],field==='max'?'峰值':'平均',false);
-      items.push({label:pssLabel||attributedLabel(label,descriptors[key]),value:Number(value[field].toFixed(descriptors[key].unit==='ratio'?2:1)).toLocaleString(),unit:displayUnit(descriptors[key]),hero:!!hero});
+      items.push({key:key,field:field,numericValue:value[field],signature:window.PerfCharts.metricSignature(descriptors[key]),label:pssLabel||attributedLabel(label,descriptors[key]),value:Number(value[field].toFixed(descriptors[key].unit==='ratio'?2:1)).toLocaleString(),unit:displayUnit(descriptors[key]),hero:!!hero});
     }
     var cpu=['cpu_process_pct','cpu.process_percent_of_core'].find(function(k){return stats(k);});
     var memory=['mem_pss_kb','memory.phys_footprint_bytes','memory.resident_bytes'].find(function(k){return stats(k);});
@@ -2839,7 +2856,7 @@
   }
   function dispose(root) {
     var old=owners.get(root);
-    if(old) { old.disposed=true;if(old.cancelDrag)old.cancelDrag();old.cards.forEach(function(c){if(c.chart)c.chart.dispose();});echarts.disconnect(old.group); }
+    if(old) { old.disposed=true;if(old.visibility)old.visibility.disconnect();if(old.cancelDrag)old.cancelDrag();old.cards.forEach(function(c){if(c.chart)c.chart.dispose();});echarts.disconnect(old.group); }
     owners.delete(root);
   }
   // Annotation sidecars use elapsed milliseconds, with the same source origin as plots.
@@ -2878,23 +2895,33 @@
     var panel=node('div','annotation-panel',null,root);panel.setAttribute('aria-label','彩色场景分段');
     state.labels=node('div','label-timeline',null,panel);state.labelId=state.group+'-labels';state.labels.id=state.labelId;
     state.labelNote=node('div','annotation-hint',null,panel);
+    if(history)state.labels.classList.add('label-pending');
     state.labelHistory=history;state.labelSession=session;state.annotations=[];state.labelBusy=true;
     fetch('/api/annotations?name='+encodeURIComponent(session)).then(function(r){if(!r.ok)throw new Error('读取失败');return r.json();})
-      .then(function(items){if(state.disposed)return;state.annotations=Array.isArray(items)?items:[];state.labelBusy=false;drawLabels(state);})
-      .catch(function(){if(!state.disposed)state.labelNote.textContent='Label 读取失败，请刷新后重试';});
+      .then(function(items){if(state.disposed)return;state.annotations=Array.isArray(items)?items:[];state.labelBusy=false;drawLabels(state);
+        if(history)window.PerfCharts.revealHistoryLabels(state.labels,function(){return !state.disposed;});
+      })
+      .catch(function(){if(!state.disposed){state.labels.classList.remove('label-pending');state.labelNote.textContent='Label 读取失败，请刷新后重试';}});
   }
-  function setPin(state, time) {
+  function setPin(state, time, clicked) {
+    var previous=state.pinTime;
     if(!state.points.length || time<state.points[0].time || time>state.points[state.points.length-1].time)time=null;
-    state.pinTime=time;
     var point=null, distance=Infinity;
     if(time!==null)state.points.forEach(function(p){var d=Math.abs(p.time-time);if(d<distance){point=p;distance=d;}});
+    if(clicked && point && window.PerfCharts.pinClickTarget(previous,point.time)===null)point=null;
+    state.pinTime=point ? point.time : null;
     var groups=[];
     if(point)state.cards.forEach(function(c){if(c.card.hidden)return;
       groups.push({name:c.title,text:c.drawable.map(function(item){var m=state.descriptors[item.key],v=point.values[item.key];
         return metricName(item.key,m,state.descriptors)+' '+(point.observation_mode==='metric_update'&&!Object.prototype.hasOwnProperty.call(point.values,item.key)?'本事件未采样':displayText(v,m));}).join(' · ')});});
-    state.snapshot.className='pin-snapshot platform-pin-snapshot'+(point?' show':'');
-    state.snapshot.hidden=!point;
-    state.snapshot.innerHTML=window.PerfCharts.pinSnapshotHtml(point?{t:fmt((point.time-state.origin)/state.scale)+' '+state.timeLabel,groups:groups}:null);
+    var snapshot=point?{t:fmt((point.time-state.origin)/state.scale)+' '+state.timeLabel,groups:groups}:null;
+    if(state.labelHistory && window.PerfCharts.presentHistoryPin && previous!==state.pinTime){
+      window.PerfCharts.presentHistoryPin(snapshot,state.snapshot,'#platform-report .chart',null);
+    }else{
+      state.snapshot.classList.toggle('show',!!point);
+      state.snapshot.hidden=!point;
+      state.snapshot.innerHTML=window.PerfCharts.pinSnapshotHtml(snapshot);
+    }
     state.cards.forEach(function(c){if(c.chart)c.chart.setOption({series:c.drawable.map(function(item){return {id:item.key,markLine:{silent:true,symbol:'none',animation:false,label:{show:false},lineStyle:{color:'#4fc3f7',width:2,type:'solid'},data:point?[{xAxis:(point.time-state.origin)/state.scale}]:[]}};})});});
   }
   function sliderUI(state) {
@@ -3025,17 +3052,18 @@
     if(!state || state.signature!==signature){
       dispose(root);root.textContent='';state={signature:signature,cards:[],group:'platform-'+(++nextId),start:0,end:100,pinTime:null};owners.set(root,state);
       var summary=node('div','summary',null,root);state.summary=summary;
-      if(labels&&session)makeLabels(state,root,session,history);
-      if(history)makeSlider(state,root);
+      var timeline = history ? node('div','platform-history-timeline',null,root) : root;
+      state.snapshot=node('div','pin-snapshot platform-pin-snapshot',null,timeline);state.snapshot.hidden=true;
+      if(history)makeSlider(state,timeline);
+      if(labels&&session)makeLabels(state,timeline,session,history);
       if(history)state.networkTrack=node('div','network-change-track',null,root);
-      state.snapshot=node('div','pin-snapshot platform-pin-snapshot',null,root);state.snapshot.hidden=true;
       var help=node('details','platform-chart-help',null,root);
       var helpButton=node('summary','hint-btn','?',help);
       helpButton.setAttribute('aria-label','图表操作与统计口径');
       var helpCard=node('div','hint-card',null,help);
       state.help=help;state.helpButton=helpButton;state.helpCard=helpCard;
       helpCard.innerHTML='<b>悬停图表</b>：白色贯穿线与数据提示跨图同步<br>'+
-        '<b>点击图表</b>：锁定蓝色贯穿线，数值在顶部展示；再次点击、双击或 Esc 解除<br>'+
+        '<b>点击图表</b>：锁定蓝色贯穿线，数值在顶部展示；点另一时刻移到新点，同点再点、双击或 Esc 解除<br>'+
         '<b>图例（右上角）</b>：点击切换曲线显示或隐藏<br>'+
         '<b>↕ 拖动卡片</b>：调整图表顺序，自动记住<br>'+
         (history?'<b>顶部时间条</b>：拖两端缩放，拖中间平移，点击空白跳转；全图联动<br>':'')+
@@ -3073,14 +3101,40 @@
           state.cards.push({items:byUnit[u],unit:u,title:group[0],heading:heading,card:card,value:value,plot:plot,chart:null});
         });
       });
+      if ((!history || state.labelHistory) && typeof IntersectionObserver === 'function') {
+        var byCard = new Map(state.cards.map(function(c){return [c.card,c];}));
+        state.visibility = new IntersectionObserver(function(entries){
+          if (state.disposed) return;
+          var drewCard=false;
+          entries.forEach(function(entry){
+            var card=byCard.get(entry.target);
+            card.inView=entry.isIntersecting;
+            if(card.inView && card.pendingDraw){
+              var draw=card.pendingDraw;
+              card.pendingDraw=null;
+              draw();
+              if(history && (state.start!==0 || state.end!==100))
+                card.chart.dispatchAction({type:'dataZoom',start:state.start,end:state.end,escapeConnect:true},{silent:true});
+              drewCard=true;
+            }
+          });
+          if(drewCard && history)drawLabels(state);
+          if(drewCard && state.pinTime!=null)setPin(state,state.pinTime);
+        }, {rootMargin:'200px'});
+        state.cards.forEach(function(c){if(history)c.inView=false;state.visibility.observe(c.card);});
+      }
       window.PerfCharts.initSortable(plotRoot,'platform-main');
     }
     state.points=points;state.descriptors=descriptors;state.origin=origin;state.unit=unit;state.changed=changed;
     state.scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;state.timeLabel=({ns:1,us:1,ms:1,s:1}[unit]?'秒':unit||'源时间差');
+    var observedCounts=Object.create(null);
+    points.forEach(function(p){Object.keys(p.values).forEach(function(k){
+      if(finite(p.values[k]))observedCounts[k]=(observedCounts[k]||0)+1;
+    });});
     var unavailable=[];
     active.forEach(function(k){
       var m=descriptors[k];
-      var has=points.some(function(p){return finite(p.values[k]);});
+      var has=observedCounts[k];
       if(!has || !m.unit || m.unit==='unknown' || changed.indexOf(k)>=0)
         unavailable.push(metricName(k,m)+'：'+(!has?'当前窗口无有效观测':changed.indexOf(k)>=0?'会话内口径发生变化':'单位未确认')+
           (m.availability?'；可用性 '+m.availability:'')+(typeof m.reason==='string'?'；'+m.reason.slice(0,512):''));
@@ -3098,55 +3152,60 @@
     state.unavailableTitle.textContent=unavailable.length+' 项指标暂无曲线 · 查看原因';
     state.unavailableBody.textContent=unavailable.join('；');
     state.cards.forEach(function(c){
-      var drawable=c.items.filter(function(item){var m=descriptors[item.key];return m.unit&&m.unit!=='unknown'&&changed.indexOf(item.key)<0&&points.some(function(p){return finite(p.values[item.key]);});});
+      var drawable=c.items.filter(function(item){var m=descriptors[item.key];return m.unit&&m.unit!=='unknown'&&changed.indexOf(item.key)<0&&observedCounts[item.key];});
       c.card.hidden=!drawable.length;
+      c.pendingDraw=null;
       if(c.title==='FPS')c.heading.textContent=metricName('fps',descriptors.fps);
       if(!drawable.length){if(c.chart){c.chart.dispose();c.chart=null;}return;}
-      c.value.textContent=drawable.slice(0,1).map(function(item){var m=descriptors[item.key];
-        var view=metricView(item.key,m);
-        if(view&&view.summary.some(function(s){return s==='sum'||s==='weighted_mean';})){
-          var selected={};selected[item.key]=m;
-          return summaryItems(selected,points,changed).map(function(s){return s.label+' '+s.value+' '+s.unit;}).join(' · ');
-        }
-        var values=points.map(function(p){var v=p.values[item.key];return finite(v)?v/factor(m):null;});
-        var statsText=window.PerfCharts.metricStatsText(values,' '+displayUnit(m),1);
-        if(item.key==='therm_cluster0_c'&&values.filter(finite).length&&values.filter(finite).every(function(v){return v===0;}))statsText='源持续返回 0°C · 有效性未确认';
-        if(systemMemory(m)){var st=window.PerfCharts.valueStats(values);statsText='平均 '+memoryText(st.mean)+' · 最低 '+memoryText(st.min)+' · 最高 '+memoryText(st.max);}
-        if(m.unit==='fps')statsText=statsText.split(' · P95')[0];
-        return metricName(item.key,m,descriptors)+' '+statsText;}).join('  /  ');
-      c.value.title='统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
       c.drawable=drawable;
-      if(!c.chart){
-        c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
-        c.chart.getZr().on('click',function(e){if(!c.chart.containPixel({gridIndex:0},[e.offsetX,e.offsetY]))return;
-          var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);setPin(state,state.pinTime===null?state.origin+value*state.scale:null);});
-        c.chart.getZr().on('dblclick',function(){setPin(state,null);});
-        c.chart.on('datazoom',function(e){
-          var range=e.batch?e.batch[0]:e;
-          if(!state.slider||!finite(range.start)||!finite(range.end))return;
-          if(range.start===state.start&&range.end===state.end)return;
-          state.start=range.start;state.end=range.end;sliderUI(state);drawLabels(state);
-        });
+      function drawCard(){
+        c.value.textContent=drawable.slice(0,1).map(function(item){var m=descriptors[item.key];
+          var view=metricView(item.key,m);
+          if(view&&view.summary.some(function(s){return s==='sum'||s==='weighted_mean';})){
+            var selected={};selected[item.key]=m;
+            return summaryItems(selected,points,changed).map(function(s){return s.label+' '+s.value+' '+s.unit;}).join(' · ');
+          }
+          var values=points.map(function(p){var v=p.values[item.key];return finite(v)?v/factor(m):null;});
+          var statsText=window.PerfCharts.metricStatsText(values,' '+displayUnit(m),1);
+          if(item.key==='therm_cluster0_c'&&values.filter(finite).length&&values.filter(finite).every(function(v){return v===0;}))statsText='源持续返回 0°C · 有效性未确认';
+          if(systemMemory(m)){var st=window.PerfCharts.valueStats(values);statsText='平均 '+memoryText(st.mean)+' · 最低 '+memoryText(st.min)+' · 最高 '+memoryText(st.max);}
+          if(m.unit==='fps')statsText=statsText.split(' · P95')[0];
+          return metricName(item.key,m,descriptors)+' '+statsText;}).join('  /  ');
+        c.value.title='统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
+        if(!c.chart){
+          c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
+          c.chart.getZr().on('click',function(e){if(!c.chart.containPixel({gridIndex:0},[e.offsetX,e.offsetY]))return;
+            var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);setPin(state,state.origin+value*state.scale,true);});
+          c.chart.getZr().on('dblclick',function(){setPin(state,null);});
+          c.chart.on('datazoom',function(e){
+            var range=e.batch?e.batch[0]:e;
+            if(!state.slider||!finite(range.start)||!finite(range.end))return;
+            if(range.start===state.start&&range.end===state.end)return;
+            state.start=range.start;state.end=range.end;sliderUI(state);drawLabels(state);
+          });
+        }
+        var scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;
+        window.PerfCharts.renderMetric(c.chart, {
+          zoom: history,
+          xAxis: {type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1},
+          yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10,formatter:c.title==='系统内存'?memoryText:undefined}},
+          series: drawable.flatMap(function(item){var m=descriptors[item.key];var line={
+            id:item.key,name:metricName(item.key,m,descriptors),valueFormatter:systemMemory(m)?memoryText:undefined,
+            showSymbol:observedCounts[item.key]===1,symbolSize:6,
+            color:item.color,
+            data:data(points,item.key,origin,unit).map(function(row){return [row[0],finite(row[1])?row[1]/factor(m):null];})
+          };
+            return [line];
+          })
+        }, {replaceMerge:['series']});
+        if(!c.chart.getWidth || c.chart.getWidth()!==c.plot.clientWidth || c.chart.getHeight()!==c.plot.clientHeight)c.chart.resize();
       }
-      var scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;
-      window.PerfCharts.renderMetric(c.chart, {
-        zoom: history,
-        xAxis: {type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1},
-        yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10,formatter:c.title==='系统内存'?memoryText:undefined}},
-        series: drawable.flatMap(function(item){var m=descriptors[item.key];var line={
-          id:item.key,name:metricName(item.key,m,descriptors),valueFormatter:systemMemory(m)?memoryText:undefined,
-          showSymbol:points.filter(function(p){return finite(p.values[item.key]);}).length===1,symbolSize:6,
-          color:item.color,
-          data:data(points,item.key,origin,unit).map(function(row){return [row[0],finite(row[1])?row[1]/factor(m):null];})
-        };
-          return [line];
-        })
-      }, {replaceMerge:['series']});
-      c.chart.resize();
+      if(c.inView===false)c.pendingDraw=drawCard;
+      else drawCard();
     });
     state.networkObservations=networkObservations||[];
     if(history){zoom(state,state.start,state.end);drawWave(state);}else drawLabels(state);
-    setPin(state,state.pinTime);
+    if(state.pinTime!=null)setPin(state,state.pinTime);
     window.PerfCharts.enableLink(state.group);
   }
   if(window.addEventListener)window.addEventListener('resize',function(){owners.forEach(function(state){drawWave(state);setPin(state,state.pinTime);drawLabels(state);});});
@@ -3166,8 +3225,14 @@
   }
   function fromSamples(samples, meta) {
     var descriptors={}, signatures={}, changed=[];
+    var templates=meta && meta.chart_metric_templates, templateSignatures=[];
     var points=samples.map(function(s){var values={},weights={},mode=s.observation_mode;Object.keys(s.metrics).forEach(function(k){
-      var m=s.metrics[k],targetInstance=s.target && s.target.recording_process_instance,signatureMetric=m;
+      var m=s.metrics[k], templateIndex=null;
+      if(templates && Array.isArray(m)){
+        templateIndex=m[0];
+        m=s.metrics[k]=Object.assign({},templates[templateIndex],m[1]);
+      }
+      var targetInstance=s.target && s.target.recording_process_instance,signatureMetric=m;
       // Older recordings polled an independent frame reader on every resource round.
       if(waitingForGameFrame(k,m)){mode='metric_update';return;}
       if(typeof targetInstance==='string' && targetInstance &&
@@ -3176,7 +3241,12 @@
         if(descriptors[k] && (descriptors[k].attribution_varied || descriptors[k].scope!==m.scope))
           m=Object.assign({},m,{attribution_varied:true});
       }
-      var sig=window.PerfCharts.metricSignature(signatureMetric)+'|'+JSON.stringify(m.view||null);
+      var shared=templateIndex!==null && signatureMetric===m;
+      var sig=shared && templateSignatures[templateIndex];
+      if(!sig){
+        sig=window.PerfCharts.metricSignature(signatureMetric)+'|'+JSON.stringify(m.view||null);
+        if(shared)templateSignatures[templateIndex]=sig;
+      }
       if(signatures[k]&&signatures[k]!==sig&&changed.indexOf(k)<0)changed.push(k);
       signatures[k]=sig;descriptors[k]=m;values[k]=m.value;
       if(m.aggregation&&typeof m.aggregation.weight==='number'&&isFinite(m.aggregation.weight)&&m.aggregation.weight>0)weights[k]=m.aggregation.weight;

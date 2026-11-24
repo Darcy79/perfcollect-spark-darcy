@@ -135,6 +135,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(prepare_device(m, "USB1", True), "192.168.1.8:5555")
         m.connect.assert_called_once_with("192.168.1.8:5555")
         self.assertIn(["-s", "USB1", "tcpip", "5555"], [c.args[0] for c in m._run.call_args_list])
+        prep = Preparation(Mock(), manager_factory=lambda: m)
+        prep.refresh()
+        self.assertTrue(prep.choose("USB1", True, expected_identity="physical-one")[0])
+        self.assertTrue(prep.ready.wait(2))
+        self.assertEqual(prep.snapshot()["prepared_connection"],
+                         {"device": "192.168.1.8:5555", "selected_serial": "USB1"})
+        prep.reset()
+        self.assertNotIn("prepared_connection", prep.snapshot())
 
     def test_identity_mismatch_rejected_without_switching_other_devices(self):
         m = manager()

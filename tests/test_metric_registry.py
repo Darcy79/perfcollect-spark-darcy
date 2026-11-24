@@ -71,6 +71,15 @@ class MetricRegistryTests(unittest.TestCase):
             self.assertEqual(model['samples'][0]['metrics']['custom.latency']['view'],
                              status['platform_latest']['custom.latency']['view'])
             self.assertEqual([p['values']['custom.latency'] for p in status['platform_series']], [0, None])
+            from platform_export import chart_report_rows
+            plain = chart_report_rows(rows)
+            compact = chart_report_rows(rows, compact=True)
+            templates = compact[0].pop('chart_metric_templates')
+            for row in compact:
+                for sample in event_samples(row):
+                    sample['metrics'] = {k: {**templates[index], **values}
+                                         for k, (index, values) in sample['metrics'].items()}
+            self.assertEqual(compact, plain)
             html = render_platform_html(rows)
             embedded = json.loads(html.split('<script id="report-data" type="application/json">', 1)[1].split('</script>', 1)[0])
             for packed, original in zip(embedded['samples'], model['samples'], strict=True):

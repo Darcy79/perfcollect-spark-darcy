@@ -67,6 +67,14 @@ def builtin_platforms(backends):
             backends.harmony = backends.harmony_factory()
         return backends.harmony
 
+    def prepare_harmony(serial, wireless, identity):
+        backend = harmony()
+        if wireless:
+            serial = backend.connect_endpoint(serial)
+        if identity:
+            return backend.prepare(serial, expected_identity=identity)
+        return backend.prepare(serial)
+
     def capture_harmony(web, serial, android_capture):
         from platform_workspace import run_platform_capture
         from harmony_workspace import HARMONY_CAPTURE_POLICY
@@ -86,15 +94,15 @@ def builtin_platforms(backends):
             capture=lambda web, serial, capture: capture(web, serial)),
         'harmonyos': WorkspacePlatform(
             label='HarmonyOS',
-            capabilities=PreparationCapabilities(target_modes=('application', 'process'), application_scope='installed',
+            capabilities=PreparationCapabilities(connection_modes=('usb', 'wifi', 'wifi_endpoint'), target_modes=('application', 'process'), application_scope='installed',
                 application_scenes=(('com.tencent.wechat', '微信', 'platform_process', 'auto_game'),)),
             connection_prompt='请连接HarmonyOS设备并允许HDC调试。',
             devices=lambda: harmony().devices(),
-            prepare=lambda serial, wireless, identity: harmony().prepare(serial),
+            prepare=prepare_harmony,
             reset=lambda: getattr(backends.harmony, 'reset', lambda: None)(),
             capture=capture_harmony,
             discovery_message=lambda devices: '请选择HarmonyOS设备。' if devices else 'HDC未发现可用设备，请检查连接与调试授权。',
-            wireless_error='Harmony当前仅使用已有HDC连接，不支持Android无线准备。'),
+            wireless_preparing_message='正在验证无线调试连接…'),
         'ios': WorkspacePlatform(
             label='iOS',
             capabilities=PreparationCapabilities(connection_modes=('usb',), target_modes=('application',)),

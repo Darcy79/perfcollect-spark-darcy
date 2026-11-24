@@ -176,8 +176,15 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
             receiver = BatchReceiver(paths.jsonl, session_id, platform, execution=execution,
                                      device_info=device_info, capacity_profile=capacity_profile,
                                      continuous_request=continuous_request)
+            export = None
+            if platform == 'harmonyos':
+                from platform_export import RecordingExport
+                export = RecordingExport(paths.jsonl)
+
             def close_receiver():
                 receiver.close()
+                if export is not None:
+                    export.finish(receiver.ended)
                 if receiver.ended:
                     from platform_export import ensure_report_exports
                     ensure_report_exports(paths.jsonl)
@@ -191,6 +198,8 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                 received_ns = time.perf_counter_ns()
                 ack = receiver.emit(event)
                 persisted_ns = time.perf_counter_ns()
+                if export is not None and not ack["duplicate"]:
+                    export.advance(receiver.stream.tell())
                 if event['event'] == 'session_end' and not ack['duplicate']:
                     payload = event['payload']
                     failure = payload.get('failure') or {}

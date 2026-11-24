@@ -590,7 +590,7 @@ class WebServer:
                 """
                 try:
                     payload = payload_fn()
-                    self._send(200, json.dumps(payload, ensure_ascii=False))
+                    self._send(200, payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False))
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     raise
                 except Exception as e:
@@ -689,7 +689,10 @@ class WebServer:
                 elif path == "/api/report":
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
-                    self._send_json_api(lambda: self._load_report(name, chart_view=(qs.get('view') or [''])[0]=='charts'))
+                    chart_view = qs.get('view') == ['charts']
+                    if chart_view and qs.get('compact') == ['1']:
+                        chart_view = 'compact'
+                    self._send_json_api(lambda: self._load_report(name, chart_view=chart_view))
                 elif path == "/api/report-evidence":
                     qs = parse_qs(parsed.query)
                     rows = self._load_report((qs.get('name') or [''])[0])
@@ -1283,8 +1286,8 @@ class WebServer:
                                 archive.write(candidate, arcname=archive_dir + "/" +
                                               Path(candidate).relative_to(folder).as_posix())
                             if any(row.get('event') == 'session_end' for row in report_rows):
-                                from platform_export import render_platform_csv, render_platform_html
-                                for suffix, render in (('.html', render_platform_html), ('.csv', render_platform_csv)):
+                                from platform_export import render_report_csv, render_platform_html
+                                for suffix, render in (('.html', render_platform_html), ('.csv', render_report_csv)):
                                     member = archive_dir + '/' + stem + suffix
                                     if member not in archive.namelist():
                                         archive.writestr(member, render(report_rows))
@@ -1365,7 +1368,21 @@ class WebServer:
                     # Plotting does not wait for multi-file physical evidence verification.
                     try:
                         from platform_capture import read_report_rows
-                        return read_report_rows(fp, verify_evidence=False, chart_view=True)
+                        from history_chart_cache import MIN_REPORT, lookup, publish, report_key
+                        key = None
+                        if chart_view == 'compact' and st.st_size >= MIN_REPORT:
+                            with open(fp, 'rb') as stream:
+                                first = stream.readline(8 * 1024 * 1024 + 2)
+                            meta = json.loads(first)
+                            if meta.get('platform') == 'harmonyos' and meta.get('format') == 'perfcollect-platform-v1':
+                                key = report_key(fp)
+                                cached = lookup(key)
+                                if cached is not None:
+                                    return cached
+                        rows = read_report_rows(fp, verify_evidence=False, chart_view=chart_view)
+                        if key is not None and report_key(fp) == key:
+                            return publish(key, rows)
+                        return rows
                     except Exception as error:
                         return {"error": str(error)}
                 # 按 (mtime_ns, size) 缓存解析结果（2026-08-21）：历史 jsonl 不可变，

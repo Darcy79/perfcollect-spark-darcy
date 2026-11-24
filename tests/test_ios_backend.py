@@ -78,6 +78,14 @@ class IOSBridgeTests(unittest.TestCase):
         self.assertEqual(device['state'], 'device')
         self.assertEqual(device['serial'], 'phone')
         self.assertEqual(device['discovery_state'], 'discovered')
+        self.assertEqual(device['identity'], 'phone')
+        self.adapter.discover.return_value = {'ok': True, 'devices': [
+            {'device_id': 'phone', 'connection_key': key, 'transport': kind,
+             'state': 'discovered', 'model': 'iPhone'}
+            for kind, key in [('usb', 'usb-key'), ('wifi', 'wifi-key')]]}
+        endpoints = self.backend.devices()
+        self.assertEqual([row['identity'] for row in endpoints], ['phone', 'phone'])
+        self.assertEqual([row['serial'] for row in endpoints], ['usb-key', 'wifi-key'])
         self.assertFalse(device['performance_ready'])
 
     def test_discovery_reads_paired_model_without_application_lookup(self):

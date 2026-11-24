@@ -4,6 +4,8 @@ from platform_paths import platform_root, use_backend_source
 from pathlib import Path
 from copy import deepcopy
 import uuid
+import hashlib
+import re
 from datetime import datetime, timezone
 import json
 import time
@@ -69,6 +71,7 @@ class HarmonyBackend:
         self.request_type = CaptureRequest
         self._device_info = {}
         self._discovery_models = {}
+        self._discovery_ids = {}
 
     def reset(self):
         self.close_warmup()
@@ -249,13 +252,53 @@ class HarmonyBackend:
                  "model": None, "transport": getattr(d, 'transport', 'unknown'), "platform": "harmonyos"}
                 for d in devices if not d.is_uart]
         from device_models import populate_models
+        online = {row['serial'] for row in rows if row['state'] == 'device' and row['transport'] in ('usb', 'tcp')}
+        now = time.monotonic()
+        for key in self._discovery_ids.keys() - online:
+            del self._discovery_ids[key]
+        for row in rows:
+            key = row['serial']
+            if key in online:
+                identity, expires = self._discovery_ids.get(key, (None, 0))
+                if now >= expires:
+                    identity = self._physical_identity(key)
+                    self._discovery_ids[key] = (identity, now + 15)
+                row['identity'] = identity
+            if row['transport'] == 'tcp':
+                row['transport'] = 'wifi'
         return populate_models(rows, self._discovery_models, self._discovery_model)
+
+    def _physical_identity(self, serial):
+        from perfcollectharmony.hdc import HdcError
+        try:
+            result = self.client.shell(serial, 'bm get -u', timeout_s=2)
+        except (HdcError, OSError):
+            return None
+        lines = result.stdout.strip().splitlines() if result.ok else []
+        value = lines[-1].strip().lower() if lines else ''
+        if re.fullmatch('[0-9a-f]{64}', value) and len(set(value)) > 1:
+            return hashlib.sha256(value.encode('ascii')).hexdigest()
+        return None
 
     def _discovery_model(self, serial):
         result = self.client.shell(serial, 'param get const.product.model', timeout_s=2)
         return result.stdout.strip() if result.ok else None
 
-    def prepare(self, serial):
+    def connect_endpoint(self, serial):
+        from perfcollectharmony.wireless import TcpEndpoint, ExistingTcpConfig, TcpConnector
+        try:
+            endpoint = TcpEndpoint.parse(serial)
+        except ValueError as exc:
+            raise ValueError('请输入手机无线调试页面显示的 IP 地址和端口。') from exc
+        scope = ExistingTcpConfig(endpoint, str(uuid.uuid4()))
+        result = TcpConnector(self.client, enabled=True).connect(scope)
+        if result['status'] != 'connected_target_observed':
+            raise RuntimeError('无线连接失败，请核对手机无线调试开关、地址和端口。')
+        return endpoint.connect_key
+
+    def prepare(self, serial, expected_identity=None):
+        if expected_identity and self._physical_identity(serial) != expected_identity:
+            raise RuntimeError('设备身份已变化或无法核实，请重新选择连接。')
         self.close_warmup()
         self._device_info.pop(serial, None)
         result = self.adapter.preflight(serial, include_metadata=True)
@@ -266,12 +309,14 @@ class HarmonyBackend:
             raise RuntimeError('Harmony预检返回了不同设备')
         metadata = target.get('metadata') or {}
         from device_specs import nominal_ram
+        transport = (metadata.get('transport') or {}).get('value')
         self._device_info[serial] = {
             'model': (metadata.get('model') or {}).get('value'),
             **nominal_ram('harmonyos', (metadata.get('model') or {}).get('value')),
             'system_version': (metadata.get('os') or {}).get('value'),
             **{k:(metadata.get(k) or {}).get('value') for k in ('cpu_hardware','screen_resolution','ram_total_bytes')},
-            'connection':{'label':(metadata.get('transport') or {}).get('value') or 'HDC'},
+            'connection':{'label': 'Wi-Fi' if transport == 'tcp' else transport or 'HDC',
+                          'transport': 'wifi' if transport == 'tcp' else transport},
             'metadata': deepcopy(metadata),
         }
         network = metadata.get('network_state')
@@ -333,7 +378,15 @@ class HarmonyBackend:
             folder = root / str(uuid.uuid4())
             folder.mkdir(parents=True, exist_ok=False)
             evidence_path = self._save_process_evidence({'folder': folder}, 'app-labels.json', data)
-        warnings = [str(item) for item in (data.get('warning'), data.get('failure')) if item]
+        warnings = []
+        for item in (data.get('warning'), data.get('failure')):
+            if isinstance(item, dict):
+                if item.get('code') == 'device_unavailable':
+                    item = '所选设备的调试连接不可用。恢复连接后，请刷新应用列表。'
+                else:
+                    item = item.get('reason') or item.get('code') or '应用列表查询失败'
+            if item:
+                warnings.append(str(item))
         return {"ok": data["status"] == "complete", "apps": [
             {"pkg": a["package"], "label": a.get('display_name') or a.get('label') or a["package"],
              "label_metadata": a.get('label_metadata'), "foreground": a.get("foreground"),
@@ -361,7 +414,9 @@ class HarmonyBackend:
         if stop.is_set():
             return {'ok':False,'notice':'目标探测已取消。'}
         snapshot = getattr(self, '_app_snapshot', None)
-        if not force and snapshot and snapshot[0] == serial and 0 <= time.monotonic()-snapshot[1] < 5:
+        if (not force and snapshot and snapshot[0] == serial and 0 <= time.monotonic()-snapshot[1] < 5
+                and any(a.get('package') == package and (a.get('pids') or a.get('capture_identity_supported') is False)
+                        for a in snapshot[2].get('apps', []))):
             data = snapshot[2]
         else:
             data = self.adapter.apps(serial, stop_event=stop, include_labels=False)
@@ -369,13 +424,15 @@ class HarmonyBackend:
         if stop.is_set():
             return {'ok':False,'notice':'目标探测已取消。'}
         if data.get('status') != 'complete':
+            if isinstance(data.get('failure'), dict) and data['failure'].get('code') == 'device_unavailable':
+                return {'ok':False,'notice':'所选调试连接已离线。请先恢复连接，再重新探测。'}
             return {'ok':False,'notice':'应用进程读取失败，请重新探测。'}
         app = next((a for a in data.get('apps',[]) if a.get('package') == package), None)
         if app and app.get('capture_identity_supported') is False:
             return {'ok':False,'notice':'此目录条目的采集身份格式尚未支持，不能开始采集。'}
         if not app or not app.get('pids'):
-            return {'ok':False,'notice':'尚未发现该应用的运行主进程。请先在手机打开应用，再点击「重新探测」。'}
-        return {'ok':True,'notice':'已观察到应用主进程；开始采集时会再次校验身份。'}
+            return {'ok':False,'running':False,'notice':'尚未发现该应用的运行主进程。请先在手机打开应用，再点击「重新探测」。'}
+        return {'ok':True,'running':True,'notice':'已观察到应用主进程；开始采集时会再次校验身份。'}
 
     def configure_capture_output(self, path):
         self._capture_path = Path(path)

@@ -158,7 +158,7 @@
         e.stopPropagation();
         toggleCompare(run.name);
       };
-      if (run.format !== 'perfcollect-platform-v1') nameRow.appendChild(cmpBtn);
+      nameRow.appendChild(cmpBtn);
       el.appendChild(nameRow);
       var metaRow = document.createElement('div');
       metaRow.className = 'run-meta';
@@ -236,6 +236,15 @@
     input.select();   // 全选，方便直接覆盖
   }
 
+  function revealReport(root, seq) {
+    void root.offsetWidth;
+    requestAnimationFrame(function () {
+      if (seq !== loadingSeq) return;
+      root.classList.remove('report-entering');
+      root.classList.add('report-reveal');
+    });
+  }
+
   function selectRun(name) {
     selected = name;
     // v36 修复：loadRuns 有签名检测（无变化直接 return），点击记录后列表高亮不会
@@ -256,6 +265,8 @@
     var hiddenCards = hiddenPlatform.querySelector('.platform-metric-grid');
     if (hiddenCards) window.PerfPlatformCards.dispose(hiddenCards);
     hiddenPlatform.style.display = 'none';
+    hiddenPlatform.classList.remove('report-reveal');
+    hiddenPlatform.classList.add('report-entering');
     if (platformChart) { platformChart.dispose(); platformChart = null; }
     var labelEl = document.getElementById('report-label-timeline');
     if (labelEl) {
@@ -263,7 +274,7 @@
       labelEl.classList.add('label-pending');
     }
     setPlaceholder(PH_LOADING, true);
-    fetch('/api/report?view=charts&name=' + encodeURIComponent(name)).then(function (r) { return r.json(); })
+    fetchChartRows(name)
       .then(function (rows) {
         if (seq !== loadingSeq) return;   // 已有更新的加载，丢弃慢响应
         // 业务层错误：服务端返回 {"error": ...}（bad name/路径/文件缺失等），单独提示
@@ -285,6 +296,7 @@
         }
         if (displayFormat === 'perfcollect-platform-v1') {
           renderPlatformReport(rows, name);
+          revealReport(hiddenPlatform, seq);
           setPlaceholder(PH_DEFAULT, false);
           return;
         }
@@ -391,11 +403,7 @@
         function revealLabels() {
           if (labelRevealed || seq !== loadingSeq) return;
           labelRevealed = true;
-          requestAnimationFrame(function () {
-            if (seq !== loadingSeq || !labelEl) return;
-            labelEl.classList.remove('label-pending');
-            labelEl.classList.add('label-reveal');
-          });
+          window.PerfCharts.revealHistoryLabels(labelEl,function(){return seq===loadingSeq;});
         }
         // 模式1：加载 logcat 事件标注层（场景/console 事件叠加到曲线）
         fetch('/api/events?name=' + encodeURIComponent(name)).then(function (r) { return r.json(); })
@@ -446,12 +454,7 @@
         }
         // 图表在可测量尺寸下已 setOption，下一帧只渐变整块透明度；
         // loadingSeq 防止快速连点时旧报告的回调让新报告提前显现。
-        void bodyEl.offsetWidth;
-        requestAnimationFrame(function () {
-          if (seq !== loadingSeq) return;
-          bodyEl.classList.remove('report-entering');
-          bodyEl.classList.add('report-reveal');
-        });
+        revealReport(bodyEl, seq);
       }).catch(function (e) {
         if (seq !== loadingSeq) return;
         bodyEl.style.display = 'none';
@@ -486,11 +489,15 @@
   // ============ v49（需求 C）：双报告对比（轻量版：两列 KPI + 差值着色） ============
   // 轻量版只做并排 KPI 对比 + Δ 方向着色，不做曲线同图叠加（完整版后续再说）。
   // 排序约定：按采集时间戳排序，较旧 = "上次"（左列），较新 = "本次"（右列）。
+  function fetchChartRows(name) {
+    return fetch('/api/report?view=charts&name=' + encodeURIComponent(name) + '&compact=1')
+      .then(function(response){return response.json();});
+  }
+
   function renderPlatformReport(rows, name) {
     var box = document.getElementById('platform-report');
     var oldCards=box.querySelector('.platform-metric-grid');if(oldCards)window.PerfPlatformCards.dispose(oldCards);
     box.textContent = ''; box.style.display = 'block';
-    document.getElementById('compare-panel').style.display = 'none';
     var model=window.PerfReportModel.fromRows(rows), samples=model.samples, end=model.end;
     var title = document.createElement('h2');
     var record=allRuns.find(function(r){return r.name===name;});
@@ -564,10 +571,7 @@
   }
 
   function toggleCompare(name) {
-    var record = allRuns.filter(function (r) { return r.name === name; })[0];
-    if (record && record.format === 'perfcollect-platform-v1') {
-      toast('该报告保留原平台口径，暂不参与 Android KPI 对比', 'err'); return;
-    }
+    ++compareSeq;
     var idx = compareSel.indexOf(name);
     if (idx >= 0) {
       compareSel.splice(idx, 1);   // 取消选择
@@ -587,6 +591,7 @@
   }
 
   function clearCompare() {
+    ++compareSeq;
     compareSel = [];
     renderRuns();
     var panel = document.getElementById('compare-panel');
@@ -636,16 +641,24 @@
     panel.style.display = 'block';
 
     var loads = sel.map(function (name) {
-      return fetch('/api/report?view=charts&name=' + encodeURIComponent(name)).then(function (r) { return r.json(); });
+      return fetchChartRows(name);
     });
     Promise.all(loads).then(function (results) {
       if (seq !== compareSeq) return;   // 已有更新的对比请求，丢弃慢响应
       if (!Array.isArray(results[0]) || !Array.isArray(results[1])) {
-        toast('对比数据读取失败', 'err');
-        return;
+        throw new Error('报告数据无效');
       }
-      var s0 = window.PerfCharts.computeStats(window.PerfCharts.prepareRows(results[0]).rows);
-      var s1 = window.PerfCharts.computeStats(window.PerfCharts.prepareRows(results[1]).rows);
+      var stats = results.map(function(rows){
+        if (!rows.length) throw new Error('报告为空');
+        if (rows[0].format !== 'perfcollect-platform-v1')
+          return window.PerfCharts.computeStats(window.PerfCharts.prepareRows(rows).rows);
+        var model = window.PerfReportModel.fromRows(rows), points = model.points;
+        var scale = {ns:1e-9,us:1e-6,ms:.001,s:1}[model.unit];
+        return {platform:rows[0].platform, frame_tails:window.PerfCharts.frameTails(points),
+          count:model.samples.length, durS:points.length && scale ? (points[points.length-1].time-points[0].time)*scale : 0,
+          summaries:window.PerfPlatformCards.summaryItems(model.descriptors,points,model.changed)};
+      });
+      var s0=stats[0], s1=stats[1];
       var meta0 = allRuns.filter(function (r) { return r.name === oldName; })[0] || {};
       var meta1 = allRuns.filter(function (r) { return r.name === newName; })[0] || {};
 
@@ -661,6 +674,20 @@
         { label: '采集时长', get: function (s) { return s.durS; }, unit: '', digits: null, higherBetter: null, asDuration: true },
         { label: '采样点数', get: function (s) { return s.count; }, unit: '', digits: 0, higherBetter: null },
       ];
+
+      if (s0.platform || s1.platform) {
+        ROWS = ROWS.filter(function(row){return row.asDuration || row.label==='帧时间 P95' || row.label==='采样点数';});
+        ['low1','low5'].forEach(function(key,i){
+          ROWS.push({label:i?'5% Low':'1% Low', get:function(s){return s.frame_tails[key];},unit:' FPS',higherBetter:true});
+        });
+        if (s0.platform && s0.platform===s1.platform) {
+          s0.summaries.forEach(function(item){
+            var match=s1.summaries.find(function(x){return x.key===item.key && x.field===item.field &&
+              x.label===item.label && x.unit===item.unit && x.signature===item.signature;});
+            if(match)ROWS.push({label:item.label,get:function(s){return s===s0?item.numericValue:match.numericValue;},unit:item.unit,higherBetter:null});
+          });
+        }
+      }
 
       function cellHtml(s, row) {
         if (row.asDuration) return fmtDuration(row.get(s));
@@ -678,9 +705,9 @@
           ? ''   // 时长差值省略（头部已显示各自时长）
           : (delta == null ? '—' : (delta > 0 ? '+' : '') + Number(delta).toFixed(row.digits != null ? row.digits : 1));
         return '<div class="cmp-row">' +
-          '<div class="cmp-label">' + row.label + '</div>' +
-          '<div class="cmp-val">' + cellHtml(s0, row) + '</div>' +
-          '<div class="cmp-val">' + cellHtml(s1, row) + '</div>' +
+          '<div class="cmp-label">' + escHtml(row.label) + '</div>' +
+          '<div class="cmp-val">' + escHtml(cellHtml(s0, row)) + '</div>' +
+          '<div class="cmp-val">' + escHtml(cellHtml(s1, row)) + '</div>' +
           '<div class="cmp-delta ' + dClass + '">' + dText + '</div>' +
           '</div>';
       }).join('');
@@ -707,7 +734,7 @@
       if (closeBtn) closeBtn.onclick = clearCompare;
     }).catch(function (e) {
       if (seq !== compareSeq) return;
-      toast('对比数据读取失败', 'err');
+      panel.textContent = '对比数据读取失败';
     });
   }
 
@@ -794,11 +821,10 @@
       }
     }
 
-    window.PerfCharts.setPinHook(function (snapshot) {
-      var bar = document.getElementById('pin-snapshot');
+    function presentHistoryPin(snapshot, bar, chartSelector, offsetOwner) {
       if (!bar) return;   // index.html 无该容器，天然无行为
       clearAnimation();
-      var anchor = Array.prototype.find.call(document.querySelectorAll('#report-body .chart'), function (chart) {
+      var anchor = Array.prototype.find.call(document.querySelectorAll(chartSelector), function (chart) {
         var rect = chart.getBoundingClientRect();
         return rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight;
       });
@@ -807,19 +833,25 @@
       if (!snapshot) {
         if (bar.classList.contains('show')) animateSnapshot(bar, false);
         bar.classList.remove('show');
+        bar.hidden=true;
         bar.textContent = '';
       } else {
+        bar.hidden=false;
         bar.innerHTML=window.PerfCharts.pinSnapshotHtml(snapshot);
         bar.classList.add('show');
         animateSnapshot(bar, true);
       }
-      if (body) body.style.setProperty('--snap-h', snapshot ? (bar.offsetHeight + 10) + 'px' : '0px');
+      if (offsetOwner) offsetOwner.style.setProperty('--snap-h', snapshot ? (bar.offsetHeight + 10) + 'px' : '0px');
       if (anchor) {
         var delta = anchor.getBoundingClientRect().top - before;
         var scroller = window.matchMedia && window.matchMedia('(min-width:901px)').matches
           ? document.querySelector('.report-main') : window;
         if (delta) scroller.scrollBy({top:delta, left:0, behavior:'instant'});
       }
+    }
+    window.PerfCharts.presentHistoryPin=presentHistoryPin;
+    window.PerfCharts.setPinHook(function(snapshot){
+      presentHistoryPin(snapshot,document.getElementById('pin-snapshot'),'#report-body .chart',body);
     });
   })();
 

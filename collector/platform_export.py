@@ -6,7 +6,10 @@ import csv
 import io
 import os
 import tempfile
+import threading
+import logging
 from itertools import chain
+from contextlib import ExitStack
 from metric_registry import event_samples
 
 
@@ -28,6 +31,12 @@ def ensure_report_exports(report):
         return
     # Offline charts and CSV are derived from normalized observations. The ZIP
     # export independently verifies the raw evidence before including it.
+    from history_chart_cache import MIN_REPORT, report_key
+    key = (report_key(report) if meta.get('platform') == 'harmonyos' and
+           report.stat().st_size >= MIN_REPORT and any(p.suffix == '.html' for p, _ in missing) else None)
+    if key is not None:
+        _stream_harmony_exports(report, missing, key)
+        return
     rows = read_report_rows(report, verify_evidence=False)
     if not rows or rows[-1].get('event') != 'session_end':
         return
@@ -35,47 +44,212 @@ def ensure_report_exports(report):
         with tempfile.NamedTemporaryFile(dir=report.parent, delete=False, suffix='.tmp') as tmp:
             temporary = Path(tmp.name)
         try:
-            temporary.write_bytes(render(rows).encode('utf-8'))
-            try:
-                # Both operations publish a complete file and refuse to overwrite an existing export.
-                if os.name == 'nt':
-                    os.rename(temporary, dest)
-                else:
-                    os.link(temporary, dest)
-            except FileExistsError:
-                if not dest.is_file():
-                    raise
+            if dest.suffix == '.csv':
+                with temporary.open('w', encoding='utf-8-sig', newline='') as stream:
+                    if meta.get('platform') == 'harmonyos':
+                        write_harmony_csv(chart_report_rows(rows, compact=True), stream)
+                    else:
+                        write_platform_csv(rows, stream)
+            else:
+                temporary.write_bytes(render(rows).encode('utf-8'))
+            _publish_export(temporary, dest)
         finally:
             temporary.unlink(missing_ok=True)
 
 
+def _publish_export(temporary, dest):
+    try:
+        if os.name == 'nt':
+            os.rename(temporary, dest)
+        else:
+            os.link(temporary, dest)
+    except FileExistsError:
+        if not dest.is_file():
+            raise
+
+
+class _UnfinishedRecording(Exception):
+    pass
+
+
+class RecordingExport:
+    """Follow the durable file boundary without queuing samples on the capture thread."""
+    def __init__(self, report):
+        self.report = Path(report)
+        self.changed = threading.Condition()
+        self.boundary = 0
+        self.closed = False
+        self.complete = False
+        self.worker = None
+
+    def advance(self, offset):
+        from history_chart_cache import MIN_REPORT
+        if self.closed or offset < MIN_REPORT or offset - self.boundary < 128 * 1024:
+            return
+        with self.changed:
+            self.boundary = offset
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._run, daemon=True)
+                try:
+                    self.worker.start()
+                except (OSError, RuntimeError):
+                    self.worker = None
+                    self.closed = True
+                    logging.getLogger(__name__).exception('Report preparation deferred to stop')
+                    return
+            self.changed.notify()
+
+    def _available(self, position):
+        with self.changed:
+            self.changed.wait_for(lambda: self.closed or self.boundary > position)
+            if self.closed and not self.complete:
+                raise _UnfinishedRecording
+            return self.boundary
+
+    def _run(self):
+        try:
+            missing = [(self.report.with_suffix(ext), None) for ext in ('.csv', '.html')]
+            _stream_harmony_exports(self.report, missing, None, self._available)
+        except _UnfinishedRecording:
+            pass
+        except Exception:
+            logging.getLogger(__name__).exception('Incremental report export deferred to finalization')
+
+    def finish(self, complete):
+        if self.worker is not None:
+            with self.changed:
+                try:
+                    self.boundary = self.report.stat().st_size
+                    self.complete = complete
+                finally:
+                    self.closed = True
+                    self.changed.notify()
+            self.worker.join()
+
+
+def _stream_harmony_exports(report, missing, key, available=None):
+    """Project batches once and derive both local exports from the finished projection."""
+    from platform_capture import read_events
+    from platform_evidence import requires_archive
+    from history_chart_cache import publish, report_key
+    with ExitStack() as stack:
+        paths = {}
+        for dest, _ in missing:
+            with tempfile.NamedTemporaryFile(dir=report.parent, delete=False, suffix='.tmp') as tmp:
+                paths[dest.suffix] = Path(tmp.name)
+            stack.callback(paths[dest.suffix].unlink, missing_ok=True)
+        csv_file = (stack.enter_context(paths['.csv'].open('w', newline='', encoding='utf-8-sig'))
+                    if '.csv' in paths else None)
+        events = read_events(report, available=available)
+        if available is None:
+            packed = chart_report_rows(events, compact=True)
+        else:
+            # Hold only the descriptor table between batches. Materialize the
+            # much smaller chart projection once, after the producer has closed.
+            with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as spool:
+                projected = _chart_rows(events, compact=True)
+                meta = next(projected)
+                for row in projected:
+                    spool.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
+                spool.seek(0)
+                packed = [meta]
+                packed.extend(json.loads(line) for line in spool)
+        if not packed or packed[-1]['event'] != 'session_end':
+            return
+        if requires_archive(packed):
+            packed[0]['evidence_status'] = {'complete': False, 'verification_pending': True,
+                                            'reason': '图表已读取；完整原始证据可单独校验'}
+        html = _platform_html(export_model(packed), packed[0]['chart_metric_templates'], None)
+        paths['.html'].write_bytes(html.encode('utf-8'))
+        if csv_file:
+            write_harmony_csv(packed, csv_file)
+            csv_file.close()
+        for dest, _ in missing:
+            _publish_export(paths[dest.suffix], dest)
+        final_key = report_key(report)
+        if key is None or key == final_key:
+            publish(final_key, packed)
+
+def write_harmony_csv(packed, stream):
+    """Analysis sheet: one row per observation. Keep scope and unit changes distinct."""
+    templates = packed[0]['chart_metric_templates']
+    columns = {}
+    indices = {}
+    samples = [s for row in packed for s in event_samples(row)]
+    for sample in samples:
+        for key, (index, _) in sample['metrics'].items():
+            pair = (key, index)
+            if pair not in indices:
+                descriptor = templates[index]
+                signature = (key, descriptor.get('unit'), descriptor.get('scope'),
+                             descriptor.get('source'), descriptor.get('statistic'))
+                indices[pair] = columns.setdefault(signature, len(columns))
+    writer = csv.writer(stream)
+    header = ['sample_id', 'source_time', 'time_unit', 'clock_domain']
+    for key, unit, scope, source, statistic in columns:
+        header.append(_csv_cell(' | '.join(str(v or '') for v in (key, unit, scope, source, statistic))))
+    writer.writerow(header)
+    for sample in samples:
+        stamp = sample['source_timestamp']
+        values = [None] * len(columns)
+        for key, (index, fields) in sample['metrics'].items():
+            value = fields.get('value')
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+            values[indices[key, index]] = _csv_cell(value)
+        writer.writerow([_csv_cell(sample.get('sample_id')), _csv_cell(stamp['value']),
+                         _csv_cell(stamp['unit']), _csv_cell(stamp.get('clock_domain')), *values])
+
+
+def render_report_csv(rows):
+    if rows[0].get('platform') != 'harmonyos':
+        return render_platform_csv(rows)
+    stream = io.StringIO(newline='')
+    write_harmony_csv(chart_report_rows(rows, compact=True), stream)
+    return '\ufeff' + stream.getvalue()
+
+
 def render_platform_csv(rows):
     """Long-form raw observations, preserving each metric's native semantics."""
-    model = export_model(rows)
     stream = io.StringIO(newline='')
+    write_platform_csv(rows, stream)
+    return '\ufeff' + stream.getvalue()
+
+
+def write_platform_csv(rows, stream):
+    model = export_model(rows)
     writer = csv.writer(stream)
     has_scope_reason = any(metric.get('scope_reason') for sample in model['samples']
                            for metric in sample['metrics'].values())
+    _csv_header(writer, has_scope_reason)
+    for sample in model['samples']:
+        _csv_sample(writer, sample, has_scope_reason)
+
+
+def _csv_header(writer, has_scope_reason):
     writer.writerow(('sample_id', 'source_time', 'time_unit', 'clock_domain',
                      'metric', 'label', 'value', 'unit', 'scope', 'source', 'statistic', 'reason',
                      'aggregation_weight', 'native_window') + (('scope_reason',) if has_scope_reason else ()))
-    def cell(value):
-        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
-            return "'" + value
-        return value
-    for sample in model['samples']:
-        stamp = sample['source_timestamp']
-        for key, metric in sample['metrics'].items():
-            row = (sample.get('sample_id'), stamp['value'], stamp['unit'], stamp.get('clock_domain'),
-                   key, (metric.get('view') or {}).get('label', metric.get('display_name', key)),
-                   metric.get('value'), metric.get('unit'), metric.get('scope'), metric.get('source'),
-                   metric.get('statistic'), metric.get('reason'),
-                   (metric.get('aggregation') or {}).get('weight'),
-                   json.dumps(metric['native_window'], ensure_ascii=False, sort_keys=True) if 'native_window' in metric else None)
-            if has_scope_reason:
-                row += (metric.get('scope_reason'),)
-            writer.writerow([cell(value) for value in row])
-    return '\ufeff' + stream.getvalue()
+
+
+def _csv_cell(value):
+    if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
+        return "'" + value
+    return value
+
+
+def _csv_sample(writer, sample, has_scope_reason):
+    stamp = sample['source_timestamp']
+    for key, metric in sample['metrics'].items():
+        row = (sample.get('sample_id'), stamp['value'], stamp['unit'], stamp.get('clock_domain'),
+               key, (metric.get('view') or {}).get('label', metric.get('display_name', key)),
+               metric.get('value'), metric.get('unit'), metric.get('scope'), metric.get('source'),
+               metric.get('statistic'), metric.get('reason'),
+               (metric.get('aggregation') or {}).get('weight'),
+               json.dumps(metric['native_window'], ensure_ascii=False, sort_keys=True) if 'native_window' in metric else None)
+        if has_scope_reason:
+            row += (metric.get('scope_reason'),)
+        writer.writerow([_csv_cell(value) for value in row])
 
 
 def export_model(rows):
@@ -116,20 +290,57 @@ def chart_sample(sample):
     return projected
 
 
-def chart_report_rows(rows):
+class ChartMetricPacker:
+    """Store repeated chart metadata once, preserving per-observation changes."""
+    def __init__(self):
+        self.templates = []
+        self.previous = {}
+        self.indices = {}
+
+    def pack(self, sample):
+        packed = {}
+        for key, metric in sample['metrics'].items():
+            values = {k: metric[k] for k in ('value', 'raw', 'aggregation') if k in metric}
+            descriptor = {k: v for k, v in metric.items() if k not in values}
+            prior = self.previous.get(key)
+            if prior is None or prior[0] != descriptor:
+                signature = json.dumps(descriptor, ensure_ascii=False, allow_nan=False,
+                                       separators=(',', ':'), sort_keys=True)
+                index = self.indices.get(signature)
+                if index is None:
+                    index = len(self.templates)
+                    self.templates.append(descriptor)
+                    self.indices[signature] = index
+                self.previous[key] = (descriptor, index)
+            else:
+                index = prior[1]
+            packed[key] = [index, values]
+        return {**sample, 'metrics': packed}
+
+
+def chart_report_rows(rows, compact=False):
+    return list(_chart_rows(rows, compact))
+
+
+def _chart_rows(rows, compact):
     stream = iter(rows)
     meta = next(stream, None)
     if meta is None:
         return []
     if meta.get('format') != 'perfcollect-platform-v1':
-        return list(chain([meta], stream))
-    result = [meta]
+        yield from chain([meta], stream)
+        return
+    packer = ChartMetricPacker() if compact else None
+    if packer:
+        meta = {**meta, "chart_metric_templates": packer.templates}
+    yield meta
     for row in stream:
         kind = row.get('event')
         payload = row.get('payload') or {}
         samples = event_samples(row)
         if samples:
-            body = {'samples': [chart_sample(s) for s in samples]}
+            projected = (chart_sample(s) for s in samples)
+            body = {'samples': [packer.pack(s) for s in projected] if packer else list(projected)}
             if kind == 'diagnostic':
                 body['kind'] = payload['kind']
         elif kind == 'session_end':
@@ -141,30 +352,23 @@ def chart_report_rows(rows):
             body = {'kind': payload['kind'], 'observation': payload['observation']}
         else:
             continue
-        result.append({'event': kind, 'payload': body})
-    return result
+        yield {'event': kind, 'payload': body}
 
 
 def render_platform_html(rows, assets_dir=None):
-    model = export_model(chart_report_rows(rows))
+    model = export_model(rows)
+    model['end'] = {k: v for k, v in model['end'].items() if k in (
+        'status', 'reason', 'failure', 'capability_status', 'sample_count', 'batch_count')}
     # The standalone viewer consumes normalized metrics and frame intervals.
     # Per-metric native evidence remains in the original session JSONL.
-    templates = {}
-    descriptor_fields = ('unit', 'display_name', 'sampling', 'scale', 'scope', 'scope_reason',
-                         'semantic_status', 'source', 'source_version', 'statistic', 'view', 'window')
-    samples = []
-    for sample in model['samples']:
-        metrics = {}
-        for key, metric in sample['metrics'].items():
-            values = {k: v for k, v in metric.items() if k not in ('native_observation', 'native_window')}
-            descriptor = {k: values.pop(k) for k in descriptor_fields if k in values}
-            signature = json.dumps(descriptor, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-            if signature not in templates:
-                templates[signature] = len(templates)
-            metrics[key] = [templates[signature], values]
-        samples.append({**sample, 'metrics': metrics})
-    model['samples'] = samples
-    model['metric_templates'] = [json.loads(signature) for signature in templates]
+    packer = ChartMetricPacker()
+    model['samples'] = [packer.pack(chart_sample(sample)) for sample in model['samples']]
+    return _platform_html(model, packer.templates, assets_dir)
+
+
+def _platform_html(model, templates, assets_dir):
+    model['metric_templates'] = templates
+    model['meta'] = {k: v for k, v in model['meta'].items() if k != 'chart_metric_templates'}
     assets = Path(assets_dir) if assets_dir else Path(__file__).resolve().parents[1] / 'web' / 'assets'
     def script(name):
         return re.sub(r'</script', r'<\\/script', (assets / name).read_text(encoding='utf-8'), flags=re.I)

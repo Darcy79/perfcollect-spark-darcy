@@ -36,6 +36,64 @@ class PlatformExportTests(unittest.TestCase):
         self.assertNotIn('evidence', json.dumps(projected))
         self.assertEqual(sample['native'], 'evidence')
 
+    def test_history_cache_follows_finished_report_content(self):
+        from unittest.mock import patch
+        from history_chart_cache import lookup, publish, report_key
+        with tempfile.TemporaryDirectory() as root, patch('history_chart_cache.tempfile.gettempdir', return_value=root):
+            path = Path(root) / 'capture.jsonl'
+            path.write_bytes(b'first')
+            first = report_key(path)
+            rows = report()
+            publish(first, rows[:-1])
+            self.assertIsNone(lookup(first))
+            payload = publish(first, rows)
+            self.assertEqual(json.loads(payload), rows)
+            self.assertEqual(lookup(first), payload)
+            path.write_bytes(b'later')
+            self.assertIsNone(lookup(report_key(path)))
+            with patch('history_chart_cache.MAX_CACHE', 1):
+                publish(report_key(path), rows)
+            self.assertIsNone(lookup(first))
+
+    def test_live_export_waits_for_durable_end_and_preserves_late_scope(self):
+        from platform_export import RecordingExport, render_platform_csv
+        from unittest.mock import patch
+        rows = report()
+        first = {'source_timestamp': {'value': 1, 'unit': 'ms'}, 'metrics': {'cpu': {'value': 12}}}
+        second = {'source_timestamp': {'value': 2, 'unit': 'ms'},
+                  'metrics': {'cpu': {'value': None, 'scope_reason': 'unknown'}}}
+        rows.insert(1, {'event':'diagnostic','payload':{'context':'x' * (140 * 1024)}})
+        for i, sample in enumerate((first, second), 2):
+            rows.insert(i, {'event':'sample_batch','payload':{'samples':[sample]}})
+        with tempfile.TemporaryDirectory() as root, patch('history_chart_cache.MIN_REPORT', 1), patch('history_chart_cache.publish'):
+            path = Path(root) / 'capture.jsonl'
+            for completed in (False, True):
+                job = RecordingExport(path)
+                with path.open('wb') as fp:
+                    for row in rows:
+                        fp.write(json.dumps(row).encode() + b'\n')
+                        fp.flush()
+                        job.advance(fp.tell())
+                self.assertFalse(path.with_suffix('.csv').exists())
+                job.finish(completed)
+                self.assertEqual(path.with_suffix('.html').is_file(), completed)
+                self.assertEqual(path.with_suffix('.csv').is_file(), completed)
+            import csv
+            from platform_export import render_report_csv
+            sheet = path.with_suffix('.csv').read_text('utf-8-sig').splitlines()
+            header, point, missing = list(csv.reader(sheet))
+            self.assertTrue(header[-1].startswith('cpu |'))
+            self.assertEqual(point[1:], ['1', 'ms', '', '12'])
+            self.assertEqual(missing[1:], ['2', 'ms', '', ''])
+            self.assertEqual(path.with_suffix('.csv').read_bytes(), render_report_csv(rows).encode('utf-8'))
+            self.assertIn('unknown', render_platform_csv(rows))
+            second['metrics']['cpu'].update(value=0, scope='device', unit='%')
+            second['metrics']['late'] = {'value': '=unsafe'}
+            wide = list(csv.reader(render_report_csv(rows).lstrip('\ufeff').splitlines()))
+            self.assertEqual(wide[1][4:], ['12', '', ''])
+            self.assertEqual(wide[2][4:], ['', '0', "'=unsafe"])
+            self.assertIn('device', wide[0][5])
+
     def test_unfinished_and_android_legacy_are_not_mislabeled(self):
         with self.assertRaisesRegex(ValueError,'尚未收尾'):export_model(report()[:1])
         with self.assertRaisesRegex(ValueError,'仅支持'):export_model([{'event':'meta'}])

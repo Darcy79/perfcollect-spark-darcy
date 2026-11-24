@@ -42,7 +42,7 @@ def storage_record(value, raw):
     if value.get('event') != 'sample_batch':
         return raw
     compressed = encoded({'event': 'compressed_event', 'encoding': STORAGE_ENCODING,
-                          'size': len(raw), 'data': base64.b64encode(zlib.compress(raw, 1)).decode('ascii')})
+                          'size': len(raw), 'data': base64.b64encode(zlib.compress(raw, 3)).decode('ascii')})
     return compressed if len(compressed) < len(raw) else raw
 
 
@@ -380,11 +380,16 @@ class BatchReceiver:
         self.stream.close()
 
 
-def read_events(path):
+def read_events(path, *, available=None):
     """Reject truncated/oversized lines instead of presenting a successful report."""
     with open(path, "rb") as stream:
         limit, first, compressed = MAX_BYTES, True, False
+        boundary = 0
         while True:
+            if available is not None and stream.tell() >= boundary:
+                boundary = available(stream.tell())
+                if boundary <= stream.tell():
+                    return
             line = stream.readline(limit + 2)
             if not line:
                 return
@@ -441,7 +446,7 @@ def read_report_rows(path, *, verify_evidence=True, chart_view=False):
                 if verify_evidence:
                     raise ValueError('完整证据校验需要原始报告行')
                 from platform_export import chart_report_rows
-                rows = chart_report_rows(read_events(path))
+                rows = chart_report_rows(read_events(path), compact=chart_view=='compact' and record.get('platform')=='harmonyos')
             else:
                 rows = list(read_events(path))
             if rows[0].get("platform") == "ios":

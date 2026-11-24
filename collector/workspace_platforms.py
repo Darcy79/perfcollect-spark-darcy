@@ -13,7 +13,7 @@ class PreparationCapabilities:
     application_scenes: tuple[tuple[str, str, str, str], ...] = ()
 
     def __post_init__(self):
-        if not self.connection_modes or not set(self.connection_modes) <= {'existing', 'usb', 'wifi_setup'}:
+        if not self.connection_modes or not set(self.connection_modes) <= {'existing', 'usb', 'wifi', 'wifi_setup', 'wifi_endpoint'}:
             raise ValueError('Invalid connection modes')
         if not self.target_modes or not set(self.target_modes) <= {'application', 'process'}:
             raise ValueError('Invalid target modes')
@@ -49,7 +49,7 @@ class WorkspacePlatform:
     wireless_ready_message: str = '无线连接已准备，请选择采集目标。'
 
     def prepare_error(self, wireless):
-        if wireless and 'wifi_setup' not in self.capabilities.connection_modes:
+        if wireless and not {'wifi_setup', 'wifi_endpoint'}.intersection(self.capabilities.connection_modes):
             return self.wireless_error or '此平台未提供无线连接配置能力。'
         return None
 

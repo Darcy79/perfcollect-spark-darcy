@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=206">
+<link rel="stylesheet" href="/assets/style.css?v=215">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -54,7 +54,7 @@
         <span class="hint-btn" id="hint-btn" title="操作说明">?</span>
         <div class="hint-card" id="hint-card">
           <b>悬停图表</b>：未锁定时白色贯穿线与数据提示跨图同步<br>
-          <b>点击图表</b>：锁定蓝色贯穿线，数值统一在顶部展示（再点同点 / 双击解锁）<br>
+          <b>点击图表</b>：锁定蓝色贯穿线，数值统一在顶部展示（点另一时刻移点，同点再点、双击或 Esc 解锁）<br>
           <b>图例(右上角)</b>：点击可切换该条曲线显示/隐藏，自选要看的指标<br>
           <b>虚线标注</b>：蓝色=日志/进程重启、橙色=进程退出、红色=崩溃/ANR/系统回收；完整堆栈保存在同目录 `.crash.log`<br>
           <b>↕ 拖动卡片</b>：调整图表顺序（自动记住）<br>
@@ -121,9 +121,9 @@
 <!-- v48（UI优化 3.4）：深色 toast 浮层（替代失败类 alert） -->
 <div class="pd-toast" id="pd-toast"></div>
 
-<script src="/assets/echarts.min.js?v=206"></script>
-<script src="/assets/app.js?v=206"></script>
-<script src="/assets/report_actions.js?v=206"></script>
-<script src="/assets/report.js?v=206"></script>
+<script src="/assets/echarts.min.js?v=215"></script>
+<script src="/assets/app.js?v=215"></script>
+<script src="/assets/report_actions.js?v=215"></script>
+<script src="/assets/report.js?v=215"></script>
 </body>
 </html>

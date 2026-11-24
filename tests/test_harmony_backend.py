@@ -195,6 +195,7 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.backend.adapter.apps.return_value = {}
         self.backend._device_info = {}
         self.backend._discovery_models = {}
+        self.backend._discovery_ids = {}
         self.backend.set_process_evidence_root(self.temp.name)
 
     def test_devices_keep_offline_and_exclude_uart(self):
@@ -234,6 +235,8 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.assertEqual(data['warnings'], ['foreground unknown'])
         self.backend.adapter.apps.return_value = {'status':'failed', 'apps':[], 'failure':'permission denied'}
         self.assertFalse(self.backend.apps('device')['ok'])
+        self.backend.adapter.apps.return_value['failure'] = {'code':'device_unavailable', 'reason':'explicit selected device is unavailable'}
+        self.assertIn('恢复连接', self.backend.apps('device')['error'])
 
     def test_apps_save_original_label_query_without_extra_queries(self):
         import json
@@ -264,7 +267,7 @@ class HarmonyBridgeTests(unittest.TestCase):
         not_running=self.backend.application_readiness('device','example.app',threading.Event())
         self.assertFalse(not_running['ok'])
         self.assertIn('先在手机打开',not_running['notice'])
-        self.backend.adapter.apps.assert_called_once()
+        self.assertEqual(self.backend.adapter.apps.call_count, 2)
         self.backend.adapter.apps.return_value={'status':'complete','apps':[
             {'package':'example.app','pids':[42]}]}
         ready=self.backend.application_readiness('device','example.app',threading.Event(),force=True)

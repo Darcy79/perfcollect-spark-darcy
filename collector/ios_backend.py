@@ -388,7 +388,8 @@ class IOSBackend:
         self._check_environment()
         result = self._checked(self.adapter.discover(timeout_s=10))
         # Preserve synthetic/unavailable states; never present a fixture as a phone.
-        rows = [{**d, 'serial': d.get('device_id') or d.get('serial'),
+        rows = [{**d, 'serial': d.get('connection_key') or d.get('device_id') or d.get('serial'),
+                 'identity': d.get('device_id') if self.execution == 'device_capture' else None,
                  'state': 'device' if self.execution == 'device_capture' and d.get('state') == 'discovered' else d.get('state'),
                  'discovery_state': d.get('state'), 'performance_ready': False}
                 for d in result['devices']]

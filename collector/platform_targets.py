@@ -41,6 +41,8 @@ class PlatformProcessTargets:
                     ready = self.backend.application_readiness(self.serial, package, self.stop, force=force)
                     if not isinstance(ready, dict) or type(ready.get('ok')) is not bool:
                         raise ValueError('后端未返回明确的应用进程状态。')
+                    if type(ready.get('running')) is bool:
+                        result['target_running'] = ready['running']
                     result.update(ok=ready['ok'], presentation={'notice':ready.get('notice') or '请确认应用运行状态。'})
                 except Exception as exc:
                     result.update(ok=False, presentation={'notice':str(exc)})

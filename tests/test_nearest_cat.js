@@ -845,7 +845,7 @@ const actionChecks = [];
   const connectionCode = source.slice(source.indexOf('  function selectedPreparationDevice('), source.indexOf("  wzEl('cp-mode-usb').onclick"));
   const connect = new Function('document', 'device', 'mode', 'pending', 'platform', 'caps', `
     var currentPlatform = platform || 'android';
-    var preparationCapabilities = caps === undefined ? {connection_modes: currentPlatform === 'harmonyos' ? ['existing'] : ['usb','wifi_setup']} : caps;
+    var preparationCapabilities = caps === undefined ? {connection_modes: currentPlatform === 'harmonyos' ? ['usb','wifi'] : ['usb','wifi_setup']} : caps;
     var preparationPrompt = currentPlatform === 'harmonyos' ? '允许HDC调试' : '允许USB调试';
     var preparationDevices = device ? [device] : [], connectionMode = mode;
     var preparationAvailable = true, preparationBusy = false, preparePending = pending;
@@ -891,9 +891,15 @@ const actionChecks = [];
   eq(connection(null,'',false,'harmonyos')['cp-usb'].disabled, true, 'Harmony无在线设备不能继续');
   eq(nodes['cp-mode-usb'].disabled, true, '未知HDC连接不冒充USB');
   eq(connection('usb','usb',false,'harmonyos')['cp-mode-usb'].disabled, false, 'HDC明确USB时可选有线卡片');
-  eq(connection('usb','usb',false,'harmonyos')['cp-wifi-state'].textContent, '暂不支持', '鸿蒙无线禁用原因明确');
+  eq(connection('usb','usb',false,'harmonyos')['cp-wifi-state'].textContent, '未检测到无线连接', '鸿蒙有线连接不冒充无线');
   eq(connection('usb','usb',false,'ios',{connection_modes:['usb']})['cp-connection-modes'].hidden, false, 'iOS同样保留两张连接卡片');
 
+  eq(connection('wifi','wifi',false,'harmonyos')['cp-mode-wifi'].disabled,false,'鸿蒙已连通的无线可选');
+  const appRefresh = new Function(source.slice(source.indexOf('  function refreshedAppList('),source.indexOf('  function loadApps('))+';return refreshedAppList')();
+  const catalog = [{pkg:'game'}, {pkg:'chat'}];
+  eq(appRefresh(catalog,{ok:false,apps:[]}),catalog,'查询失败保留当前设备目录');
+  eq(appRefresh(catalog,{ok:true,listing_scope:'running_only',apps:[{pkg:'game'}]}).length,2,'运行快照不删除其他应用');
+  eq(appRefresh(catalog,{ok:true,apps:[]}).length,0,'完整空目录可删除卸载项');
   const groupCode = source.slice(source.indexOf('  function groupPreparationDevices('),source.indexOf('  function selectedPreparationGroup('));
   const group = new Function('devices', `${groupCode}; return groupPreparationDevices(devices);`);
   const usb = {serial:'USB-A',transport:'usb',state:'device',model:'same',identity:'physical-A'};
@@ -904,6 +910,12 @@ const actionChecks = [];
   eq(group([usb,{...usb,serial:'USB-B'}]).length,2,'重复USB身份歧义时保持独立');
   eq(group([usb,{...wifi,identity:'physical-B'}]).map(g=>g.label).join('/'),'same（设备 1）/same（设备 2）','同型号只用本次设备编号区分');
   eq(group([{...usb,model:usb.serial}])[0].label,'型号未获取','型号字段误带序列号时仍隐藏');
+  const modelCode = source.slice(source.indexOf('  function displayModel('),source.indexOf('  function groupPreparationDevices('));
+  const stepTwo = new Function('status','prep', modelCode + groupCode + ';return displayModel(status,prep);');
+  const prep = {platform:'android', devices:[{...usb,model:'Mi 10'},{...wifi,identity:'other',model:'Other'}],
+    prepared_connection:{selected_serial:usb.serial,device:'new-wifi-endpoint'}};
+  eq(stepTwo({platform:'android',device:'new-wifi-endpoint'},prep),'Mi 10','无线准备完成后沿用所选真机的名称');
+  eq(stepTwo({platform:'android',device:'different'},prep),'型号未获取','连接已更换时不串用旧手机名称');
   const selectGroupCode = source.slice(source.indexOf('  function selectedPreparationGroup('),source.indexOf('  var workspaceSizeAnimation'));
   const selectDeviceCode = source.slice(source.indexOf('  function selectedPreparationDevice('),source.indexOf('  function renderConnectionChoices('));
   const route = new Function('groups','mode', `
@@ -916,6 +928,13 @@ const actionChecks = [];
   eq(route(group([usb,wifi]),'usb'),'USB-A','合并设备选择有线时仍路由到USB序列号');
   eq(route(group([usb,wifi]),'wifi'),'192.168.1.2:5555','合并设备选择无线时路由到无线地址');
 
+  eq(group([usb,{...wifi,state:'Offline',identity:''}]).length,1,'过期的离线端点不再额外列为手机');
+  eq(group([{...usb,state:'Offline',model:null},{...wifi,state:'Offline',model:null}]).length,0,'仅离线端点时不生成编号设备');
+  const appleUsb = {...usb, platform:'ios', model:'iPhone', identity:'udid-A'};
+  const appleWifi = {...wifi, platform:'ios', model:'iPhone', identity:'udid-A'};
+  eq(group([appleUsb,appleWifi]).length,1,'同一iPhone通过两种通道发现，只显示一部');
+  eq(group([appleUsb,{...appleWifi,identity:'udid-B'}]).length,2,'两部同型号iPhone保持独立');
+  eq(route(group([appleUsb,appleWifi]),'wifi'),appleWifi.serial,'iOS双通道契约按选择传递无线端点');
   const candidateCode = source.slice(source.indexOf('  function loadCandidates('), source.indexOf('  function startCapture('));
   const asyncCandidates = new Function('document', `
     var candidateRequest = 0, candidatePending = false, workspacePhase = 'waiting', wzSel = null, wzData;
@@ -1447,6 +1466,12 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
  const cards=window.PerfPlatformCards;
  const items=cards.summaryItems({'fps.object_fixture':{unit:'fps',scope:'process'}},[{time:0,values:{'fps.object_fixture':90}},{time:1,values:{'fps.object_fixture':120}}]);
  eq(items.some(x=>x.label.includes('P95')),false,'窗口FPS不能生成窗内P95');
+}
+{
+ const click=window.PerfCharts.pinClickTarget;
+ eq(click(null,0),0,'首个观测点也可锁定');
+ eq(click(0,12),12,'锁定后点击另一个观测点直接换点');
+ eq(click(12,12),null,'再次点击同一观测点解除锁定');
 }
 // Platform labels share the plot origin; retained windows never rebase labels.
 {

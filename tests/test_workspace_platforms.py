@@ -87,7 +87,7 @@ class WorkspacePlatformTests(unittest.TestCase):
         prep = Preparation(Mock())
         snapshot = prep.snapshot()
         self.assertEqual(snapshot['capabilities']['connection_modes'], ['usb', 'wifi_setup'])
-        self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['existing'])
+        self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['usb', 'wifi', 'wifi_endpoint'])
         self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['usb'])
         self.assertIsNone(prep.backends.ios)
         self.assertIsNone(prep.backends.android_instance)

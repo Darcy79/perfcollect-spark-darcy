@@ -406,14 +406,14 @@ footer a { color: #4fc3f7; text-decoration: none; }
 #report-body { opacity: 1; transition: opacity .34s ease-out; }
 /* 锁定快照改变高度时，由 JS 一次性保持阅读位置，吸顶条不再延迟追赶。 */
 #report-body .global-slider-wrap { transition: opacity .18s, transform .18s; }
-#report-body.report-entering { opacity: 0; }
-#report-body.report-reveal .report-meta {
+:is(#report-body,#platform-report).report-entering { opacity: 0; }
+:is(#report-body,#platform-report).report-reveal .report-meta {
   animation: report-meta-in .42s cubic-bezier(.2,.7,.2,1) both;
 }
-#report-body.report-reveal .summary {
+:is(#report-body,#platform-report).report-reveal .summary {
   animation: report-panel-in .46s .04s ease-out both;
 }
-#report-body.report-reveal .chart-card {
+:is(#report-body,#platform-report).report-reveal .chart-card {
   animation: report-panel-in .5s .1s ease-out both;
 }
 @keyframes report-meta-in {
@@ -426,10 +426,10 @@ footer a { color: #4fc3f7; text-decoration: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   #report-body, .global-slider-wrap { transition-duration: 0.01ms; }
-  #report-body.report-reveal .report-meta,
-  #report-body.report-reveal .summary,
-  #report-body.report-reveal .chart-card,
-  .report-label-timeline.label-reveal .label-track { animation: none !important; }
+  :is(#report-body,#platform-report).report-reveal .report-meta,
+  :is(#report-body,#platform-report).report-reveal .summary,
+  :is(#report-body,#platform-report).report-reveal .chart-card,
+  .label-timeline.label-reveal .label-track { animation: none !important; }
 }
 .placeholder {
   display: flex; align-items: center; justify-content: center;
@@ -515,8 +515,8 @@ footer a { color: #4fc3f7; text-decoration: none; }
   border: 1px solid transparent; border-radius: 6px;
   transition: transform .2s ease, background-color .2s ease,
               border-color .2s ease, box-shadow .2s ease; }
-.report-label-timeline.label-pending { visibility: hidden; }
-.report-label-timeline.label-reveal .label-track {
+.label-timeline.label-pending { visibility: hidden; }
+.label-timeline.label-reveal .label-track {
   animation: label-track-in .48s cubic-bezier(.2,.7,.2,1) both;
 }
 @keyframes label-track-in {
@@ -841,7 +841,9 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .platform-chart-note { color:#78909c; font-size:11px; margin:12px 0; }
 .platform-raw { margin:16px 0; color:#90a4ae; font-size:12px; }
 .platform-raw > summary { cursor:pointer; }
-.platform-time-slider { margin-bottom:16px; }
+.platform-history-timeline { position:sticky; top:var(--snap-h,0px); z-index:15; background:var(--bg,#101820); }
+.platform-history-timeline .platform-time-slider { position:static; margin-bottom:0; }
+.platform-history-timeline .annotation-panel { margin-bottom:0; }
 .platform-time-slider .pd-slider { outline-offset:4px; }
 .platform-extra-metrics { margin-top:16px; border:1px solid #263545; border-radius:8px; padding:10px 12px; }
 .platform-extra-metrics > summary { cursor:pointer; font-size:12px; color:#90a4ae; }
@@ -875,9 +877,8 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 @keyframes platform-panel-in { from {opacity:0;transform:translateY(5px)} to {opacity:1;transform:none} }
 @media (prefers-reduced-motion:no-preference) {
   .run-reveal { animation:platform-panel-in .24s ease-out backwards; }
-  .platform-metric-card { animation:report-panel-in .5s .1s ease-out both; }
-  .platform-metric-grid .summary { animation:report-panel-in .46s .04s ease-out both; }
-  #platform-report > h2 { animation:report-meta-in .42s ease-out both; }
+  #platform-live .platform-metric-card { animation:report-panel-in .5s .1s ease-out both; }
+  #platform-live .platform-metric-grid .summary { animation:report-panel-in .46s .04s ease-out both; }
 }
 
 .platform-chart-help .hint-card { width:min(420px,80vw); max-height:70vh; overflow-y:auto; }
