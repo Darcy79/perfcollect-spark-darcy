@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Iterable
+import uuid
 
 from . import __version__
 from .hdc import CommandResult, HdcClient, HdcError, HdcTarget, find_hdc
@@ -164,7 +166,37 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hdc", help="hdc.exe 路径；省略时从 PATH 和 DevEco/SDK 目录自动查找")
     parser.add_argument("--connect-key", help="hdc connect-key；多设备时必填")
     parser.add_argument("--output", type=Path, help="输出目录")
+    parser.add_argument("--wechat-pss-compare", action="store_true", help="手动标记微信小游戏进入前、局内、退出后，各采一次进程 PSS")
     return parser
+
+
+def _run_wechat_pss_compare(hdc_path, key, output_dir):
+    from .adapter import HarmonyAdapter
+    from .wechat_pss import PHASES, capture_phase, compare_phases
+
+    adapter = HarmonyAdapter.bounded(hdc_path)
+    help_response = adapter.client.shell(key, 'SP_daemon --help', timeout_s=5)
+    output_dir.mkdir(parents=True, exist_ok=False)
+    comparison_id = uuid.uuid4().hex
+    prompts = ('进入前：打开微信并停在进入小游戏之前。', '局内：进入小游戏并停留在要对照的画面。',
+               '退出后：退出小游戏并回到微信。')
+    print('三阶段请保持同一设备连接，分别完成场景操作后按回车采一次。')
+    phases = []
+    for phase, prompt in zip(PHASES, prompts):
+        input(prompt + ' 按回车采样。')
+        with (output_dir / f'{phase}-raw.jsonl').open('x', encoding='utf-8') as raw:
+            def save_raw(receipt):
+                raw.write(json.dumps(receipt, ensure_ascii=False) + '\n')
+                raw.flush()
+                os.fsync(raw.fileno())
+
+            observation = capture_phase(adapter, key, comparison_id, phase, help_response, record_raw=save_raw)
+        phases.append(observation)
+        (output_dir / f'{phase}.json').write_text(json.dumps(observation, ensure_ascii=False, indent=2), encoding='utf-8')
+    comparison = compare_phases(phases)
+    (output_dir / 'wechat-pss-comparison.json').write_text(
+        json.dumps(comparison, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f'微信 PSS 对照已保存：{output_dir.resolve()}')
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -173,10 +205,18 @@ def main(argv: Iterable[str] | None = None) -> int:
         hdc_path = find_hdc(args.hdc)
         client = HdcClient(hdc_path)
         target = client.select_target(args.connect_key)
+        if args.wechat_pss_compare:
+            _run_wechat_pss_compare(hdc_path, target.connect_key, args.output or _default_output_dir())
+            return 0
         report = run_probe(client, target.connect_key, client.last_targets)
-    except HdcError as exc:
+    except (HdcError, OSError, ValueError, EOFError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        if not args.wechat_pss_compare:
+            raise
+        print('微信 PSS 对照已取消，已保存的阶段文件可单独查看。', file=sys.stderr)
+        return 130
 
     output_dir = args.output or _default_output_dir()
     output_dir.mkdir(parents=True, exist_ok=False)

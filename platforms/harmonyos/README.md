@@ -108,6 +108,7 @@ Testing日志的可选解析与字节观察接口保持provisional；相同PID�
 缺少当前目标/连接代次/预算匹配的探针证据时为 `probe_required`；探针成功不自动开始采集，远端取消仍有独立门禁。
 `probe_stream` 在唯一的 `session_end.payload.probe_readiness` 中携带最终判定；终态回执成功后返回同一份判定，接收器拒绝或写入失败会向调用方报错。
 `process_candidates` 复用完整进程快照列出宿主及相关PID/准确名字，CPU/PSS缺失显式为空；`probe_process_snapshot` 只在明确授权时执行一次所选PID快照（15秒、256KiB），原文回执后解析，不自动轮询候选。
+`python tools/probe_harmony.py --wechat-pss-compare --connect-key <设备连接键>` 提供微信小游戏的三阶段 PSS 对照。在同一设备连接下按提示标记进入前、局内、退出后，每阶段仅执行一次有界候选快照。请在正式录制结束后运行。输出目录保存各阶段原文、观测时间和 `wechat-pss-comparison.json`。比较只接受同一次诊断中 PID、进程名和启动 ticks 一致的 PSS，每次读取前后复核启动 ticks。进入后的 PSS 增量只给出候选，退出后数据用于事后印证，小游戏归属仍未确认。
 `select_user_process` / `prepare_user_stream` 将用户明确选择传入 `StreamRequest(pid, process_name)`，启动前刷新核对PID/名字及已有实例信息；选择和场景备注随记录保留，小游戏归属未自动确认，FPS仍需独立渲染证据。
 `observe_process_candidates` 可由场景入口自动调用一次：默认总预算20秒、单PID最多5秒、最多8个候选，支持取消；每份原文先回执，未覆盖项明确缺数。它只按已观测范围内的正CPU活动度给出启发式建议，全零或并列不强推唯一进程，用户仍可选择任一候选。
 候选观测遇到本地传输异常时，先回执异常证据，再返回已确认的部分结果和缺数原因，并停止后续查询；证据写入失败仍向调用方报错。
@@ -125,7 +126,11 @@ USB 连接的完整预检通过一次 `hidumper -s NetsysNative` 查询设备默
 
 `HarmonyAdapter.observe_wagame_surface(connect_key, *, layer_name=None, previous=None, stop_event=None)` 是一次性 RenderService 诊断入口。先枚举当前图层，可按完整名称确认本次观察，未指定时选择唯一明确可见的候选。返回 `layers`、所选 `layer`（含 `name`、`node_id`、`layer_id`、`visible_num` 和 `visible`）、`boundary` 及 `timestamp_pairs`。将同一设备上一份返回作为 `previous` 可区分同一观察身份、换层和观察中断。时间对按设备返回顺序整对去重，两列单位与含义标为未证实；诊断结果没有帧率。
 
-正式微信小游戏录制通过 `prepare_app_recording(..., wechat_game=True)` 选择，随后按原调用方式将准备结果传给 `collect_app_recording`。仅接受鸿蒙微信主包 `com.tencent.wechat`。单条 SmartPerf 流提供资源指标，进程指标标为 `wechat_host_process`。每个资源样本的 `metrics.fps` 描述游戏图层观测帧率，来源 `RenderService.wagame_buffer`、范围 `game_render_layer`。只有连续两次读取同一唯一可见图层，且当前缓冲保留上次缓冲的有序前缀时，才用新增记录对数除以实际的主机单调读间隔。开启 `include_fps` 时请求节奏约 1 Hz，最长有效窗口 8 秒，每个窗口最多交付一次，未交付超过 2 秒后作缺数。窗口原始分母与新增计数保存在 `metrics.fps.native_window`，独立读时钟见 `metric_timing.fps`。失去图层或连续性时留空。关闭 `include_fps` 时只采集宿主资源，跳过 RenderService 查询。公开样本只提供派生计数、时窗和范围，不保存图层名或时间对；Jank、帧间隔和帧尾保持缺数。
+正式微信小游戏录制通过 `prepare_app_recording(..., wechat_game=True)` 选择，随后按原调用方式将准备结果传给 `collect_app_recording`。仅接受鸿蒙微信主包 `com.tencent.wechat`。单条 SmartPerf 流提供资源指标，进程范围随本次提交者证据记录。每个资源样本的 `metrics.fps` 描述游戏图层观测帧率，来源 `RenderService.wagame_buffer`、范围 `game_render_layer`。只有连续两次读取同一唯一可见图层，且当前缓冲保留上次缓冲的有序前缀时，才用新增记录对数除以实际的主机单调读间隔。开启 `include_fps` 时请求节奏约 1 Hz，最长有效窗口 8 秒，每个窗口最多交付一次，未交付超过 2 秒后作缺数。窗口原始分母与新增计数保存在 `metrics.fps.native_window`，独立读时钟见 `metric_timing.fps`。失去图层或连续性时留空。关闭 `include_fps` 时只采集宿主资源，跳过 RenderService 查询。公开样本只提供派生计数、时窗和范围，不保存图层名或时间对；Jank、帧间隔和帧尾保持缺数。
+
+正式准备优先消费本适配器内同设备的单次提交者证据，否则只读查询可见图层。只有同一 BufferQueue 块的原始 `uniqueId` 与明确 `producerPid`，或当前独占短跟踪的精确队列事务链，才能与微信进程实例绑定。缺证据时选择唯一微信主进程并标记 `wechat_host_process_unattributed`，主进程歧义要求显式选择。样本的 `target.render_target` 提供 PID、进程名、来源和验证状态，`target.render_target_reason` 说明缺数原因。`target.recording_process_instance` 是会话内固定的启动实例标识。图层证据失效时撤销归属，进程实例待复核时进程值留空，确认实例变化时结束本次录制。
+
+`HarmonyAdapter.bind_wechat_render_submitter(connect_key, *, stop_event=None, trace_capture=None)` 可显式准备一次可消费的证据。`trace_capture` 是本机可信调用方持有系统跟踪独占权后使用的可选同步采集回调，接收设备标识、`timeout_s`、`max_bytes` 和 `stop_event`，返回调用期间取得的完整 `CommandResult`。适配器门禁为 4 秒、12 MiB、最多 4 个微信候选实例，入场证据期限 30 秒。直接提交者字段可在采集中复核续期，单次跟踪证明到期后撤销绑定归属。默认正式入口只读 RenderService，系统跟踪由显式调用方管理。
 
 项目运行时没有第三方 Python 依赖（仅标准库）：
 
@@ -203,6 +208,7 @@ src/perfcollectharmony/owned_probe.py # 显式N60实验驱动与身份控制帧�
 src/perfcollectharmony/app_owned.py # Adapter受控普通App N60接线，公共事件及原文引用
 src/perfcollectharmony/render_surface.py # RenderService 小游戏图层与原始时间对诊断
 src/perfcollectharmony/wechat_game_fps.py # 微信小游戏录制的同图层缓冲窗口观测
+src/perfcollectharmony/wechat_submitter.py # 微信小游戏提交者绑定与进程实例复核
 tools/probe_owned_n60.py # N60实验入口与本机合成演练；无参数不访问设备
 tools/replay_owned_library.py # 本机假管道到真实公共接收器的离线回放和可移植证据验证
 src/perfcollectharmony/metric_assurance.py # 六类指标映射、归属证明与验证边界

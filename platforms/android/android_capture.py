@@ -16,11 +16,10 @@ from sampling import MetricMailbox
 from android_aggregation import SampleAggregator
 from .android_sampling import android_record_sink
 from sampling_config import load_sampling_intervals
-from target_context import TargetContext
+from .android_stop import AndroidCaptureSession as CaptureSession, AndroidTargetContext
 from target_switcher import TargetSwitcher
 from sample_recording import SampleRecording, finish_sample_recording
 from jsonl_writer import JsonlWriter
-from capture_session import CaptureSession
 from capture_outcome import CaptureOutcome
 from console_output import format_sample_status
 from event_sink import JsonlEventSink
@@ -368,8 +367,16 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
     # v75：FPS 0.5s、主循环通常 1s；只存 latest 会覆盖前一窗口。
     # 保留最多 256 个待落盘窗口（约 128s），溢出会显式记录 dropped，不静默丢失。
     metric_mailbox = MetricMailbox({"fps": 256})
-    target_context = TargetContext(
-        package, process_pattern, resolver, pid, collectors)
+    deadline_ns = None
+
+    def cutoff_ns():
+        stopped_ns = getattr(session, "stop_ns", None)
+        if stopped_ns is None:
+            return deadline_ns
+        return stopped_ns if deadline_ns is None else min(stopped_ns, deadline_ns)
+
+    target_context = AndroidTargetContext(
+        package, process_pattern, resolver, pid, collectors, cutoff_ns=cutoff_ns)
 
     try:
         metadata = preparation.probe_device(
@@ -440,6 +447,7 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
         end_reason = "stop_requested"
         cancelled_before_workers = False
         wrote_any = False   # 首点门槛：写出第一行有效数据前跳过全空行（任务⑤）
+        sample_aggregator = None
         try:
             runtime.start_events()
             # 实时 Web 看板：服务启动与"打开浏览器"已在启动向导阶段提前完成，
@@ -464,9 +472,13 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
                 cancelled_before_workers = True
                 return
 
-            runtime.start_workers()
             start = time.time()
+            start_ns = time.monotonic_ns()
+            last_captured_at = start
+            if args.duration:
+                deadline_ns = start_ns + round(args.duration * 1_000_000_000)
             sample_aggregator = SampleAggregator(start)
+            runtime.start_workers()
             runtime_health = AndroidRuntimeHealthTracker(sampler_intervals)
             runtime.begin_reporting()
             while not session.is_stopping:
@@ -475,7 +487,7 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
                     ui.set_status(sampling_runtime=runtime.sampling_status(),
                                    cpu_backend=runtime.cpu_status(query_backend_status))
                 ts = time.time()
-                if args.duration and (ts - start) >= args.duration:
+                if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
                     end_reason = "duration_elapsed"
                     break
                 # 指标窗口与目标标签来自同一原子快照，避免热切换时跨代错标。
@@ -514,6 +526,7 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
                 # 要留痕）。主循环节奏未变，不影响 t_ms 起点语义与 --duration 计时。
                 if wrote_any or row_has_any_value(row):
                     jsonl_writer.write(row, flush=True)
+                    last_captured_at = ts
                     n += 1
                     wrote_any = True
                     if ui:
@@ -524,13 +537,30 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
                 print(format_sample_status(row))
                 # v61：连续失败退避——设备半死（每次 adb shell 阻塞至 timeout）时
                 # 降低主循环空转频率，避免把断连告警拖到最坏 3 分钟；恢复即回正常节奏。
-                session.wait(backoff_sleep(args.interval, health["fail_streak"]))
+                delay = backoff_sleep(args.interval, health["fail_streak"])
+                if deadline_ns is not None:
+                    delay = min(delay, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)
+                session.wait(delay)
         finally:
             # duration 到期时也统一停止生产者；阻塞中的 adb 调用只有限等待，不强杀线程。
             try:
+                session.request_stop()
+                stopped_ns = cutoff_ns()
                 runtime.stop_workers()
                 finish_sample_recording(session, target_context, sample_recording, timeout=0,
                                         scheduler=runtime.scheduler, cpu_backend=runtime.cpu_backend)
+                if sample_aggregator is not None:
+                    latest, pending, dropped, target = target_context.snapshot_mailbox(
+                        metric_mailbox, sampler_intervals, drain_keys=("fps",))
+                    if pending.get("fps"):
+                        completed_ns = stopped_ns if stopped_ns is not None else time.monotonic_ns()
+                        stopped_at = max(last_captured_at, start + (completed_ns - start_ns) / 1_000_000_000)
+                        row = sample_aggregator.build(stopped_at, target.package, latest, pending,
+                                                      dropped, target_generation=target.generation)
+                        jsonl_writer.write(row, flush=True)
+                        n += 1
+                        if ui:
+                            ui.add_sample(row)
             finally:
                 try:
                     if ui:

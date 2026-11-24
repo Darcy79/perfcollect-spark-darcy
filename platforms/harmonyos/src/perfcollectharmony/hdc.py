@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import select
 import hashlib
 import time
@@ -205,6 +206,7 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
     output = [bytearray(), bytearray()]
     observed = retained = 0
     limited = timed_out = False
+    exceeded_quota = None
     complete = False
     deadline = time.monotonic() + timeout_s
     last_data = time.monotonic()
@@ -258,7 +260,10 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                     if _spool is not None:
                         from .raw_spool import SpoolQuotaExceeded
                         try:reference=_spool.append('stdout' if index==0 else 'stderr',data,chunk_stamp)
-                        except SpoolQuotaExceeded:limited=True;break
+                        except SpoolQuotaExceeded as exc:
+                            exceeded_quota = exc.limit
+                            limited = True
+                            break
                         keep=min(len(data),max(0,_prefix_limit-retained))
                     else:
                         keep = min(len(data), output_budget_bytes - retained)
@@ -322,7 +327,7 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
         return _spool.result(argv,process.returncode if process.returncode is not None else -1,
             stdout_prefix=output[0].decode('utf-8','replace'),stderr_prefix=output[1].decode('utf-8','replace'),
             raw_complete=complete and not (stopped and _drain_on_stop),
-            observed_output_bytes=observed,timed_out=timed_out,quota_exceeded=limited,
+            observed_output_bytes=observed,timed_out=timed_out,quota_exceeded=limited,exceeded_quota=exceeded_quota,
             stop_requested=stopped or stop_started is not None, stop_error=stop_error,
             reason=('raw_quota_exceeded' if limited else 'stop_grace_timeout' if grace_expired else
                 'local_abort' if stopped else 'idle_timeout' if idle_expired else 'timeout' if timed_out else
@@ -344,7 +349,7 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
 def spooled_runner(argv,timeout_s,spool_directory,*,max_raw_bytes=8*1024*1024,prefix_bytes=65536,
         on_chunk=None,on_chunk_state=None,stop_event=None,idle_timeout_s=5,
         stop_intent_event=None,on_stop=None,stop_grace_s=3,on_poll=None,drain_on_stop=False,
-        before_launch=None,startup_timing=None):
+        before_launch=None,startup_timing=None,max_segments=None,max_index_bytes=None):
     """Opt-in disk-backed owned local transport. Remote ownership is unverified.
 
     on_stop sends a caller-owned graceful request once; its return is NOT exit
@@ -358,7 +363,12 @@ def spooled_runner(argv,timeout_s,spool_directory,*,max_raw_bytes=8*1024*1024,pr
     if not isinstance(stop_grace_s,(int,float)) or not 0<stop_grace_s<=30:raise ValueError('stop grace must be >0..30s')
     if stop_intent_event is not None and not callable(on_stop):raise ValueError('stop intent requires owned stop callback')
     if on_chunk is not None and not callable(on_chunk):raise ValueError('chunk callback required')
-    spool=RawSpool(spool_directory,max_bytes=max_raw_bytes)
+    spool_limits = {'max_bytes': max_raw_bytes}
+    if max_segments is not None:
+        spool_limits['max_segments'] = max_segments
+    if max_index_bytes is not None:
+        spool_limits['max_index_bytes'] = max_index_bytes
+    spool=RawSpool(spool_directory,**spool_limits)
     try:
         if stop_intent_event is not None and stop_intent_event.is_set():
             result=spool.result(argv,-1,stop_requested=True,reason='stop_requested_before_launch')
@@ -726,46 +736,74 @@ class HdcClient:
             raise ValueError('validated explicit TcpEndpoint required')
         return self.run('tconn', endpoint.connect_key, timeout_s=timeout_s)
 
-    def _render_query(self, connect_key, command, stop_event):
+    def _render_query(self, connect_key, command, stop_event, *, timeout_s=3, output_budget_bytes=524288):
         client = self
         if stop_event is not None and not self._has_injected_runner:
-            budget = min(self.output_budget_bytes or 524288, 524288)
+            budget = min(self.output_budget_bytes or output_budget_bytes, output_budget_bytes)
             client = HdcClient(self.executable, runner=lambda argv, timeout: bounded_runner(
                 argv, timeout, budget, stop_event=stop_event))
-        return client._inspection(lambda: client.shell(connect_key, command, timeout_s=3))
+        return client._inspection(lambda: client.shell(connect_key, command, timeout_s=timeout_s))
 
-    def render_service_surfaces(self, connect_key, *, stop_event=None):
-        return self._render_query(connect_key, 'hidumper -s RenderService -a surface', stop_event)
+    def wechat_cpu_screen(self, connect_key, pids, *, stop_event):
+        if (not 1 <= len(pids) <= 8 or any(type(pid) is not int or not 0 < pid <= 2**31 - 1 for pid in pids)
+                or len(set(pids)) != len(pids)):
+            raise ValueError('1..8 distinct numeric PID arguments required')
+        command = 'cat ' + ' '.join(f'/proc/{pid}/stat' for pid in pids)
+        deadline = time.monotonic() + 2
+        first = self._render_query(connect_key, command, stop_event, timeout_s=2, output_budget_bytes=32768)
+        if stop_event.is_set() or first.timed_out or not first.output_complete or first.output_limited:
+            return (first,)
+        if stop_event.wait(0.35):
+            return (first,)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return (first,)
+        return first, self._render_query(connect_key, command, stop_event, timeout_s=remaining, output_budget_bytes=32768)
 
-    def render_service_surface_timing(self, connect_key, name, *, stop_event=None):
+    def wechat_process_stat(self, connect_key, pid, *, stop_event):
+        if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+            raise ValueError('positive numeric PID required')
+        return self._render_query(connect_key, f'cat /proc/{pid}/stat', stop_event,
+                                  timeout_s=2, output_budget_bytes=4096)
+
+    def render_service_surfaces(self, connect_key, *, stop_event=None, timeout_s=3):
+        return self._render_query(connect_key, 'hidumper -s RenderService -a surface', stop_event, timeout_s=timeout_s)
+
+    def render_service_surface_timing(self, connect_key, name, *, stop_event=None, timeout_s=3):
         from .render_surface import validate_game_surface_name
         validate_game_surface_name(name)
-        return self._render_query(connect_key, f'hidumper -s RenderService -a "{name} fps"', stop_event)
+        return self._render_query(connect_key, f'hidumper -s RenderService -a "{name} fps"', stop_event,
+                                  timeout_s=timeout_s)
 
     def device_network_snapshot(self, connect_key):
         return self._inspection(lambda: self.shell(connect_key, 'hidumper -s NetsysNative', timeout_s=2))
 
     def device_metadata(self, connect_key, stop_event=None):
-        """Optional display metadata; one bounded hardware batch, no sampling/dumps.
+        """Read bounded metadata and keep only approved fields from deviceinfo."""
+        from .device_info import deviceinfo_fields
 
-        Shell section exit codes prevent a final printf from masking source failure.
-        Missing hardware does not trigger retries or alternate expensive probes.
-        """
         responses = {}
-        for name, command in (('model', 'param get const.product.model'),
-                              ('os', 'param get const.ohos.fullname')):
-            if stop_event is not None and stop_event.is_set():
+        stop = stop_event if stop_event is not None else threading.Event()
+        for name, command, timeout_s in (
+                ('model', 'param get const.product.model', 10),
+                ('os', 'param get const.ohos.fullname', 10),
+                ('ram_total_bytes', 'cat /proc/meminfo', 2)):
+            if stop.is_set():
+                return responses
+            responses[name] = self._render_query(connect_key, command, stop,
+                                                 timeout_s=timeout_s, output_budget_bytes=65536)
+        if stop.is_set():
+            return responses
+        deviceinfo = self._render_query(connect_key, 'SP_daemon -deviceinfo', stop, output_budget_bytes=65536)
+        responses.update(deviceinfo_fields(deviceinfo))
+        for name, command, timeout_s in (
+                ('cpu_hardware', 'param get const.product.soc_model', 2),
+                ('screen_resolution', 'SP_daemon -screen', 3)):
+            if stop.is_set():
                 break
-            responses[name] = self._inspection(lambda: self.shell(connect_key, command, timeout_s=10))
-        if stop_event is None or not stop_event.is_set():
-            command = '; '.join(
-                "printf '\\n__PCH_META_" + section + "_BEGIN__\\n'; " + query
-                + "; pch_meta_rc=$?; printf '\\n__PCH_META_" + section
-                + "_END__:%s\\n' \"$pch_meta_rc\""
-                for section, query in (('meminfo', 'cat /proc/meminfo'),
-                                       ('cpuinfo', 'cat /proc/cpuinfo'),
-                                       ('screen', 'SP_daemon -screen')))
-            responses['hardware'] = self._inspection(lambda: self.shell(connect_key, command, timeout_s=3))
+            if name not in responses:
+                responses[name] = self._render_query(connect_key, command, stop,
+                                                     timeout_s=timeout_s, output_budget_bytes=65536)
         return responses
 
     def _inspection(self, call) -> CommandResult:
@@ -783,8 +821,14 @@ class HdcClient:
                        if stop_event is not None and stop_event.is_set() else self._inspection(call))
                 for name, call in calls.items()}
 
-    def process_identity(self, connect_key: str, pid: int) -> dict[str, CommandResult]:
+    def process_identity(self, connect_key: str, pid: int, *, stop_event=None) -> dict[str, CommandResult]:
         if type(pid) is not int or pid <= 0:
             raise ValueError("pid must be a positive integer")
+        if stop_event is not None:
+            result = self._render_query(connect_key, f'cat /proc/sys/kernel/random/boot_id /proc/{pid}/stat', stop_event)
+            boot, separator, stat = result.stdout.partition('\n')
+            if not separator:
+                result = replace(result, output_complete=False)
+            return {"boot_id": replace(result, stdout=boot), "proc_stat": replace(result, stdout=stat)}
         return {"boot_id": self._inspection(lambda: self.shell(connect_key, "cat /proc/sys/kernel/random/boot_id", timeout_s=5.0)),
                 "proc_stat": self._inspection(lambda: self.shell(connect_key, f"cat /proc/{pid}/stat", timeout_s=5.0))}

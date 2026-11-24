@@ -406,8 +406,6 @@ footer a { color: #4fc3f7; text-decoration: none; }
 #report-body { opacity: 1; transition: opacity .34s ease-out; }
 /* 锁定快照改变高度时，由 JS 一次性保持阅读位置，吸顶条不再延迟追赶。 */
 #report-body .global-slider-wrap { transition: opacity .18s, transform .18s; }
-/* 锁定期间只展示顶部快照；解锁后恢复常规悬停提示。 */
-#report-body.history-pin-active .perf-axis-tooltip { display: none !important; }
 #report-body.report-entering { opacity: 0; }
 #report-body.report-reveal .report-meta {
   animation: report-meta-in .42s cubic-bezier(.2,.7,.2,1) both;
@@ -678,8 +676,11 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 
 /* Unified workspace: focused preparation, full-width live data. */
 .workspace-icons { position: absolute; width: 0; height: 0; overflow: hidden; }
-.workspace-history { display: none; color: #b4cadb; text-decoration: none; font-size: 13px; }
-.workspace-enabled .workspace-history { display: block; margin-left: auto; }
+.workspace-header-actions { align-self: center; display: flex; align-items: center; justify-self: end; gap: 16px; white-space: nowrap; }
+.workspace-header-link { appearance: none; background: transparent; border: 0; padding: 0; font: inherit; font-size: 13px; color: #b4cadb; text-decoration: none; cursor: pointer; }
+.workspace-header-link:hover { text-decoration: underline; }
+.workspace-history { display: none; }
+.workspace-enabled .workspace-history { display: block; }
 #target-home { display: contents; }
 #workspace-prelude[hidden], #workspace-prelude [hidden] { display: none !important; }
 .workspace-enabled:not([data-workspace-phase="running"]):not([data-workspace-phase="completed"]):not([data-workspace-phase="saving"]) #status-bar > span:not(#st-state) { display: none; }
@@ -793,7 +794,7 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 #capture-result { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 22px; background: #192c36; border: 1px solid #3d6679; border-radius: 12px; }
 #capture-result h2 { font-size: 17px; color: #dcf0f8; margin-bottom: 6px; }
 #capture-result p { color: #aec4d1; font-size: 13px; line-height: 1.6; }
-#capture-result .wz-btn { flex-shrink: 0; }
+#capture-new[hidden], #ann-state:empty { display: none; }
 .connection-modes button { transition: background .22s ease, border-color .22s ease, color .22s ease, opacity .18s ease; }
 .perf-select { position: relative; min-width: 0; width: 240px; font-size: 13px; }
 .perf-select .perf-select-native { position: absolute !important; width: 1px !important; height: 1px !important; min-width: 0 !important; min-height: 0 !important; padding: 0 !important; opacity: 0; pointer-events: none; overflow: hidden; }

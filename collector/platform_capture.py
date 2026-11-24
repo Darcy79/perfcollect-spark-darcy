@@ -105,6 +105,7 @@ class BatchReceiver:
         self.events, self.batches, self.samples = {}, set(), set()
         self.ended = self.failed = False
         self.end_status = None
+        self.end_reason = None
         self.last_time = None
         self.time_domain = None
         self.target_identity = None
@@ -372,6 +373,7 @@ class BatchReceiver:
         if kind == "session_end":
             self.ended = True
             self.end_status = payload.get("status")
+            self.end_reason = payload.get("reason")
         return {"durable": True, "duplicate": False}
 
     def close(self):
@@ -429,13 +431,19 @@ def history_sample_count(path, session_id):
     return count
 
 
-def read_report_rows(path, *, verify_evidence=True):
+def read_report_rows(path, *, verify_evidence=True, chart_view=False):
     """Apply persisted event capacity to batch reports; preserve legacy Android parsing."""
     with open(path, encoding='utf-8') as stream:
         first = stream.readline(MAX_BYTES + 2)
         record = json.loads(first) if first.strip() else {}
         if isinstance(record, dict) and record.get('format') == FORMAT:
-            rows = list(read_events(path))
+            if chart_view:
+                if verify_evidence:
+                    raise ValueError('完整证据校验需要原始报告行')
+                from platform_export import chart_report_rows
+                rows = chart_report_rows(read_events(path))
+            else:
+                rows = list(read_events(path))
             if rows[0].get("platform") == "ios":
                 from platform_live import device_cpu_observation
                 rows[0]["device_info"] = device_cpu_observation(rows[0].get("device_info"),

@@ -5,8 +5,11 @@ import random
 import threading
 import time
 
+from .android_workspace import ANDROID_CAPABILITIES
+
 LABEL_RETRY_INTERVAL = 24 * 3600.0
 DEFAULT_CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "collector", ".app_labels.json")
+_SCENE_APP_LABELS = {package: label for package, label, _, _ in ANDROID_CAPABILITIES.application_scenes}
 # A retired service may still be writing when its replacement is attached.
 # Serialize writers across service instances; readers use atomic snapshots.
 _LABELS_FILE_LOCK = threading.Lock()
@@ -39,7 +42,8 @@ class AndroidApplications:
     def list_device_apps(self, force=False, *, retry_failed=False):
         """adb 列出已装第三方应用（pm list packages -3 -f），尝试解析应用名（label）。
 
-        label 来源：设备自带 aapt（部分 ROM 有 /system/bin/aapt）→ `aapt dump badging`
+        已安装的场景应用优先显示平台声明名称。其他 label 从设备自带 aapt
+        （部分 ROM 有 /system/bin/aapt）→ `aapt dump badging`
         解析 application-label；解析结果缓存到本地 .app_labels.json（按 serial 分 key）。
         无 aapt / 解析失败 → label 回退为包名（不影响点选切换）。
 
@@ -59,14 +63,15 @@ class AndroidApplications:
         # 浅拷贝条目：缓存里的 dict 是共享引用，本次响应会 pop 掉 apk，
         # 直接改缓存对象会导致下次请求 KeyError
         apps = [dict(a) for a in scanned]
-        labels = self._load_app_labels(serial)
+        label_apps = [app for app in apps if app["pkg"] not in _SCENE_APP_LABELS]
+        labels = self._load_app_labels(serial) if label_apps else {}
         # 需要解析的包：无缓存，或失败条目已过 24h 重试期。
         # 后台串行解析（adb 并发被 server 串行化，并行无效），
         # 本次下拉先显示包名，前端轮询自动刷新。
-        retry_packages = frozenset(a["pkg"] for a in apps
+        retry_packages = frozenset(a["pkg"] for a in label_apps
                                   if retry_failed and a["apk"]
                                   and (self._normalize_label(labels.get(a["pkg"])) or {}).get("fail"))
-        todo = [(a["pkg"], a["apk"]) for a in apps
+        todo = [(a["pkg"], a["apk"]) for a in label_apps
                 if a["apk"] and (a["pkg"] in retry_packages or self._need_resolve(labels.get(a["pkg"])))]
         # resolving = 后台是否正在解析（含上次请求已启动的线程）；
         # 不能只返回"本次是否启动"，否则后台在跑时前端会停止轮询。
@@ -83,6 +88,12 @@ class AndroidApplications:
                 started = True
             resolving = self._resolving
         for a in apps:
+            a.pop("apk", None)
+            scene_label = _SCENE_APP_LABELS.get(a["pkg"])
+            if scene_label is not None:
+                a["label"] = scene_label
+                a["label_source"] = "application_scene"
+                continue
             entry = self._normalize_label(labels.get(a["pkg"])) or {}
             a["label"] = self._label_text(entry) or a["pkg"]
             if entry.get("source"):
@@ -90,7 +101,6 @@ class AndroidApplications:
             if entry.get("fail"):
                 a["label_failure"] = {"reason": entry.get("reason", "cached_failure_reason_unknown"),
                                       "attempts": entry.get("attempts", [])}
-            a.pop("apk", None)
         result = {"ok": True, "apps": apps, "resolving": resolving}
         if retry_failed:
             accepted = bool(retry_packages and started)

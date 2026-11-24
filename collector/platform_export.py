@@ -6,6 +6,7 @@ import csv
 import io
 import os
 import tempfile
+from itertools import chain
 from metric_registry import event_samples
 
 
@@ -53,9 +54,11 @@ def render_platform_csv(rows):
     model = export_model(rows)
     stream = io.StringIO(newline='')
     writer = csv.writer(stream)
+    has_scope_reason = any(metric.get('scope_reason') for sample in model['samples']
+                           for metric in sample['metrics'].values())
     writer.writerow(('sample_id', 'source_time', 'time_unit', 'clock_domain',
                      'metric', 'label', 'value', 'unit', 'scope', 'source', 'statistic', 'reason',
-                     'aggregation_weight', 'native_window'))
+                     'aggregation_weight', 'native_window') + (('scope_reason',) if has_scope_reason else ()))
     def cell(value):
         if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
             return "'" + value
@@ -69,6 +72,8 @@ def render_platform_csv(rows):
                    metric.get('statistic'), metric.get('reason'),
                    (metric.get('aggregation') or {}).get('weight'),
                    json.dumps(metric['native_window'], ensure_ascii=False, sort_keys=True) if 'native_window' in metric else None)
+            if has_scope_reason:
+                row += (metric.get('scope_reason'),)
             writer.writerow([cell(value) for value in row])
     return '\ufeff' + stream.getvalue()
 
@@ -88,12 +93,64 @@ def export_model(rows):
                                   if isinstance(r.get('payload'), dict) and r['payload'].get('hosted_target')), None)}
 
 
+def chart_sample(sample):
+    """Fields used by the live-style charts, scope checks and historical quality table."""
+    projected = {k: sample[k] for k in ('sample_id', 'source_timestamp', 'observation_mode',
+                 'observation_source', 'frame_intervals_ns', 'frame_interval_observation') if k in sample}
+    if 'frame_intervals_ns' not in projected and 'frame_intervals_ns' in (sample.get('payload') or {}):
+        projected['frame_intervals_ns'] = sample['payload']['frame_intervals_ns']
+    target = sample.get('target') or {}
+    projected['target'] = {k: target[k] for k in ('app_id', 'recording_process_instance') if k in target}
+    fields = ('value', 'unit', 'scope', 'scope_reason', 'source', 'source_version', 'window', 'semantic_status',
+              'statistic', 'scale', 'sampling', 'quality', 'reason', 'reason_code', 'aggregation',
+              'label', 'display_name', 'view', 'attribution_varied',
+              'cpu_count', 'cpu_count_source', 'cpu_count_observation')
+    metrics = {}
+    for key, metric in sample['metrics'].items():
+        item = {k: metric[k] for k in fields if k in metric}
+        # Older SmartPerf reports authenticate the interval list against its original text.
+        if key == 'frame_intervals_ns' and metric.get('source') == 'SP_daemon.fpsJitters' and 'raw' in metric:
+            item['raw'] = metric['raw']
+        metrics[key] = item
+    projected['metrics'] = metrics
+    return projected
+
+
+def chart_report_rows(rows):
+    stream = iter(rows)
+    meta = next(stream, None)
+    if meta is None:
+        return []
+    if meta.get('format') != 'perfcollect-platform-v1':
+        return list(chain([meta], stream))
+    result = [meta]
+    for row in stream:
+        kind = row.get('event')
+        payload = row.get('payload') or {}
+        samples = event_samples(row)
+        if samples:
+            body = {'samples': [chart_sample(s) for s in samples]}
+            if kind == 'diagnostic':
+                body['kind'] = payload['kind']
+        elif kind == 'session_end':
+            body = {k: payload[k] for k in ('status', 'reason', 'failure', 'capability_status',
+                                             'sample_count', 'batch_count') if k in payload}
+        elif kind == 'session_info':
+            body = {k: payload[k] for k in ('capture_mode', 'public_notice', 'hosted_target') if k in payload}
+        elif kind == 'diagnostic' and payload.get('kind') == 'ios_network_state_v1':
+            body = {'kind': payload['kind'], 'observation': payload['observation']}
+        else:
+            continue
+        result.append({'event': kind, 'payload': body})
+    return result
+
+
 def render_platform_html(rows, assets_dir=None):
-    model = export_model(rows)
+    model = export_model(chart_report_rows(rows))
     # The standalone viewer consumes normalized metrics and frame intervals.
     # Per-metric native evidence remains in the original session JSONL.
     templates = {}
-    descriptor_fields = ('unit', 'display_name', 'sampling', 'scale', 'scope',
+    descriptor_fields = ('unit', 'display_name', 'sampling', 'scale', 'scope', 'scope_reason',
                          'semantic_status', 'source', 'source_version', 'statistic', 'view', 'window')
     samples = []
     for sample in model['samples']:

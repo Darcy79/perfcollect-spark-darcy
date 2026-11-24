@@ -4,10 +4,12 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.hdc import CommandResult, HdcClient
+from perfcollectharmony.render_surface import observe_wagame_surface
 
 GAME = 'wagame-test-13Surface'
 OTHER = 'wagame-test-130Surface'
@@ -40,6 +42,36 @@ def adapter_for(surfaces, timestamps, *, stop_after=None):
 
 
 class RenderSurfaceTests(unittest.TestCase):
+    def test_enum_diagnostics_distinguish_empty_malformed_hidden_and_ambiguous(self):
+        for output, status, counts in (
+                (' \n', 'no_game_surface', (True, 0, 0, 0, 0)),
+                (surface('composer'), 'no_game_surface', (False, 0, 0, 0, 0)),
+                (surface(GAME, node='unrecognized'), 'no_game_surface', (False, 1, 0, 0, 0)),
+                (surface(GAME, visible=0) + surface(OTHER, visible=None), 'surface_selection_required',
+                 (False, 2, 2, 0, 1)),
+                (surface(GAME) + surface(OTHER), 'surface_selection_required', (False, 2, 2, 2, 0))):
+            with self.subTest(counts=counts):
+                adapter, calls = adapter_for(output, '')
+                snapshot = adapter.observe_wagame_surface('PHONE')
+                self.assertEqual(status, snapshot['status'])
+                evidence = snapshot['enumeration']
+                self.assertEqual(counts, tuple(evidence[key] for key in (
+                    'empty_output', 'game_headers', 'parsed_game_layers', 'visible_game_layers',
+                    'unknown_visibility_layers')))
+                self.assertNotIn(GAME, repr(evidence))
+                self.assertEqual(1, len(calls))
+
+    def test_retry_timeouts_share_one_deadline_and_skip_late_timing_command(self):
+        for after_enum, status, timeouts in ((10.25, 'observed', [.5, .25]),
+                                             (10.5, 'recheck_deadline_elapsed', [.5])):
+            with self.subTest(after_enum=after_enum):
+                adapter, calls = adapter_for(surface(GAME), timing(GAME))
+                with patch('perfcollectharmony.render_surface.time') as clock:
+                    clock.monotonic.side_effect = [10.0, after_enum]
+                    snapshot = observe_wagame_surface(adapter.client, 'PHONE', deadline_s=10.5)
+                self.assertEqual(status, snapshot['status'])
+                self.assertEqual(timeouts, [timeout for _, timeout in calls])
+
     def test_queries_only_visible_exact_layer_and_deduplicates_pairs(self):
         output = (timing(OTHER, '999:998\n')
                   + timing(GAME, '90:91\n80:82\n90:91\n80:83\n')
@@ -50,7 +82,8 @@ class RenderSurfaceTests(unittest.TestCase):
         snapshot = adapter.observe_wagame_surface('PHONE')
         self.assertEqual('observed', snapshot['status'])
         self.assertEqual('initial', snapshot['boundary'])
-        self.assertEqual({'name': GAME, 'node_id': 501, 'layer_id': 701, 'visible_num': 1, 'visible': True},
+        self.assertEqual({'name': GAME, 'node_id': 501, 'layer_id': 701, 'visible_num': 1, 'visible': True,
+                          'submitter_pid': None, 'submitter_name': None, 'submitter_reason': 'queue_not_reported'},
                          snapshot['layer'])
         self.assertEqual([[90, 91], [80, 82], [80, 83], [60, 61]], snapshot['timestamp_pairs'])
         self.assertEqual('unverified', snapshot['timestamp_semantics'])

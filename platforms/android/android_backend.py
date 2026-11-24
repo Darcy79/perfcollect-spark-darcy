@@ -16,7 +16,7 @@ def create_resolver(adb, package, pattern, fixed_pid=None, fixed_name=None):
 def create_target_collectors(adb, package, pattern, resolver):
     # resolve() 由调用方先执行；温度属于设备，仍由 main 创建并跨目标保留。
     return {
-        "fps": FpsCollector(adb, package, pattern),
+        "fps": FpsCollector(adb, package, pattern, target_resolver=resolver),
         "cpu": CpuCollector(adb, resolver),
         "mem": MemCollector(adb, resolver, package, min_interval=0),
         "net": NetworkCollector(adb, resolver),

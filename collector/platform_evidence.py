@@ -6,6 +6,12 @@ from pathlib import Path
 
 from capture_storage import report_detail_path
 
+# Reader limits for the portable Harmony owned-spool v1 format. History also
+# runs on machines without the capture SDK; it never takes limits from a report.
+_OWNED_RAW_LIMIT = 128 * 1024 * 1024
+_OWNED_INDEX_LIMIT = 8 * 1024 * 1024
+_OWNED_SEGMENT_LIMIT = 32768
+
 
 def manifest_path(report):
     return Path(report_detail_path(report, '.evidence.json'))
@@ -57,7 +63,7 @@ def _owned_archive(report, rows):
     folder = root / directory
     if folder.is_symlink() or folder.resolve().parent != root:
         raise ValueError('owned archive escapes report folder')
-    limits = {'raw.bin':64*1024*1024,'segments.jsonl':4*1024*1024,'manifest.json':256*1024}
+    limits = {'raw.bin':_OWNED_RAW_LIMIT,'segments.jsonl':_OWNED_INDEX_LIMIT,'manifest.json':256*1024}
     files = archive.get('files')
     if not isinstance(files,list) or len(files) != 3:
         raise ValueError('invalid owned archive files')
@@ -87,13 +93,13 @@ def _owned_archive(report, rows):
             any(archive.get(k) != manifest.get(k) for k in ('physical_raw_bytes','indexed_raw_bytes')) or
             archive.get('raw_complete') != bool(manifest.get('outcome',{}).get('raw_complete'))):
         raise ValueError('owned raw manifest mismatch')
-    # At most 8192 bounded index records; point references identify durable prefixes.
+    # Point references identify durable prefixes of the bounded index.
     segments={}
     with found['segments.jsonl'].open('rb') as stream:
-        for _ in range(8193):
+        for _ in range(_OWNED_SEGMENT_LIMIT + 1):
             line=stream.readline(65537)
             if not line: break
-            if len(segments)>=8192 or len(line)>65536 or not line.endswith(b'\n'):
+            if len(segments)>=_OWNED_SEGMENT_LIMIT or len(line)>65536 or not line.endswith(b'\n'):
                 raise ValueError('owned raw index budget exceeded')
             record=json.loads(line)
             if not isinstance(record,dict) or record.get('segment_id') != len(segments):
@@ -161,23 +167,36 @@ def archive_files(report, rows):
     return [path, sidecar]
 
 
-def evidence_status(report, rows):
+def _verified_status(report, rows):
     if rows[0].get('event_capacity_profile')=='continuous_metrics_v1':
-        from ios_continuous_evidence import evidence_status as continuous_status
-        return continuous_status(report,rows)
+        from ios_continuous_evidence import status_after_file_verification
+        return status_after_file_verification(report, rows)
+    terminal=next((r['payload'] for r in reversed(rows) if r.get('event')=='session_end'),{})
+    if rows[0].get('event_capacity_profile') in ('ios_app_frames_180s','ios_app_frames_receive_25s'):
+        if terminal.get('status')=='failed':
+            return {'complete':False,'files_verified':True,'reason':'原始文件与已确认点校验通过；采集失败，保留前缀及失败诊断'}
+    if rows[0].get('platform') == 'harmonyos' and terminal.get('spool_archive',{}).get('raw_complete') is not True:
+        if (terminal.get('capture_mode') == 'app_recording' and terminal.get('reason') == 'user_stop'
+                and terminal.get('status') == 'cancelled' and terminal.get('remote_cleanup') == 'owned_exit_observed'):
+            return {'complete':False,'files_verified':True,'reason':'手动停止已确认；原始文件与已确认点校验通过，停止边界后的未完成数据不计入样本'}
+        return {'complete':False,'files_verified':True,'reason':'原始文件校验通过；原始流不完整，保留已确认前缀'}
+    return {'complete':True, 'reason':'原始证据校验通过'}
+
+
+def verified_archive(report, rows):
+    """Validate this request's archive and describe exactly the confirmed evidence."""
+    files = archive_files(report, rows)
+    return files, _verified_status(report, rows)
+
+
+def evidence_status(report, rows):
+    continuous = rows[0].get('event_capacity_profile') == 'continuous_metrics_v1'
+    errors = (OSError, ValueError, KeyError, TypeError)
+    if continuous:
+        errors += (StopIteration, ImportError, RuntimeError)
     try:
-        archive_files(report, rows)
-        if rows[0].get('event_capacity_profile') in ('ios_app_frames_180s','ios_app_frames_receive_25s'):
-            terminal=next((r['payload'] for r in reversed(rows) if r.get('event')=='session_end'),{})
-            if terminal.get('status')=='failed':
-                return {'complete':False,'files_verified':True,'reason':'原始文件与已确认点校验通过；采集失败，保留前缀及失败诊断'}
-        if rows[0].get('platform') == 'harmonyos':
-            terminal=next((r['payload'] for r in reversed(rows) if r.get('event')=='session_end'),{})
-            if terminal.get('spool_archive',{}).get('raw_complete') is not True:
-                if (terminal.get('capture_mode') == 'app_recording' and terminal.get('reason') == 'user_stop'
-                        and terminal.get('status') == 'cancelled' and terminal.get('remote_cleanup') == 'owned_exit_observed'):
-                    return {'complete':False,'files_verified':True,'reason':'手动停止已确认；原始文件与已确认点校验通过，停止边界后的未完成数据不计入样本'}
-                return {'complete':False,'files_verified':True,'reason':'原始文件校验通过；原始流不完整，保留已确认前缀'}
-        return {'complete':True, 'reason':'原始证据校验通过'}
-    except (OSError,ValueError,KeyError,TypeError) as exc:
-        return {'complete':False, 'reason':'原始证据不完整：'+str(exc)[:1024]}
+        _, status = verified_archive(report, rows)
+        return status
+    except errors as exc:
+        label = '持续多源证据校验失败：' if continuous else '原始证据不完整：'
+        return {'complete': False, 'reason': label + str(exc)[:1024]}

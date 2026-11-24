@@ -47,7 +47,7 @@ class FakeTransport:
         self.batches = 0
         self.inflight_stop_observed = False
 
-    def __call__(self, argv, timeout, budget):
+    def __call__(self, argv, timeout, budget, *, stop_event=None):
         self.commands.append({'phase': self.phase, 'argv': list(argv),
                               'timeout_s': timeout, 'output_budget_bytes': budget})
         command = argv[-1]
@@ -71,10 +71,8 @@ class FakeTransport:
             if name == 'stop_during_metadata' and self.phase == 'collect':
                 self.observation.request_stop(self.stop)
             return result('synthetic-model' if command.endswith('model') else 'synthetic-os')
-        if command.startswith("printf '\\n__PCH_META_meminfo_BEGIN__"):
-            # Optional hardware unavailable in these legacy synthetic scenarios.
-            # Keep unknown commands rejected and exercise nonblocking missing data.
-            return result('')
+        if command in ('cat /proc/meminfo', 'SP_daemon -deviceinfo', 'SP_daemon -screen'):
+            return result()
         if command == 'hidumper -s NetsysNative':
             return result()
         if command == 'ps -ef':

@@ -335,9 +335,8 @@ def archive_files(report,rows):
     return files
 
 
-def evidence_status(report,rows):
+def status_after_file_verification(report,rows):
     try:
-        archive_files(report,rows)
         terminal=next(row['payload'] for row in reversed(rows) if row.get('event')=='session_end')
         compact=rows[0]['continuous_request']['continuous']['schema_version']==2
         if terminal['status']=='failed':

@@ -9,6 +9,13 @@ import math
 import threading
 import time
 
+from .raw_spool import (DEFAULT_SPOOL_INDEX_BYTES, DEFAULT_SPOOL_SEGMENTS,
+                        MAX_SPOOL_INDEX_BYTES, MAX_SPOOL_RAW_BYTES, MAX_SPOOL_SEGMENTS,
+                        validate_spool_limits)
+
+_MAX_RECORDING_DURATION_S = 7200
+_MAX_RECORDING_SAMPLES = 10800
+
 
 @dataclass(frozen=True)
 class RecordingLimits:
@@ -16,17 +23,24 @@ class RecordingLimits:
     max_samples: int = 300
     max_raw_bytes: int = 8*1024*1024
     idle_timeout_s: float = 5
+    max_segments: int = DEFAULT_SPOOL_SEGMENTS
+    max_index_bytes: int = DEFAULT_SPOOL_INDEX_BYTES
 
     def validate(self):
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v)
                for v in (self.max_duration_s,self.idle_timeout_s)):
             raise ValueError('finite recording deadlines required')
-        if not 0<self.idle_timeout_s<=self.max_duration_s<=3600:
-            raise ValueError('idle <= recording duration <=3600s required')
-        if type(self.max_samples) is not int or not 1<=self.max_samples<=3600:
-            raise ValueError('recording sample cap must be 1..3600')
-        if type(self.max_raw_bytes) is not int or not 65536<=self.max_raw_bytes<=64*1024*1024:
-            raise ValueError('recording raw quota must be 64KiB..64MiB')
+        if not 0<self.idle_timeout_s<=self.max_duration_s<=_MAX_RECORDING_DURATION_S:
+            raise ValueError('idle <= recording duration <=7200s required')
+        if type(self.max_samples) is not int or not 1<=self.max_samples<=_MAX_RECORDING_SAMPLES:
+            raise ValueError('recording sample cap must be 1..10800')
+        validate_spool_limits(self.max_raw_bytes, self.max_segments, self.max_index_bytes)
+
+
+APP_RECORDING_LIMITS = RecordingLimits(
+    max_duration_s=_MAX_RECORDING_DURATION_S, max_samples=_MAX_RECORDING_SAMPLES,
+    max_raw_bytes=MAX_SPOOL_RAW_BYTES, idle_timeout_s=10,
+    max_segments=MAX_SPOOL_SEGMENTS, max_index_bytes=MAX_SPOOL_INDEX_BYTES)
 
 
 def manual_recording_plan(request, limits=None):

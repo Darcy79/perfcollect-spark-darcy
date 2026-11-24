@@ -328,9 +328,6 @@ class _Output:
         self._append_index(record)
         return {'payload_index_seq': seq, 'identity': 'decoded_only_no_DTX_raw_ref'}
 
-    def write_event(self, event):
-        return self.write_events([event])
-
     def _append_index(self, record):
         raw = _json(record)
         if len(raw)>65536 or self.index_offset+len(raw)>self.limits.index_bytes:
@@ -417,11 +414,28 @@ class _Parser:
         return rows
 
 
+class _CancelReplyTracking(dict):
+    """Link the pinned sender's future registration to the owned cancel task."""
+
+    def __init__(self, original):
+        super().__init__(original)
+        self.original = original
+        self.owners = {}
+
+    def __setitem__(self, identifier, future):
+        super().__setitem__(identifier, future)
+        if self.owners:
+            owner = self.owners.get(asyncio.current_task())
+            if owner is not None:
+                owner._cancel_request = (identifier, future)
+
+
 def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None, backpressure_snapshot=None):
     gate_wait_s=limits.queue_wait_s if read_gate_wait_s is None else read_gate_wait_s
     if type(gate_wait_s) not in (int,float) or not 0<gate_wait_s<=5:
         raise ValueError("Read gate wait must be finite and within five seconds")
     from pymobiledevice3.dtx import DTXQueue
+    from pymobiledevice3.dtx.message import DTXMessageType
     from pymobiledevice3.services.dvt.instruments.activity_trace_tap import ActivityTraceTap
 
     class BoundedList(list):
@@ -506,6 +520,9 @@ def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None,
             self.supports_stop_tail = True
             self.stop_trace = []
             self.stop_trace_omitted = 0
+            self._cancel_request = None
+            self._cancel_reply_fenced = False
+            self._cancel_reply_observation = None
             self.stop_integrity = {'status':'not_started','remote_resource_cleanup':'unknown'}
 
         def trace_stop(self, phase, **fields):
@@ -544,6 +561,39 @@ def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None,
                                      'closing':self.closing,'lifecycle_phase':getattr(self,'stop_phase','capturing'),
                                      'owned_queue_snapshot':self.queue_snapshot()}
 
+        async def cancel_owned_channel(self, connection, channel_code):
+            from pymobiledevice3.dtx import PInt32
+            pending = connection._pending_replies
+            if not isinstance(pending, _CancelReplyTracking):
+                pending = _CancelReplyTracking(pending)
+                connection._pending_replies = pending
+            task = asyncio.current_task()
+            pending.owners[task] = self
+            try:
+                await connection._control_svc.cancel_channel(PInt32(channel_code))
+            finally:
+                del pending.owners[task]
+                if not pending.owners and connection._pending_replies is pending:
+                    pending.original.clear()
+                    pending.original.update(pending)
+                    connection._pending_replies = pending.original
+            observation = self._cancel_reply_observation
+            if observation is None or not await asyncio.shield(observation):
+                self.trace_stop('cancel_reply_unconfirmed', channel_code=channel_code)
+                raise ProbeError('source_cancel_reply_unconfirmed',
+                                 'Cancel RPC returned without an ordered matching control reply',
+                                 stage='source_close')
+
+        def pending_cancel_reply(self, connection, fragment):
+            if (self._cancel_request is None or self._cancel_reply_fenced
+                    or fragment.channel_code != 0 or fragment.conversation_index != 1):
+                return None
+            identifier, future = self._cancel_request
+            if (fragment.identifier == identifier
+                    and connection._pending_replies.get(identifier) is future and not future.done()):
+                return future
+            return None
+
         def install_read_gate(self):
             # Instance-only wrappers compose with the already-installed worker guards.
             # The synchronous SDK enqueue cannot wait. Wait before calling that path,
@@ -553,6 +603,7 @@ def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None,
             self._previous_process = connection.__dict__.get('_process_message')
             self._previous_normalize = connection.__dict__.get('_normalize_reader_exception')
             process = connection._process_message
+            check_discarded_message = getattr(type(connection)._process_message, '_perfcollect_check_message', None)
             normalize = connection._normalize_reader_exception
             channel=self.service._channel
             self._owned_observer_originals={}
@@ -581,6 +632,14 @@ def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None,
                 code = -fragment.channel_code if fragment.conversation_index % 2 == 0 else fragment.channel_code
                 channel = self.service._channel
                 if code == channel.code:
+                    if self._cancel_reply_fenced and fragment.conversation_index==0:
+                        if check_discarded_message is not None:
+                            check_discarded_message(connection, raw, fragment)
+                        self.observe_source_error(ProbeError(
+                            'source_post_cancel_message','Owned-channel message after cancel reply',stage='source_close'))
+                        # The reply bounds this channel's prefix; keep draining
+                        # admitted messages and leave other DTX sources live.
+                        return
                     if channel._closed and fragment.conversation_index==0:
                         exc=ProbeError('source_post_cancel_message','Owned-channel message after local cancellation',stage='source_close')
                         self.observe_source_error(exc)
@@ -600,11 +659,30 @@ def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None,
                             self.source_error['backpressure_diagnostic']=detail
                             raise exc
                         await asyncio.sleep(.001)
+                future = self.pending_cancel_reply(connection, fragment)
+                observation = None
+                if future is not None:
+                    observation = asyncio.get_running_loop().create_future()
+                    self._cancel_reply_observation = observation
                 try:
-                    return await process(raw, fragment)
+                    result = await process(raw, fragment)
+                    if future is not None and future.done() and not future.cancelled() and future.exception() is None:
+                        reply = future.result()
+                        if (reply.channel_code==0 and reply.conversation_index==1
+                                and reply.identifier==fragment.identifier
+                                and reply.type in (DTXMessageType.OK, DTXMessageType.OBJECT)):
+                            # Finish the fence inside the serial reader. The
+                            # RPC waiter may resume during the SDK's fair yield.
+                            self._cancel_reply_fenced = True
+                            self.trace_stop('cancel_reply_fenced', request_identifier=fragment.identifier,
+                                            channel_code=channel.code)
+                    return result
                 except Exception as exc:
                     self.observe_source_error(exc)
                     raise
+                finally:
+                    if observation is not None:
+                        observation.set_result(self._cancel_reply_fenced)
             def observed(exc):
                 self.observe_source_error(exc)
                 return normalize(exc)
@@ -687,13 +765,12 @@ def _make_sdk_session(dvt, limits, *, python_parser=True, read_gate_wait_s=None,
                             await self.service.stop()
                             self.trace_stop('stop_local_returned_no_ACK')
                     if real_owned:
-                        from pymobiledevice3.dtx import PInt32
                         connection=channel._connection
                         self.trace_stop('cancel_request_begin')
                         # SDK cancel_channel shuts the local reader before ACK.
                         # Ask the same SDK control RPC first, while receive and
                         # the real two-slot dispatch/service consumers stay live.
-                        await connection._control_svc.cancel_channel(PInt32(channel.code))
+                        await self.cancel_owned_channel(connection, channel.code)
                         self.trace_stop('cancel_reply_returned')
                         while True:
                             await asyncio.sleep(.001)

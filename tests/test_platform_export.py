@@ -7,7 +7,7 @@ from urllib.request import urlopen
 from urllib.error import HTTPError
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'collector'))
-from platform_export import export_model, render_platform_html
+from platform_export import chart_report_rows, export_model, render_platform_html
 from web import WebServer
 
 
@@ -17,6 +17,25 @@ def report():
 
 
 class PlatformExportTests(unittest.TestCase):
+    def test_chart_projection_preserves_frames_and_attribution_without_native_dump(self):
+        old = {'value':[100,200], 'raw':'100;;200', 'source':'SP_daemon.fpsJitters', 'unit':'ns'}
+        metric = {'value':None, 'unit':'fps', 'reason_code':'waiting_for_window',
+                  'source':'RenderService.wagame_buffer', 'native_observation':{'large':'evidence'}}
+        sample = {'source_timestamp':{'value':1,'unit':'ms'}, 'observation_mode':'metric_update',
+                  'target':{'app_id':'app','recording_process_instance':'instance','native':{'raw':'evidence'}},
+                  'metrics':{'fps':metric,'frame_intervals_ns':old}, 'native':'evidence',
+                  'payload':{'frame_intervals_ns':[300]}, 'metric_timing':{'raw':'evidence'}}
+        rows = report()
+        rows.insert(1, {'event':'sample_batch','payload':{'samples':[sample],'raw_evidence':'evidence'}})
+        projected = chart_report_rows(iter(rows))
+        point = projected[1]['payload']['samples'][0]
+        self.assertEqual(point['frame_intervals_ns'], [300])
+        self.assertEqual(point['metrics']['frame_intervals_ns'], old)
+        self.assertEqual(point['metrics']['fps']['reason_code'], 'waiting_for_window')
+        self.assertEqual(point['target'], {'app_id':'app','recording_process_instance':'instance'})
+        self.assertNotIn('evidence', json.dumps(projected))
+        self.assertEqual(sample['native'], 'evidence')
+
     def test_unfinished_and_android_legacy_are_not_mislabeled(self):
         with self.assertRaisesRegex(ValueError,'尚未收尾'):export_model(report()[:1])
         with self.assertRaisesRegex(ValueError,'仅支持'):export_model([{'event':'meta'}])

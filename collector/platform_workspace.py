@@ -257,4 +257,4 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
     finally:
         web.set_status(running=False)
 
-    return CaptureOutcome(receiver.end_status, "backend_" + receiver.end_status, samples=receiver.count)
+    return CaptureOutcome(receiver.end_status, receiver.end_reason or "backend_" + receiver.end_status, samples=receiver.count)

@@ -50,6 +50,71 @@ class TestWebHttp(unittest.TestCase):
         self.assertNotIn('platform_series_metric',body)
         self.assertEqual(self.server.status['platform_series'],points)
 
+    def test_live_series_cursor_reuses_only_the_current_complete_window(self):
+        url = '/api/status?series_cursor='
+        first = [{'time': 1, 'values': {'cpu': 3}}]
+        second = [{'time': 2, 'values': {'cpu': 7}}]
+        self.server.set_status(platform='ios', capture_format='perfcollect-platform-v1',
+                               report_name='run-a', platform_series=first, platform_batches=1)
+        _, initial = self.request_json('GET', url)
+        cursor = initial['platform_series_cursor']
+        self.assertEqual(initial['platform_series'], first)
+
+        self.server.set_status(phase='saving', running=False)
+        _, unchanged = self.request_json('GET', url + cursor)
+        self.assertNotIn('platform_series', unchanged)
+        self.assertEqual((unchanged['platform_series_cursor'], unchanged['phase'], unchanged['running']),
+                         (cursor, 'saving', False))
+        _, reconnect = self.request_json('GET', url)
+        self.assertEqual(reconnect, dict(unchanged, platform_series=first))
+        _, legacy = self.request_json('GET', '/api/status')
+        self.assertEqual(legacy['platform_series'], first)
+        self.assertNotIn('platform_series_cursor', legacy)
+        _, filtered = self.request_json('GET', url + cursor + '&live_metric=cpu')
+        self.assertEqual(filtered['platform_series'], first)
+        self.assertNotIn('platform_series_cursor', filtered)
+
+        # Counts can stay equal while the published window is replaced.
+        self.server.set_status(platform_series=second)
+        _, replaced = self.request_json('GET', url + cursor)
+        self.assertEqual(replaced['platform_series'], second)
+        self.assertNotEqual(replaced['platform_series_cursor'], cursor)
+        self.server.set_status(report_name='run-b', platform_series=[], platform_batches=0)
+        _, cleared = self.request_json('GET', url + replaced['platform_series_cursor'])
+        self.assertEqual((cleared['report_name'], cleared['platform_series']), ('run-b', []))
+        self.server.set_status(run_id='another-run')
+        _, renamed = self.request_json('GET', url + cleared['platform_series_cursor'])
+        self.assertEqual(renamed['platform_series'], [])
+        self.assertNotEqual(renamed['platform_series_cursor'], cleared['platform_series_cursor'])
+
+    def test_live_series_cursor_and_control_fields_share_one_snapshot(self):
+        self.server.set_status(platform='ios', capture_format='perfcollect-platform-v1',
+                               report_name='run-a', platform_series=[0], platform_batches=0)
+        stopped = threading.Event()
+
+        def publish():
+            for batch in range(1, 100):
+                if stopped.wait(.001):
+                    break
+                self.server.set_status(platform_batches=batch, platform_series=[batch])
+
+        writer = threading.Thread(target=publish)
+        writer.start()
+        cursor = ''
+        window = None
+        try:
+            for _ in range(20):
+                _, state = self.request_json('GET', '/api/status?series_cursor=' + cursor)
+                if 'platform_series' in state:
+                    window = state['platform_series']
+                else:
+                    self.assertEqual(state['platform_series_cursor'], cursor)
+                self.assertEqual(window, [state['platform_batches']])
+                cursor = state['platform_series_cursor']
+        finally:
+            stopped.set()
+            writer.join()
+
     def test_ios_fps_raw_archive_is_not_listed_as_separate_reports(self):
         from pathlib import Path
         root=Path(self.tempdir.name)
@@ -431,14 +496,19 @@ class TestWebHttp(unittest.TestCase):
 
     def test_owned_archive_zip_contains_three_portable_raw_files(self):
         from owned_evidence_fixture import write_owned_report
+        import platform_evidence
         report,rows=write_owned_report(os.path.join(self.tempdir.name,'owned-case'))
         name='owned-case/capture.jsonl'
-        code,_,body=self.request('GET','/api/zip?'+urlencode({'name':name}))
+        with patch.object(platform_evidence, 'archive_files', wraps=platform_evidence.archive_files) as verify:
+            code,_,body=self.request('GET','/api/zip?'+urlencode({'name':name}))
+            self.assertEqual(verify.call_count, 1)
         self.assertEqual(code,200,body)
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
             self.assertIn('owned-case/owned-raw/raw.bin',archive.namelist())
             self.assertIn('owned-case/owned-raw/segments.jsonl',archive.namelist())
             self.assertIn('owned-case/owned-raw/manifest.json',archive.namelist())
+            html = archive.read('owned-case/capture.html').decode('utf-8')
+            self.assertIn('原始证据校验通过', html)
         _,runs=self.request_json('GET','/api/runs')
         self.assertEqual(len(runs),1)
         self.assertFalse(any('segments.jsonl' in r['name'] for r in runs))

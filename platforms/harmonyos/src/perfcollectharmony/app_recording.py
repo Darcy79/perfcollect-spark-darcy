@@ -1,7 +1,8 @@
 """Ordinary App recording over one direct HDC sampling stream."""
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import asdict
+import hashlib
+from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -14,20 +15,30 @@ from .app_owned import select_app_metrics
 from .core import CaptureResult
 from .frame_jank import frame_interval_fields
 from .hdc import HdcError, _RecordingStartupTiming, build_pid_recording_command, spooled_runner
-from .hosted_target import select_host_binding
+from .hosted_target import host_process_snapshot, select_host_binding
 from .incremental import IncrementalRounds
 from .metrics import map_round
 from .raw_spool import owned_spool_archive
-from .recording_lifecycle import RecordingLimits
+from .recording_lifecycle import APP_RECORDING_LIMITS, RecordingLimits
 from .sampling_rates import metric_timing
 from .stream_capture import StreamRequest, stream_readiness
 from .wechat_game_fps import WECHAT_PACKAGE, WechatGameFps
+from .wechat_submitter import check_binding, check_process_instance, check_render_association
 
 MODE = 'app_recording'
 _STARTUP_SNAPSHOT_MAX_AGE_NS = 1_000_000_000
-DEFAULT_LIMITS = RecordingLimits(3600, 3600, 64 * 1024 * 1024, 10)
 _LOCK = threading.Lock()
 _ACTIVE_DEVICES = set()
+_BINDING_RECHECK_S = 4
+_BINDING_MAX_AGE_NS = 10_000_000_000
+
+
+@dataclass(frozen=True)
+class _BindingState:
+    identity_checked_ns: int | None = None
+    identity_reason: str | None = None
+    render_checked_ns: int | None = None
+    render_reason: str | None = None
 
 
 class RecordingSinkError(RuntimeError):
@@ -41,21 +52,36 @@ class _RecordingFrozen(Exception):
 def prepare_app_recording(adapter, apps_response, session_id, connect_key, package, *,
                           help_response, connection_generation, selected_pid=None, limits=None,
                           include_temperature=False, include_fps=False, include_network=False,
-                          include_gpu=False, wechat_game=False):
+                          include_gpu=False, wechat_game=False, _binding=None, _screening=None):
     if type(wechat_game) is not bool or (wechat_game and package != WECHAT_PACKAGE):
         raise ValueError('wechat_game requires the exact HarmonyOS WeChat package')
     if wechat_game and type(include_fps) is not bool:
         raise ValueError('include_fps must be bool')
-    limits = DEFAULT_LIMITS if limits is None else limits
+    limits = APP_RECORDING_LIMITS if limits is None else limits
     limits.validate()
-    binding = select_host_binding(apps_response, session_id, connect_key, package,
-                                  selected_pid=selected_pid)
+    process_name = package
+    process_scope = 'wechat_host_process_unattributed'
+    scope_reason = 'host_fallback_no_render_submitter'
+    submitter = None
+    if wechat_game and selected_pid is None and _binding is not None and _binding.fresh():
+        snapshot = host_process_snapshot(apps_response, package)
+        rows = [row for row in snapshot['related_processes'] if row['pid'] == _binding.pid]
+        if (apps_response.get('connect_key') == _binding.key == connect_key
+                and snapshot['status'] == 'observed' and len(rows) == 1 and rows[0]['name'] == _binding.name):
+            submitter = _binding
+    if submitter is not None:
+        pid, process_name = submitter.pid, submitter.name
+        process_scope, scope_reason = submitter.scope, submitter.source
+    else:
+        pid = select_host_binding(apps_response, session_id, connect_key, package,
+                                  selected_pid=selected_pid).selected_pid
     # StreamRequest carries the existing target, flag and help admission. Its
     # finite-window defaults do not control this recording's transport.
-    request = StreamRequest(session_id, connect_key, package, binding.selected_pid,
-                            process_name=package, connection_generation=connection_generation,
+    request = StreamRequest(session_id, connect_key, package, pid,
+                            process_name=process_name, connection_generation=connection_generation,
                             include_temperature=include_temperature, include_fps=False if wechat_game else include_fps,
                             include_network=include_network, include_gpu=include_gpu)
+    verified = submitter is not None and submitter.verified
     admission = stream_readiness(request, apps_response, help_response)
     readiness = {name: admission[name] for name in (
         'command_family', 'help_sha256', 'target_snapshot_sha256', 'connection_generation')}
@@ -66,7 +92,15 @@ def prepare_app_recording(adapter, apps_response, session_id, connect_key, packa
             'command': build_pid_recording_command(request.pid, **request.metric_options),
             'backend_executable': str(adapter.client.executable),
             'ordinary_recording': True, 'remote_cleanup': 'unverified',
-            **({'wechat_game': True, 'wechat_game_fps': include_fps} if wechat_game else {})}
+            **({'wechat_game': True, 'wechat_game_fps': include_fps,
+                'wechat_manual_pid': selected_pid, 'render_submitter_verified': verified,
+                'recording_process_locked': submitter is not None,
+                'process_scope': process_scope, 'process_scope_reason': scope_reason,
+                'render_target': {'pid': pid, 'name': process_name, 'source': scope_reason, 'verified': True}
+                    if verified else None,
+                'render_target_reason': None if verified else scope_reason}
+               if wechat_game else {}),
+            **({'process_screening': _screening} if _screening is not None else {})}
 
 
 def _shell(client, key, command, timeout=2):
@@ -187,10 +221,14 @@ def collect_app_recording(adapter, preparation, emit, stop_event=None, *, spool_
     wechat_game = preparation.get('wechat_game', False)
     if wechat_game:
         options['include_fps'] = preparation.get('wechat_game_fps', False)
+    binding = adapter._consume_wechat_preparation(preparation) if wechat_game else None
+    if preparation.get('recording_process_locked') and (binding is None or not binding.fresh()):
+        raise ValueError('render submitter evidence expired or already consumed; prepare again')
+    selected_pid = preparation.get('wechat_manual_pid') if wechat_game else target['pid']
     current = prepare_app_recording(adapter, apps_response, preparation['session_id'],
-        target['connect_key'], target['package'], selected_pid=target['pid'], limits=limits,
+        target['connect_key'], target['package'], selected_pid=selected_pid, limits=limits,
         help_response=help_response, connection_generation=preparation['readiness']['connection_generation'],
-        wechat_game=wechat_game, **options)
+        wechat_game=wechat_game, _binding=binding, _screening=preparation.get('process_screening'), **options)
     if preparation != current:
         raise ValueError('App recording preparation differs from current evidence')
     path = Path(spool_directory).absolute()
@@ -206,14 +244,14 @@ def collect_app_recording(adapter, preparation, emit, stop_event=None, *, spool_
         if transport is None:
             startup_snapshot = adapter._consume_recording_target_snapshot(apps_response, key, stop_event)
         return _Recording(adapter.client, current, limits, emit, stop_event, path,
-                          transport or spooled_runner, transport is not None, startup_snapshot).run()
+                          transport or spooled_runner, transport is not None, startup_snapshot, binding).run()
     finally:
         with _LOCK:
             _ACTIVE_DEVICES.remove(key)
 
 
 class _Recording:
-    def __init__(self, client, preparation, limits, emit, stop, path, transport, injected, startup_snapshot):
+    def __init__(self, client, preparation, limits, emit, stop, path, transport, injected, startup_snapshot, binding):
         self.client = client
         self.preparation = preparation
         self.session = preparation['session_id']
@@ -226,6 +264,13 @@ class _Recording:
         self.emit = emit
         self.stop = stop
         self.close = threading.Event()
+        self.binding = binding
+        self.recording_process_instance = (
+            hashlib.sha256(f'{self.session}\0{binding.token}'.encode()).hexdigest()
+            if binding is not None else None)
+        self.binding_state = _BindingState()
+        self.binding_closed = threading.Event()
+        self.binding_thread = None
         self.wechat_game = preparation.get('wechat_game', False)
         self.game_fps = (WechatGameFps(client, self.key, self.close, stop)
                          if preparation.get('wechat_game_fps') else None)
@@ -247,6 +292,7 @@ class _Recording:
         self.seen = {}
         self.chunk = {}
         self.stop_reason = None
+        self.user_stop_observed_ns = None
         self.failure = None
         self.stdout_tail = b''
         self.stream_tails = {}
@@ -274,10 +320,16 @@ class _Recording:
             return
         if self.stop is not None and self.stop.is_set():
             self.stop_reason = 'user_stop'
+            self.user_stop_observed_ns = time.monotonic_ns()
+        elif self.binding_state.identity_reason == 'target_instance_changed':
+            self.failure = 'target_instance_changed'
+            self.close.set()
         elif self.deadline is not None and time.monotonic() >= self.deadline:
             self.stop_reason = 'max_duration'
         if self.stop_reason is not None:
             self.close.set()
+        if self.close.is_set():
+            self.binding_closed.set()
 
     def accept(self, item):
         self.poll()
@@ -302,13 +354,19 @@ class _Recording:
             self.failure = 'invalid_source_timestamp'
             self.close.set()
             raise _RecordingFrozen
+        process_scope, scope_reason, render_target, identity_reason = self.game_attribution()
+        if identity_reason == 'target_instance_changed':
+            self.poll()
+            raise _RecordingFrozen
         if self.wechat_game:
             native.pop('frame_intervals_ns')
             for key in ('fps', 'frame_intervals_ns', 'refreshrate'):
                 native['metrics'].pop(key, None)
             for metric in native['metrics'].values():
                 if metric['scope'] == 'process':
-                    metric.update(scope='wechat_host_process', scope_reason='exact_wechat_main_process')
+                    metric.update(scope=process_scope, scope_reason=scope_reason)
+                    if identity_reason is not None:
+                        metric.update(value=None, raw=None, reason_code=identity_reason)
         metrics = select_app_metrics(self.request, native['metrics'])
         batch = f'{self.session}:recording-round:{self.count}'
         segment = self.chunk['spool_segment']
@@ -321,16 +379,37 @@ class _Recording:
                   'source_timestamp': {'value': stamp, 'unit': 'ms',
                                        'clock_domain': 'SP_daemon_timestamp_epoch_unverified'}}
         if self.wechat_game:
-            sample['target']['process_scope'] = 'wechat_host_process'
+            sample['target'].update(process_scope=process_scope, process_scope_reason=scope_reason,
+                                    render_target=render_target,
+                                    render_target_reason=None if render_target else scope_reason)
+        if self.recording_process_instance is not None:
+            sample['target']['recording_process_instance'] = self.recording_process_instance
+        if self.binding is not None and identity_reason is None:
+            sample['target']['process_instance'].update(
+                value=self.recording_process_instance, status='observed', reason=None,
+                coverage='startup_and_bounded_periodic_revalidation',
+                binding_at_sample_time='recent_verified_instance')
+            if self.binding.start_ticks is not None:
+                sample['target']['process_instance'].update(
+                    status='partial', reason='same_connection_pid_start_ticks',
+                    coverage='same_recording_only',
+                    binding_at_sample_time='recent_same_connection_recheck')
         if self.game_fps is not None:
-            fps = metrics['fps'] = self.game_fps.next_metric()
-            window = fps.get('native_window') or {}
-            sample['metric_timing']['fps'] = {
-                'requested_interval_ms': 1000,
-                'source_timestamp': {'value': window.get('end_host_monotonic_ns'), 'unit': 'ns',
-                                     'clock_domain': 'host_monotonic'},
-                'observation': 'reported_value' if fps['value'] is not None else 'missing_no_interpolation',
-            }
+            fps = self.game_fps.next_metric()
+            if fps is None:
+                sample['observation_mode'] = 'metric_update'
+            else:
+                frame = fps.pop('frame_interval_observation', None)
+                if frame is not None:
+                    sample['frame_intervals_ns'] = frame.pop('intervals')
+                    sample['frame_interval_observation'] = frame
+                metrics['fps'] = fps
+                sample['metric_timing']['fps'] = {
+                    'requested_interval_ms': 1000,
+                    'source_timestamp': {'value': fps['observed_host_monotonic_ns'], 'unit': 'ns',
+                                         'clock_domain': 'host_monotonic'},
+                    'observation': 'reported_value' if fps['value'] is not None else 'missing_no_interpolation',
+                }
         elif self.request.include_fps and not self.injected:
             sample.update(frame_interval_fields(metrics))
         if self.startup_timing is not None and self.startup_timing.first_sample_validated_host_monotonic_ns is None:
@@ -350,6 +429,49 @@ class _Recording:
             self.close.set()
         if self.close.is_set():
             raise _RecordingFrozen
+
+    def game_attribution(self):
+        if self.binding is None:
+            return self.preparation.get('process_scope'), self.preparation.get('process_scope_reason'), None, None
+        state = self.binding_state
+        now = time.monotonic_ns()
+        identity_reason = state.identity_reason
+        if identity_reason is None and (state.identity_checked_ns is None
+                                        or not 0 <= now - state.identity_checked_ns <= _BINDING_MAX_AGE_NS):
+            identity_reason = 'target_instance_recheck_stale'
+        reason = identity_reason or state.render_reason
+        if reason is None and self.binding.source == 'live_binder_flush_correlation' and not self.binding.fresh():
+            reason = 'render_submitter_evidence_expired'
+        if reason is None and (state.render_checked_ns is None
+                               or not 0 <= now - state.render_checked_ns <= _BINDING_MAX_AGE_NS):
+            reason = 'render_submitter_recheck_stale'
+        if reason is not None:
+            scope = 'wechat_host_process_unattributed' if self.binding.name == WECHAT_PACKAGE else 'wechat_process_unattributed'
+            return scope, reason, None, identity_reason
+        return self.binding.scope, self.binding.source, self.preparation['render_target'], None
+
+    def start_binding_monitor(self):
+        def watch():
+            while not self.binding_closed.wait(_BINDING_RECHECK_S):
+                if self.close.is_set() or (self.stop is not None and self.stop.is_set()):
+                    return
+                identity_reason = check_process_instance(self.client, self.binding, self.binding_closed)
+                checked_ns = time.monotonic_ns()
+                if self.binding_closed.is_set():
+                    return
+                if identity_reason is not None:
+                    self.binding_state = _BindingState(checked_ns, identity_reason)
+                    if identity_reason == 'target_instance_changed':
+                        return
+                    continue
+                self.binding_state = replace(self.binding_state, identity_checked_ns=checked_ns, identity_reason=None)
+                render_reason = check_render_association(self.client, self.binding, self.binding_closed)
+                if self.binding_closed.is_set():
+                    return
+                self.binding_state = replace(self.binding_state, render_checked_ns=time.monotonic_ns(),
+                                             render_reason=render_reason)
+        self.binding_thread = threading.Thread(target=watch, name='harmony-render-binding', daemon=True)
+        self.binding_thread.start()
 
     def start_identity(self, stamp):
         self.identity_future = future = Future()
@@ -445,6 +567,12 @@ class _Recording:
                 **asdict(self.startup_timing),
                 'popen_return_to_stdout_scope': 'combined_hdc_device_and_host_pipe_read',
             }
+        if self.game_fps is not None:
+            timing['fps_window_delivery'] = self.game_fps.window_summary()
+            timing['fps_gap_rechecks'] = self.game_fps.gap_recheck_summary()
+            pending = self.game_fps.terminal_window_archive(self.user_stop_observed_ns)
+            if pending['windows']:
+                timing['fps_terminal_window_archive'] = pending
         result = CaptureResult(status, reason, self.count, self.count)
         self.send('session_end', {**asdict(result), 'capture_mode': MODE,
                    'capture_route': MODE, 'termination_kind': reason,
@@ -472,6 +600,8 @@ class _Recording:
             error = 'another_collector_already_present'
         elif (self.request.pid, self.request.expected_name) not in _processes(ps.stdout):
             error = 'target_mismatch'
+        if error is None and self.binding is not None:
+            error = check_binding(self.client, self.binding, self.stop or self.close, entrance=True)
         if error is None and self.startup_timing is not None:
             self.startup_timing.preflight_completed_host_monotonic_ns = time.monotonic_ns()
         self.send('diagnostic', {'stage': 'recording_preflight', 'evidence': evidence, 'reason': error,
@@ -496,21 +626,34 @@ class _Recording:
         if not self.close.is_set() and error:
             self.failure = error
             self.close.set()
+        if not self.close.is_set() and self.binding is not None:
+            if not self.binding.fresh():
+                self.failure = 'render_submitter_binding_lost'
+                self.close.set()
+            else:
+                checked_ns = time.monotonic_ns()
+                self.binding_state = _BindingState(identity_checked_ns=checked_ns, render_checked_ns=checked_ns)
+                self.start_binding_monitor()
         self.deadline = time.monotonic() + self.limits.max_duration_s
 
     def run(self):
         self.send('session_info', {'capture_mode': MODE, 'capture_route': MODE,
                   'ordinary_recording': True, 'capture_request': self.preparation,
-                  'limits': {**asdict(self.limits), 'max_segments': 8192, 'max_index_bytes': 4 * 1024 * 1024},
+                  'limits': asdict(self.limits),
                   'command': self.command, 'remote_cleanup': 'unverified',
-                  'transport_origin': 'injected' if self.injected else 'direct_hdc'})
+                  'transport_origin': 'injected' if self.injected else 'direct_hdc',
+                  **({key: self.preparation[key] for key in ('render_target', 'render_target_reason', 'process_screening')
+                      if key in self.preparation} if self.wechat_game else {})})
         self.poll()
         if self.close.is_set():
             return self.terminal('cancelled', 'stop_before_start')
         launch_options = {}
         if self.startup_timing is not None:
             launch_options['startup_timing'] = self.startup_timing
-        if self.startup_snapshot_fresh():
+        if self.binding is not None:
+            # The binding needs a fresh startup ps and a single device-side recheck.
+            self.startup_snapshot = None
+        if self.binding is not None or self.startup_snapshot_fresh():
             launch_options['before_launch'] = self.launch_with_startup_snapshot
         else:
             error = self.preflight()
@@ -524,11 +667,15 @@ class _Recording:
         try:
             try:
                 self.result = self.transport(argv, self.limits.max_duration_s, self.path,
-                    max_raw_bytes=self.limits.max_raw_bytes, idle_timeout_s=self.limits.idle_timeout_s,
+                    max_raw_bytes=self.limits.max_raw_bytes, max_segments=self.limits.max_segments,
+                    max_index_bytes=self.limits.max_index_bytes, idle_timeout_s=self.limits.idle_timeout_s,
                     stop_event=self.close, on_poll=self.poll, on_chunk=self.observe,
                     on_chunk_state=self.chunk.update, drain_on_stop=True, **launch_options)
             finally:
+                self.binding_closed.set()
                 self.settle_identity()
+                if self.binding_thread is not None:
+                    self.binding_thread.join(timeout=3)
                 if self.game_fps is not None:
                     self.game_fps.close()
             self.publish_identity()

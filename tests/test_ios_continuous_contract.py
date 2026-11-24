@@ -49,6 +49,11 @@ class ContinuousContractTests(unittest.TestCase):
             self.assertIsNone(policy['duration_s'])
             self.assertIsNone(parent_deadline_seconds(value))
             self.assertEqual(source_validate(value), value)
+            invalid_frames = copy.deepcopy(value)
+            invalid_frames['continuous']['sources']['app_frames']['required'] = True
+            for validate in (validate_request, source_validate):
+                with self.subTest(retention=retention, validate=validate.__module__), self.assertRaises(ValueError):
+                    validate(invalid_frames)
             self.assertEqual(public_event_ceiling(value), policy['limits']['max_points'] + 4448)
             for changes in ({'duration_s': 3600}, {'stop_policy': 'unknown'}, {'progress_timeout_s': 1}):
                 invalid = copy.deepcopy(value)

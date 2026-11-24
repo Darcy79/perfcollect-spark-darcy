@@ -67,12 +67,12 @@ class InstanceLock:
         self.file.close()
 
 
-def capture_environment(root=ROOT, environ=None):
-    env = dict(os.environ if environ is None else environ)
+def _capture_interpreter(root, env):
+    # iOS discovery checks the SDK inside the capture service as well as its worker.
     source = Path(env.get('PERFCOLLECT_IOS_SOURCE') or root / 'platforms/ios')
     python = env.get('PERFCOLLECT_IOS_PYTHON')
     if not python:
-        runtime = Path(env.get('LOCALAPPDATA', Path.home())) / 'PerfCollect/runtimes/ios-py312'
+        runtime = Path(env.get('LOCALAPPDATA') or Path.home()) / 'PerfCollect/runtimes/ios-py312'
         marker = runtime / 'ready.sha256'
         if not env.get('PERFCOLLECT_IOS_SOURCE') and marker.is_file():
             lock = source / 'deployment/requirements-windows-ios-py312.lock'
@@ -89,10 +89,22 @@ def capture_environment(root=ROOT, environ=None):
         if not Path(python).is_file():
             raise RuntimeError('指定的 iOS Python 不存在。')
         env.update(PERFCOLLECT_IOS_PYTHON=python, PERFCOLLECT_IOS_SOURCE=str(source))
-    # The GUI's isolated environment contains openpyxl; iOS keeps its own SDK.
+    return python or sys.executable
+
+
+def capture_environment(root=ROOT, environ=None):
+    env = dict(os.environ if environ is None else environ)
+    env.pop('PERFCOLLECT_DESKTOP_IOS_ERROR', None)
+    try:
+        python = _capture_interpreter(root, env)
+    except (RuntimeError, OSError, UnicodeError) as exc:
+        # Other platforms can run in the desktop's prepared environment. Deliver
+        # the original diagnostic when discovery constructs the optional iOS backend.
+        env['PERFCOLLECT_DESKTOP_IOS_ERROR'] = str(exc)
+        python = sys.executable
     env.update(PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
     env.pop('__PYVENV_LAUNCHER__', None)
-    return python or sys.executable, env
+    return python, env
 
 
 class ServiceProcess:

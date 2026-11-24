@@ -188,10 +188,12 @@ class TestFpsLayerSwitch(unittest.TestCase):
         self.assertEqual(c.mode, "sf")
         self.assertFalse([a for a in adb.calls if "gfxinfo" in " ".join(a)])
 
-        adb.layer = self.L1                       # 层找回：正常出数
-        r4 = c.sample(4.0)
+        adb.layer = self.L1
+        r4 = c.sample(4.0)                         # 恢复时仍是之前读过的缓冲
         self.assertEqual(r4["layer"], self.L1)
-        self.assertEqual(r4["frame_p50_ms"], 16.67)
+        self.assertEqual(r4["jank_total"], 0)
+        adb.latency = sf_latency(1_000_100_000_000, 4, 16_666_666)
+        self.assertEqual(c.sample(5.0)["frame_p50_ms"], 16.67)
 
     def test_confirmed_process_change_invalidates_old_layer_before_sampling(self):
         adb = SfMockAdb(self.L1, sf_latency(1_000_000_000_000, 8, 16_666_666))
@@ -768,10 +770,9 @@ class TestCpuMergedCommand(unittest.TestCase):
 
 
 class TestThermalValidation(unittest.TestCase):
-    """温度物理范围校验（P0-2）：0.01°C 口径重算 / 异常置 None。"""
+    """按已知电池来源的单位换算，拒绝超范围值。"""
 
-    def test_dumpsys_3700_recomputed_as_37c(self):
-        # 3700 无条件 /10 = 370°C（荒谬）→ 按 0.01°C 口径 /100 = 37°C
+    def test_dumpsys_3700_is_not_reinterpreted_as_37c(self):
         adb = MockAdb({
             "/sys/class/power_supply/battery/temp": "not-a-number\n",
             "/sys/class/power_supply/battery/current_now": "not-a-number\n",
@@ -779,8 +780,8 @@ class TestThermalValidation(unittest.TestCase):
         })
         t = ThermalCollector(adb)
         r = t.sample(0)
-        self.assertEqual(r["temp_c"], 37.0)
-        self.assertIsNone(r.get("error"))
+        self.assertIsNone(r["temp_c"])
+        self.assertEqual(r.get("error"), "temperature_out_of_range")
 
     def test_absurd_temp_becomes_none(self):
         adb = MockAdb({

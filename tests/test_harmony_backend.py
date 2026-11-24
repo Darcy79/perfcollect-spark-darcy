@@ -166,6 +166,9 @@ class HarmonyBridgeTests(unittest.TestCase):
 
     def test_bridge_selects_bounded_transport_for_all_device_queries(self):
         adapter = Mock()
+        limits = dict(max_duration_s=100, max_samples=120, max_raw_bytes=65536,
+                      max_segments=200, max_index_bytes=65536)
+        adapter.app_recording_limits.return_value = limits
         factory = Mock(return_value=adapter)
         modules = {
             'perfcollectharmony': NS(__file__=Path(__file__).resolve().parents[1] /
@@ -178,6 +181,7 @@ class HarmonyBridgeTests(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             backend = HarmonyBackend()
         factory.assert_called_once_with('hdc-path', output_budget_bytes=2 * 1024 * 1024)
+        self.assertEqual({key: backend.default_capture_window[key] for key in limits}, limits)
         self.assertIs(backend.client, adapter.client)
 
     def setUp(self):
@@ -442,3 +446,8 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.assertEqual(emit.call_args.args[0]['payload']['public_capture_route'],'app_recording')
         self.assertTrue(self.backend.adapter.prepare_app_recording.call_args.kwargs['include_fps'])
         self.backend.adapter.collect_app_owned.assert_not_called()
+        self.assertNotIn('wechat_game', self.backend.adapter.prepare_app_recording.call_args.kwargs)
+        self.backend.collect('s2','d','com.tencent.wechat',emit,stop)
+        options = self.backend.adapter.prepare_app_recording.call_args.kwargs
+        self.assertIs(options['wechat_game'], True)
+        self.assertIs(options['stop_event'], stop)

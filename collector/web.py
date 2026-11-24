@@ -36,6 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import webbrowser
 import zipfile
 from collections import OrderedDict
@@ -231,6 +232,8 @@ class WebServer:
         self.frame_tails = FrameTails()
         self.latest = []            # 环形缓冲
         self._seq = 0               # 采样序号：SSE 用它作增量游标（替代 count）
+        self._series_epoch = uuid.uuid4().hex
+        self._series_revision = 0
         self.status = {"running": False, "device": "", "pid": None,
                        "run_id": "", "report_name": "", "started_at": None,
                        "target": None, "process_pattern": "",
@@ -339,6 +342,10 @@ class WebServer:
 
     def set_status(self, **kw):
         with self._lock:
+            if 'platform_series' in kw or any(
+                    key in kw and kw[key] != self.status.get(key)
+                    for key in ('platform', 'capture_format', 'run_id', 'report_name')):
+                self._series_revision += 1
             self.status.update(kw)
 
     def set_pending_target(self, package, process_pattern=""):
@@ -610,9 +617,17 @@ class WebServer:
                             "application/octet-stream"
                     self._send_file(fp, ctype)
                 elif path == "/api/status":
-                    metric = parse_qs(parsed.query, keep_blank_values=True).get('live_metric')
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    metric = query.get('live_metric')
                     with server._lock:
                         status = dict(server.status)
+                        if ('series_cursor' in query and metric is None and status.get('report_name')
+                                and status.get('capture_format') == 'perfcollect-platform-v1'
+                                and isinstance(status.get('platform_series'), list)):
+                            cursor = f'{server._series_epoch}.{server._series_revision}'
+                            status['platform_series_cursor'] = cursor
+                            if query['series_cursor'] == [cursor]:
+                                del status['platform_series']
                     if metric is not None:
                         key = metric[0]
                         # Registered cross-platform cards now exceed 16 keys.
@@ -1242,13 +1257,13 @@ class WebServer:
                     with open(primary, encoding='utf-8') as report_stream:
                         head = json.loads(report_stream.readline(8*1024*1024+2))
                     if head.get('format') == 'perfcollect-platform-v1':
-                        report_rows = read_report_rows(primary)
+                        report_rows = read_report_rows(primary, verify_evidence=False)
                     else:
                         report_rows = []
                     from platform_evidence import requires_archive
                     if requires_archive(report_rows):
-                        from platform_evidence import archive_files
-                        stream_artifacts = archive_files(primary, report_rows)
+                        from platform_evidence import verified_archive
+                        stream_artifacts, report_rows[0]['evidence_status'] = verified_archive(primary, report_rows)
                     # 在临时文件上完成打包后才发送响应头；zipfile.write 逐文件流式压缩。
                     # 不持有报告缓存锁，ThreadingHTTPServer 的其他请求可并行服务。
                     with tempfile.TemporaryFile(mode="w+b") as temporary:
@@ -1350,7 +1365,7 @@ class WebServer:
                     # Plotting does not wait for multi-file physical evidence verification.
                     try:
                         from platform_capture import read_report_rows
-                        return read_report_rows(fp, verify_evidence=False)
+                        return read_report_rows(fp, verify_evidence=False, chart_view=True)
                     except Exception as error:
                         return {"error": str(error)}
                 # 按 (mtime_ns, size) 缓存解析结果（2026-08-21）：历史 jsonl 不可变，

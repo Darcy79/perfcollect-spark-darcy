@@ -124,9 +124,9 @@ def validate_request(request):
         required_source = source == 'sysmon' or (source == 'app_frames' and config.get('frame_source') != 'coreprofile_system_graphics')
         if required_source and not (policy['enabled'] and policy['required']):
             raise ValueError(source + ': required for the multi-metric long session')
-        if source == 'app_frames' and not policy['enabled']:
-            raise ValueError('frame source must be enabled')
         if source == 'app_frames':
+            if not policy['enabled'] or (config.get('frame_source') == 'coreprofile_system_graphics' and policy['required']):
+                raise ValueError('CoreProfile must be enabled and optional; Activity must be enabled and required')
             if policy['interval_ms'] is not None:
                 raise ValueError('app_frames is event-driven')
         else:

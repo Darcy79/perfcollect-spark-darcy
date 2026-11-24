@@ -63,13 +63,23 @@ class LiveBatchProjection:
                 window = metric.get('window')
                 if isinstance(window,dict):
                     window = {k:v for k,v in window.items() if k != 'reason'}
-                signature = tuple(metric.get(k) for k in ('unit','scope','source','source_version')) + (
+                scope = metric.get('scope')
+                target_instance = (sample.get('target') or {}).get('recording_process_instance')
+                if isinstance(target_instance, str) and target_instance and scope in (
+                        'wechat_host_process','wechat_host_process_unattributed','wechat_render_subprocess','wechat_process_unattributed'):
+                    scope = ('wechat_host' if scope.startswith('wechat_host') else 'wechat_child', target_instance)
+                signature = (metric.get('unit'), scope, metric.get('source'), metric.get('source_version')) + (
                     window,metric.get('semantic_status'),metric.get('statistic'),metric.get('scale'),
                     json.dumps(metric.get('view'), sort_keys=True, ensure_ascii=False))
                 if key in self.descriptors and signature != self.descriptors[key]:
                     self.changed.add(key)
                 self.descriptors[key] = signature
+                previous_metric = self.latest.get(key, {})
+                varied = isinstance(scope, tuple) and (previous_metric.get('attribution_varied') or
+                    (previous_metric and previous_metric.get('scope') != metric.get('scope')))
                 self.latest[key] = {**deepcopy(metric), 'display_observed_timestamp':deepcopy(stamp)}
+                if varied:
+                    self.latest[key]['attribution_varied'] = True
                 previous = self.metric_previous.get(key)
                 if previous is not None and previous['unit'] == stamp['unit'] and previous.get('clock_domain') == stamp.get('clock_domain') and scale:
                     delta = (stamp['value']-previous['value'])*scale

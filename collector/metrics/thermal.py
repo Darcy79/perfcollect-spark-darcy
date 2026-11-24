@@ -14,10 +14,16 @@
 容错：任一指标读不到返回 None，不中断采集。
 """
 
+import math
+
 BATTERY = "/sys/class/power_supply/battery"
 # sys 节点首次探测失败后的低频重试间隔。既避免不支持的 ROM 每轮多做
 # 两次无效 cat，又不会因启动阶段一次 ADB 抖动就整段采集永久丢失电流/功率。
 SYS_REPROBE_INTERVAL = 30.0
+
+# Sanity bounds catch implausible unit mismatches without suppressing hot readings.
+BATTERY_TEMP_MIN_C = -40.0
+BATTERY_TEMP_MAX_C = 125.0
 
 
 class ThermalCollector:
@@ -50,7 +56,8 @@ class ThermalCollector:
         """读 sys 节点原始值（float）。失败返回 None。"""
         try:
             out = self.adb.shell(["cat", f"{self.base}/{name}"])
-            return float(out.strip())
+            value = float(out.strip())
+            return value if math.isfinite(value) else None
         except Exception:
             return None
 
@@ -81,33 +88,34 @@ class ThermalCollector:
         result = {"temp_c": None, "current_ma": None, "voltage_v": None, "power_w": None}
 
         temp = cur = vol = None
+        temperature_source = None
         if self._probe_sys(ts):
-            temp = self._read_sys("temp")          # 0.1°C
+            if self.base == BATTERY:
+                temp = self._read_sys("temp")      # power_supply ABI: 0.1°C
+                if temp is not None:
+                    temperature_source = "battery_sysfs"
             cur = self._read_sys("current_now")    # uA
             vol = self._read_sys("voltage_now")    # uV
 
-        # 降级：sys 读不到温度/电压时用 dumpsys battery（含已锁定降级模式）
-        if temp is None or vol is None:
+        # 降级：仅采用单位已知且成功读取的电池温度。
+        invalid_temp = temp is not None and not BATTERY_TEMP_MIN_C <= temp / 10 <= BATTERY_TEMP_MAX_C
+        if temp is None or invalid_temp or vol is None:
             d = self._read_dumpsys()
             if d:
                 dt, dv = d
-                if temp is None and dt is not None:
-                    temp = dt               # dumpsys 与 sys 同为 0.1°C 口径，直接沿用
-                if vol is None and dv is not None:
+                if (temp is None or invalid_temp) and dt is not None and math.isfinite(dt):
+                    temp = dt               # Android Health HAL: 0.1°C
+                    temperature_source = "dumpsys_battery"
+                if vol is None and dv is not None and math.isfinite(dv):
                     vol = dv * 1000         # mV -> uV
 
         if temp is not None:
-            result["temp_c"] = round(temp / 10, 1)        # 0.1°C -> °C
-            # 物理范围校验（2026-08-21）：电池温度不可能 >60°C。实测部分机型/状态
-            # dumpsys 温度单位是 0.01°C（毫摄氏度），无条件 /10 会产出 370°C 脏数据
-            # 污染整条曲线 → 超过 60°C 按 0.01°C 口径重算一次，仍异常则置 None 记 error
-            if result["temp_c"] > 60:
-                alt = round(temp / 100, 1)      # 按 0.01°C/单位 重算
-                if alt <= 60:
-                    result["temp_c"] = alt
-                else:
-                    result["temp_c"] = None
-                    result["error"] = "temperature_out_of_range"
+            temp_c = temp / 10
+            if BATTERY_TEMP_MIN_C <= temp_c <= BATTERY_TEMP_MAX_C:
+                result["temp_c"] = round(temp_c, 1)
+                result["temperature_source"] = temperature_source
+            else:
+                result["error"] = "temperature_out_of_range"
         if cur is not None:
             result["current_ma"] = round(abs(cur) / 1000, 1)
         if vol is not None:

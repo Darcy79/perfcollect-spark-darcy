@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import re
+import time
 
 _GAME_SURFACE = r'wagame-[A-Za-z0-9_.-]{1,180}Surface'
 _SURFACE_NAME = re.compile(_GAME_SURFACE)
 _SURFACE_ROW = re.compile(r'\s*surface \[(' + _GAME_SURFACE + r')\]\s+'
                           r'NodeId\[([0-9]{1,20})\]\s+LayerId\[([0-9]{1,20})\]\s*:\s*')
+_GAME_HEADER = re.compile(r'^[ \t]*surface\s*\[[ \t]*wagame-', re.M | re.I)
 _VISIBLE_NUM = re.compile(r'\bvisibleNum\s*=\s*([0-9]{1,10})(?=\s*(?:,|$))')
 _PAIR = re.compile(r'([0-9]{1,20})[ \t]*:[ \t]*([0-9]{1,20})')
 
@@ -31,22 +33,69 @@ def _surface_layers(stdout):
     return layers
 
 
+def _surface_queue(stdout, layer):
+    """Read identity and explicit producer only inside this layer's BufferQueue block."""
+    section = False
+    queues = []
+    for line in stdout.splitlines():
+        if re.match(r'^\s*(?:surface \[|-----)', line):
+            if section:
+                break
+            header = _SURFACE_ROW.fullmatch(line)
+            if header and (header[1], int(header[2]), int(header[3])) == (
+                    layer['name'], layer['node_id'], layer['layer_id']):
+                section = True
+            continue
+        if section:
+            queues.append(line)
+    starts = [i for i, line in enumerate(queues) if re.match(r'^\s*BufferQueue\s*:', line)]
+    if len(starts) != 1:
+        return None, None, 'queue_not_reported' if not starts else 'ambiguous_queue'
+    start = starts[0]
+    metadata = queues[start].split(':', 1)[1].strip()
+    if not metadata:
+        start += 1
+        metadata = queues[start].strip() if start < len(queues) else ''
+    if not re.match(r'^default-size\s*=', metadata):
+        return None, None, 'queue_not_reported'
+    ids = re.findall(r'(?:^|,[ \t]*)uniqueId\s*=\s*([0-9]{1,20})(?=\s*(?:,|$))', metadata)
+    if len(ids) != 1 or int(ids[0]) <= 0:
+        return None, None, 'queue_not_reported'
+    # Future firmware may put producerPid in the queue properties or on its next field line.
+    fields = [metadata]
+    for line in queues[start + 1:]:
+        item = re.fullmatch(r'\s*producerPid\s*[:=]\s*[0-9]{1,10}\s*,?\s*', line)
+        if not item:
+            break
+        fields.append(line)
+    pids = re.findall(r'(?:^|,[ \t]*)[ \t]*producerPid\s*[:=]\s*([0-9]{1,10})(?=\s*(?:,|$))', '\n'.join(fields), re.M)
+    if len(pids) > 1:
+        return ids[0], None, 'ambiguous_producer'
+    pid = int(pids[0]) if pids else 0
+    return ids[0], pid or None, None if pid else 'not_reported'
+
+
 def _timestamp_pairs(stdout, name):
     """Accept only contiguous numeric records owned by an exact section heading."""
     heading = f'surface [{name}]:'
-    found = active = False
+    sections = 0
+    active = False
     pairs = {}
+    raw_pairs = []
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
         if active:
             pair = _PAIR.fullmatch(line)
             if pair:
-                pairs.setdefault((int(pair[1]), int(pair[2])))
+                item = (int(pair[1]), int(pair[2]))
+                pairs.setdefault(item)
+                raw_pairs.append(item)
                 continue
             active = False
         if line == heading:
-            found = active = True
-    return found, [list(pair) for pair in pairs]
+            sections += 1
+            active = True
+    return bool(sections), [list(pair) for pair in pairs], raw_pairs if sections == 1 else None
 
 
 def _boundary(previous, connect_key, layer):
@@ -60,7 +109,7 @@ def _boundary(previous, connect_key, layer):
     return 'same_observed_layer'
 
 
-def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=None, stop_event=None):
+def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=None, stop_event=None, deadline_s=None):
     """Enumerate once, then query at most one unambiguous name from this enumeration."""
     if not isinstance(connect_key, str) or not connect_key:
         raise ValueError('explicit HDC connect key required')
@@ -72,16 +121,33 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
               'timestamp_semantics': 'unverified'}
     if stop_event is not None and stop_event.is_set():
         return result
-    surfaces = client.render_service_surfaces(connect_key, stop_event=stop_event)
+
+    def query(method, *args):
+        if deadline_s is None:
+            return method(connect_key, *args, stop_event=stop_event)
+        remaining = deadline_s - time.monotonic()
+        if remaining <= 0:
+            return None
+        return method(connect_key, *args, stop_event=stop_event, timeout_s=min(3, remaining))
+
+    surfaces = query(client.render_service_surfaces)
     if stop_event is not None and stop_event.is_set():
         return result
+    if surfaces is None:
+        return {**result, 'status': 'recheck_deadline_elapsed'}
     if not surfaces.ok:
         return {**result, 'status': 'surface_query_failed'}
 
     layers = _surface_layers(surfaces.stdout)
     result['layers'] = layers
+    visible = [layer for layer in layers if layer['visible'] is True]
+    result['enumeration'] = {
+        'empty_output': not surfaces.stdout.strip(),
+        'game_headers': sum(1 for _ in _GAME_HEADER.finditer(surfaces.stdout)),
+        'parsed_game_layers': len(layers), 'visible_game_layers': len(visible),
+        'unknown_visibility_layers': sum(layer['visible'] is None for layer in layers),
+    }
     if layer_name is None:
-        visible = [layer for layer in layers if layer['visible'] is True]
         if len(visible) != 1:
             return {**result, 'status': 'surface_selection_required' if layers else 'no_game_surface'}
         layer_name = visible[0]['name']
@@ -91,18 +157,23 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
     if len(candidates) != 1:
         return {**result, 'status': 'ambiguous_layer'}
     layer = candidates[0]
+    queue, producer, reason = _surface_queue(surfaces.stdout, layer)
+    layer.update(submitter_pid=producer, submitter_name=None, submitter_reason=reason or 'name_not_checked')
     if layer['visible'] is not True:
         return {**result, 'status': 'layer_not_visible' if layer['visible'] is False
                 else 'layer_visibility_unknown'}
     if stop_event is not None and stop_event.is_set():
         return result
     result.update(layer=layer, boundary=_boundary(previous, connect_key, layer))
-    timing = client.render_service_surface_timing(connect_key, layer_name, stop_event=stop_event)
+    timing = query(client.render_service_surface_timing, layer_name)
     if stop_event is not None and stop_event.is_set():
         return result
+    if timing is None:
+        return {**result, 'status': 'recheck_deadline_elapsed'}
     if not timing.ok:
         return {**result, 'status': 'timing_query_failed'}
-    found, pairs = _timestamp_pairs(timing.stdout, layer_name)
+    found, pairs, frame_records = _timestamp_pairs(timing.stdout, layer_name)
     return {**result, 'timestamp_pairs': pairs, 'read_host_monotonic_ns': timing.received_host_monotonic_ns,
+            'frame_records': frame_records, 'buffer_queue_id': queue,
             'status': (
         'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing')}

@@ -3,6 +3,8 @@ import threading
 import time
 import uuid
 
+from target_monitor import TargetMismatchTracker
+
 
 def present_android_targets(result):
     """Keep selection/evidence fields unchanged; supply Android-owned display text."""
@@ -52,7 +54,11 @@ class AndroidTargetQueries:
             result = self._error('看板未连接采集器（离线模式无法探测进程）')
         else:
             try:
-                result = self.queries_provider().probe_candidates(adb, pattern)
+                query = self.queries_provider().probe_candidates
+                if target == TargetMismatchTracker.WECHAT_PACKAGE:
+                    result = query(adb, pattern, wechat_package=target)
+                else:
+                    result = query(adb, pattern)
             except Exception as error:
                 result = self._error(f'探测失败: {error}')
         result = present_android_targets(result)

@@ -96,13 +96,14 @@ def session_provenance(client, key, stop_event=None):
             'evidence': {name: command_evidence(result) for name, result in results.items()}}
 
 
-def process_identity(client, key, pid):
+def process_identity(client, key, pid, *, stop_event=None):
     base = {'pid': pid, 'token': None, 'status': 'unknown', 'reason': 'client_identity_unavailable',
             'coverage': 'post_batch_observation; not per-frame/layer identity', 'evidence': {}}
     if not hasattr(client, 'process_identity'):
         return base
     try:
-        results = client.process_identity(key, pid)
+        options = {} if stop_event is None else {'stop_event': stop_event}
+        results = client.process_identity(key, pid, **options)
     except (OSError, HdcError) as exc:
         return {**base, 'reason': f'identity_read_failed: {exc}'}
     base['evidence'] = {name: command_evidence(result) for name, result in results.items()}

@@ -17,8 +17,10 @@ class AndroidQueries:
         self._apps_cache = {}
         self._apps_scan_lock = threading.Lock()
 
-    def probe_candidates(self, adb, pattern):
+    def probe_candidates(self, adb, pattern, *, wechat_package=None):
         from probe import probe_once
+        if wechat_package is not None:
+            return probe_once(adb, pattern, wechat_package=wechat_package)
         return probe_once(adb, pattern)
 
     def scan_apps(self, adb, force=False):

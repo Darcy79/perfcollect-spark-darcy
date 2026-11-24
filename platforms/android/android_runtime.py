@@ -177,10 +177,16 @@ class AndroidRuntime:
                 target = self.context.state()
                 lname, lidx, pidx = None, None, None
                 if target.package.lower() == TargetMismatchTracker.WECHAT_PACKAGE:
-                    from probe import pick_game_layer, appbrand_index
-                    lname, lidx = pick_game_layer(
-                        self.adb.shell(["dumpsys", "SurfaceFlinger", "--list"]))
-                    pidx = appbrand_index(target.proc_name or "")
+                    from probe import pick_game_layer, wechat_appbrand_index
+                    pidx = wechat_appbrand_index(target.proc_name, target.package)
+                    if pidx is not None:
+                        lname, lidx = pick_game_layer(
+                            self.adb.shell(["dumpsys", "SurfaceFlinger", "--list"]),
+                            wechat_package=target.package)
+                        current = self.context.state()
+                        if (current.generation, current.pid, current.proc_name) != (
+                                target.generation, target.pid, target.proc_name):
+                            continue
                 action = tracker.update(target.package, target.pid, lname, lidx, pidx)
                 if not action:
                     continue

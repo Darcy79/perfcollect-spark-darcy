@@ -365,7 +365,6 @@
         // v61（2026-09-11 事故复盘）：数据完整度——本次缺了多少点、为什么缺、缺在哪一段；
         // 并在 FPS 图上用灰带标出缺数区间（空档位置的直观提示）
         var comp = window.PerfCharts.computeCompleteness(dataRows);
-        window.PerfCharts.renderCompleteness('report-completeness', comp);
         window.PerfCharts.markCompleteness(charts, dataRows, comp, 'fps');
         // 实时看板保存的 Label：先清旧报告时间条，再异步加载当前报告。
         window.PerfCharts.renderLabelTimeline('report-label-timeline', dataRows, [], {
@@ -429,7 +428,6 @@
                         return;
                       }
                       drawLabels(Array.isArray(res.annotations) ? res.annotations : annotations);
-                      toast('Label 已改名', 'ok');
                     }).catch(function () {
                       toast('Label 改名失败', 'err');
                       drawLabels(annotations);
@@ -509,7 +507,17 @@
     var device = window.PerfNetworkStatus.reportDevice(rows[0].device_info,model.networkObservations);
     window.PerfCharts.appendDeviceInfo(header,device);
     appendReportActions(header, name);
-    if (!samples.length) {
+    if (samples.length && (!end || end.status === 'failed' || end.capability_status === 'degraded')) {
+      var notice = document.createElement('p'); notice.className = 'platform-chart-note';
+      if (!end) notice.textContent = '这份记录尚无采集终态，当前展示已保存的样本。';
+      else if (end.status === 'failed') {
+        var confirmed = Number.isSafeInteger(end.sample_count) && end.sample_count >= 0 ? end.sample_count :
+          rows.reduce(function(n, row){return n + (row.event === 'sample_batch' ? row.payload.samples.length : 0);}, 0);
+        notice.textContent = '采集异常结束 · 已确认 ' + confirmed + ' 个采集点 · ' + ((end.failure || {}).reason || end.reason || '详见原始诊断');
+      }
+      else notice.textContent = '部分采集来源不可用，图表展示已取得的数据。';
+      box.appendChild(notice);
+    } else if (!samples.length) {
       var emptyReason = document.createElement('p'); emptyReason.className = 'platform-chart-note';
       emptyReason.textContent = '没有有效采集样本，无法绘图。' + (end && end.status === 'failed' ? '采集失败：' + ((end.failure || {}).reason || end.reason || '请查看原始证据 ZIP') : '请查看原始证据 ZIP。');
       box.appendChild(emptyReason);
@@ -789,7 +797,6 @@
     window.PerfCharts.setPinHook(function (snapshot) {
       var bar = document.getElementById('pin-snapshot');
       if (!bar) return;   // index.html 无该容器，天然无行为
-      if (body) body.classList.toggle('history-pin-active', !!snapshot);
       clearAnimation();
       var anchor = Array.prototype.find.call(document.querySelectorAll('#report-body .chart'), function (chart) {
         var rect = chart.getBoundingClientRect();

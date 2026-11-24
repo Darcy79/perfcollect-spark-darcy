@@ -1055,12 +1055,12 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   const api=window.PerfCharts;
   const original={makeChart:api.makeChart,initSortable:api.initSortable,enableLink:api.enableLink};
   function element(tag) {
-    const e={tag,style:{},children:[],textContent:'',setAttribute(){},appendChild(child){this.children.push(child);child.parentNode=this;return child;}};
+    const e={tag,style:{},children:[],textContent:'',setAttribute(){},replaceChildren(){this.children=[];},appendChild(child){this.children.push(child);child.parentNode=this;return child;}};
     nodes.push(e);return e;
   }
   globalThis.document={createElement:element};
   globalThis.echarts={disconnect(){}};
-  api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},resize(){},dispose(){},getZr(){return {on(){}};},on(){}};charts.push(c);return c;};
+  api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},dispatchAction(){},resize(){},dispose(){},getZr(){return {on(){}};},on(){}};charts.push(c);return c;};
   api.initSortable=()=>{};api.enableLink=()=>{};
   const root=element('main');
   const descriptors={
@@ -1184,6 +1184,12 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(queueModel.descriptors[queueKey].scope,'wechat_host_queue','不冒充所选进程FPS');
     eq(queueModel.descriptors[queueKey].semantic_status,'reference_not_presented_fps','统一投影保存参考语义');
     window.PerfPlatformCards.dispose(root);
+    for(const history of [false,true]){
+      const wxRoot=element('main'), metric={unit:'%',value:12,scope:'wechat_process_unattributed',scope_reason:'layer_owner_cpu_corroborated'};
+      window.PerfPlatformCards.render(wxRoot,{cpu_process_pct:metric},[{time:1,values:{cpu_process_pct:12}}],1,'s',[],history,'wx-owner','harmonyos');
+      eq(wxRoot.children.some(n=>n.textContent.includes('已核对 CPU 活动')),false,'实时与历史 Label 区省去进程归属说明');
+      window.PerfPlatformCards.dispose(wxRoot);
+    }
     const objects={'fps.object_aaaaaaaaaaaa':{unit:'fps',scope:'process',label:'对象A'},
       'fps.object_bbbbbbbbbbbb':{unit:'fps',scope:'process',label:'对象B'}};
     const objectPoints=[{time:1,values:{'fps.object_aaaaaaaaaaaa':60},observation_mode:'metric_update'},
@@ -1219,6 +1225,40 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     const bounded=window.PerfPlatformCards.requestKeys(manyObjects,'fps.object_00000000003f');
     eq(bounded.length,64,'实时动态请求遵守64项上限');
     eq(bounded.filter(k=>k.startsWith('fps.object_')).length,64,'动态对象优先于未激活的固定指标');
+
+    // Drive the public history slider with multiple input events during one display frame.
+    window.PerfPlatformCards.dispose(root);
+    const listeners=new Map(), frames=new Map(), ranges=[];
+    let frameId=0;
+    const oldRequest=window.requestAnimationFrame,oldCancel=window.cancelAnimationFrame;
+    document.addEventListener=(type,fn)=>listeners.set(type,fn);
+    document.removeEventListener=(type,fn)=>{if(listeners.get(type)===fn)listeners.delete(type);};
+    window.requestAnimationFrame=fn=>{frames.set(++frameId,fn);return frameId;};
+    window.cancelAnimationFrame=id=>frames.delete(id);
+    try {
+      window.PerfPlatformCards.render(root,descriptors,points,1000,'ms',[],true,'drag-test');
+      const slider=nodes.findLast(n=>n.className==='pd-slider');
+      const chart=charts.at(-1);
+      chart.dispatchAction=r=>ranges.push([r.start,r.end]);
+      slider.getBoundingClientRect=()=>({left:0,width:100});
+      const pointer=(type,x)=>({type,clientX:x,button:0,pointerId:1,preventDefault(){}});
+      slider.onpointerdown(pointer('pointerdown',0));
+      for(let x=1;x<=10;x++)listeners.get('pointermove')(pointer('pointermove',x));
+      eq(frames.size,1,'同一显示帧的十次拖动只预约一次绘制');
+      const [id,callback]=frames.entries().next().value;
+      frames.delete(id);callback();
+      eq(JSON.stringify(ranges),JSON.stringify([[10,100]]),'时间条直接展示本帧最后位置');
+      listeners.get('pointermove')(pointer('pointermove',15));
+      listeners.get('pointerup')(pointer('pointerup',20));
+      eq(JSON.stringify(ranges),JSON.stringify([[10,100],[20,100]]),'松手位置落到图表且不回跳到旧坐标');
+      eq(frames.size+listeners.size,0,'松手清理待绘帧和拖动监听');
+      slider.onpointerdown(pointer('pointerdown',20));
+      listeners.get('pointermove')(pointer('pointermove',30));
+      window.PerfPlatformCards.dispose(root);
+      eq(frames.size+listeners.size,0,'切报告清理拖动，不向已销毁图表派发缩放');
+    } finally {
+      window.requestAnimationFrame=oldRequest;window.cancelAnimationFrame=oldCancel;
+    }
 
   } finally {
     window.PerfPlatformCards.dispose(root);
@@ -1291,6 +1331,26 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(items.find(i=>i.label==='最低帧率（观测）').value,'0','零帧率保留在概览');
   eq(items.find(i=>i.label==='平均进程CPU').value,'10','概览不把缺数补零');
   eq(items.find(i=>i.label==='峰值内存（PSS）').value,'300','峰值内存不显示为最后一点');
+  const wx={mem_pss_kb:{unit:'kB',scope:'wechat_host_process_unattributed'},
+    cpu_process_pct:{unit:'%',scope:'wechat_render_subprocess'}};
+  eq(cards.summaryItems(wx,p,[]).map(i=>i.label).join('|'),
+    '平均进程CPU · 微信渲染子进程|峰值微信主进程内存（PSS）|平均微信主进程内存（PSS）','摘要沿用每项观测自己的进程归属');
+  eq(cards.metricName('mem_pss_kb',{unit:'kB',scope:'wechat_host_process'}),'微信主进程内存（PSS）','历史微信指标保留主进程范围');
+  eq(['wechat_host_process','wechat_render_subprocess'].map(scope=>cards.metricName('mem_pss_kb',{unit:'kB',scope,scope_reason:'render_service_producer_pid'})).join('|'),
+    '小游戏进程内存（PSS）|小游戏进程内存（PSS）','已确认的小游戏主进程与子进程使用同一内存名称');
+  const wxPoint=(t,instance,scope)=>({target:{recording_process_instance:instance},source_timestamp:{value:t,unit:'s'},
+    metrics:{mem_pss_kb:{unit:'kB',scope:scope,value:t}}});
+  const wxPoints=[wxPoint(1,'first','wechat_render_subprocess'),wxPoint(2,'first','wechat_process_unattributed')];
+  const wxModel=window.PerfReportModel.fromSamples(wxPoints,{});
+  const gamePolls=['observed','waiting_for_window','layer_not_observed','observed'].map((reason,i)=>({
+    source_timestamp:{value:i,unit:'s'},metrics:{fps:{value:reason==='observed'?60:null,
+      unit:'fps',source:'RenderService.wagame_buffer',reason_code:reason},mem_pss_kb:{unit:'kB',value:i}}
+  }));
+  const gameModel=window.PerfReportModel.fromSamples(gamePolls,{platform:'harmonyos'});
+  eq(JSON.stringify(cards.data(gameModel.points,'fps',0,'s')),JSON.stringify([[0,60],[2,null],[3,60]]),'旧小游戏报告跳过资源轮询，图层消失仍保留真实缺口');
+  eq(cards.data(gameModel.points,'mem_pss_kb',0,'s').length,4,'FPS等待不删除同轮PSS');
+  eq(wxModel.changed.length===0 && wxModel.descriptors.mem_pss_kb.attribution_varied,true,'同进程绑定失效保持曲线并提示归属变化');
+  eq(window.PerfReportModel.fromSamples(wxPoints.concat(wxPoint(3,'second','wechat_process_unattributed')),{}).changed.includes('mem_pss_kb'),true,'不同微信进程实例禁止合并');
   eq(items.find(i=>i.label==='平均内存（PSS）').unit,'kB','kB未确认换算前保留原单位');
   eq(cards.summaryItems(d,p,['fps']).some(i=>i.unit==='fps'),false,'会话内口径变化不生成概览');
   eq(cards.summaryItems({fps:{unit:'unknown'}},p,[]).length,0,'未知单位不生成统计卡');

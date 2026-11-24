@@ -59,7 +59,7 @@ class BridgeObservabilityTests(unittest.TestCase):
 
     def test_bounded_factory_shared_client_used_for_all_phases(self):
         calls = []
-        def runner(argv, timeout, budget):
+        def runner(argv, timeout, budget, *, stop_event=None):
             calls.append((argv, budget))
             return fake_runner('online')(argv, timeout)
         with patch('perfcollectharmony.hdc.bounded_runner', side_effect=runner):
@@ -68,7 +68,7 @@ class BridgeObservabilityTests(unittest.TestCase):
             adapter.discover(); adapter.preflight('PHONE', include_metadata=True); adapter.apps('PHONE')
             adapter.collect(request(), lambda event: None)
         self.assertTrue(calls)
-        self.assertTrue(all(budget == 2097152 for _, budget in calls))
+        self.assertEqual({65536, 2097152}, {budget for _, budget in calls})
         self.assertTrue(any(argv[-1].startswith('SP_daemon -N') for argv, _ in calls))
         self.assertTrue(any(argv[-1] == 'ps -ef' for argv, _ in calls))
 
@@ -94,7 +94,7 @@ class BridgeObservabilityTests(unittest.TestCase):
         second = adapter.preflight('PHONE', **options)
         self.assertEqual('hit', second['target']['metadata']['cache']['status'])
         self.assertEqual(2, len([a for a in calls if a[-3:] == ('list', 'targets', '-v')]))
-        self.assertEqual(2, len([a for a in calls if a[-1].startswith('param get')]))
+        self.assertEqual(3, len([a for a in calls if a[-1].startswith('param get')]))
         state[0] = 'offline'
         self.assertEqual('failed', adapter.preflight('PHONE', **options)['status'])
         state[0] = 'online'

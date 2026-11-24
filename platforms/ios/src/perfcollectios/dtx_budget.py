@@ -488,4 +488,6 @@ def install_dtx_budget(bindings, state):
                     raise state.reject("CoreProfile channel failed to drain within bounded deadline", detail)
                 state.frame_drain_completions += 1
         return result
+    # Owner-local fences can discard a message before enqueue but still apply this admission check.
+    fair_message._perfcollect_check_message = state.check_message
     bindings.connection.DTXConnection._process_message = fair_message

@@ -1,6 +1,7 @@
 """One-shot delivery of early-bounded RenderService window rates to resource points."""
 from __future__ import annotations
 
+from collections import deque
 import threading
 import time
 
@@ -10,6 +11,17 @@ WECHAT_PACKAGE = 'com.tencent.wechat'
 _PERIOD_S = 1.0
 _MAX_WINDOW_NS = 8_000_000_000
 _MAX_AGE_NS = 2_000_000_000
+_PENDING_CAPACITY = 8
+_RECHECK_GAP_CAPACITY = 16
+_RECHECK_REASONS = ('no_game_surface', 'no_new_records')
+_RECHECK_OUTCOMES = ('recovered', 'failed', 'timed_out', 'cancelled', 'cancelled_before_query',
+                     'skipped_no_baseline', 'skipped_backoff', 'skipped_budget')
+_RECHECK_WAIT_S = 0.08
+_RECHECK_MIN_QUERY_S = 0.15
+_RECHECK_MAX_QUERY_S = 0.45
+_RECHECK_INTERVAL_S = 2
+_RECHECK_MAX_BACKOFF_S = 16
+_MAX_TERMINAL_RECORDS_PER_WINDOW = 512
 _TIMESTAMP_LIMIT = (1 << 63) - 1
 
 
@@ -18,7 +30,7 @@ def _window(previous, current):
     if current['status'] != 'observed':
         return None, (current['status'], None, None, None)
     layer = current['layer']
-    identity = (layer['name'], layer['node_id'], layer['layer_id'])
+    identity = (layer['name'], layer['node_id'], layer['layer_id'], current.get('buffer_queue_id'))
     stamp = current['read_host_monotonic_ns']
     pairs = tuple(tuple(pair) for pair in current['timestamp_pairs']
                   if all(0 < column < _TIMESTAMP_LIMIT for column in pair))
@@ -43,6 +55,46 @@ def _window(previous, current):
     return baseline, (None, stamp, elapsed, first_shared)
 
 
+def _present_intervals(previous, current, view):
+    """Use the actual ordered ring records, including any sentinel padding."""
+    if previous is None or view[0] is not None:
+        return None
+    queue = current.get('buffer_queue_id')
+    before = previous.get('frame_records')
+    after = current.get('frame_records')
+    if queue is None or queue != previous.get('buffer_queue_id') or not before or not after:
+        return None
+    _, read_ns, window_ns, _ = view
+    matches = [index for index, row in enumerate(after) if row == before[0]]
+    if len(matches) != 1 or not matches[0]:
+        return None
+    cut = matches[0]
+    if after[cut:] != before[:len(after) - cut]:
+        return None
+    recent = after[:cut + 1]
+    if any(not all(0 < column < _TIMESTAMP_LIMIT for column in row) for row in recent):
+        return None
+
+    previous_present = recent[-1][1]
+    intervals = []
+    for _, present in reversed(recent[:-1]):
+        delta = present - previous_present
+        if delta < 0:
+            return None
+        if delta > 0:
+            intervals.append(delta)
+        previous_present = present
+    if not intervals:
+        return None
+    return {
+        'intervals': intervals, 'source': 'RenderService.wagame_buffer.presentTime',
+        'scope': 'game_render_layer',
+        'source_timestamp': {'value': previous_present, 'unit': 'ns', 'clock_domain': 'RenderService_present'},
+        'window_end_host_monotonic_ns': read_ns, 'window_duration_ns': window_ns,
+        'present_records_newest_first': recent if len(recent) <= _MAX_TERMINAL_RECORDS_PER_WINDOW else None,
+    }
+
+
 def _fps_metric(reason, stamp, elapsed, count):
     metric = {
         'key': 'fps', 'display_name': '游戏图层观测 FPS', 'unit': 'fps',
@@ -53,7 +105,7 @@ def _fps_metric(reason, stamp, elapsed, count):
         'view': {'version': 1, 'label': '游戏图层观测 FPS', 'group': '帧率', 'color': '#4fc3f7', 'summary': []},
         'window': {'value': None, 'unit': 's', 'reason': 'variable_host_monotonic_read_window'},
         'quality': {'status': 'observed' if reason is None else 'missing', 'reason': reason},
-        'reason': reason, 'reason_code': reason,
+        'reason': reason, 'reason_code': reason, 'observed_host_monotonic_ns': stamp,
     }
     if elapsed is not None:
         metric['aggregation'] = {'weight': elapsed / 1e9}
@@ -62,8 +114,21 @@ def _fps_metric(reason, stamp, elapsed, count):
     return metric
 
 
+def _read_evidence(read, view):
+    enumeration = read.get('enumeration', {})
+    reason = view[0]
+    return {'status': read['status'], 'window_reason': reason,
+            'empty_output': enumeration.get('empty_output'), 'game_headers': enumeration.get('game_headers'),
+            'parsed_game_layers': enumeration.get('parsed_game_layers'),
+            'visible_game_layers': enumeration.get('visible_game_layers'),
+            'unknown_visibility_layers': enumeration.get('unknown_visibility_layers'),
+            'queue_reported': bool(read.get('buffer_queue_id')),
+            'timestamp_records': len(read.get('timestamp_pairs', ())),
+            'advanced': True if reason is None else False if reason == 'no_new_records' else None}
+
+
 class WechatGameFps:
-    """At most one worker, one private baseline and one unread rate per recording."""
+    """At most one worker and a bounded FIFO of completed observations."""
 
     def __init__(self, client, key, recording_stop, user_stop):
         self.client = client
@@ -72,26 +137,116 @@ class WechatGameFps:
         self.user_stop = user_stop
         self.closed = threading.Event()
         self.lock = threading.Lock()
-        self.pending = None
+        self.pending = deque(maxlen=_PENDING_CAPACITY)
+        self.produced = self.delivered = self.overwritten = self.expired = 0
+        self.frame_gap = False
+        self.frame_windows_suppressed = 0
+        self.recheck_counts = {reason: dict.fromkeys(_RECHECK_OUTCOMES, 0) for reason in _RECHECK_REASONS}
+        self.recheck_gaps = deque(maxlen=_RECHECK_GAP_CAPACITY)
+        self.recheck_gaps_dropped = 0
+        self.next_recheck = 0.0
+        self.recheck_backoff = _RECHECK_INTERVAL_S
         self.thread = None
 
     def is_set(self):
         return (self.closed.is_set() or self.recording_stop.is_set()
                 or (self.user_stop is not None and self.user_stop.is_set()))
 
+    def _record_gap(self, read, view, outcome, retry_evidence=None):
+        with self.lock:
+            if outcome in _RECHECK_OUTCOMES:
+                self.recheck_counts[view[0]][outcome] += 1
+            if len(self.recheck_gaps) == self.recheck_gaps.maxlen:
+                self.recheck_gaps_dropped += 1
+            self.recheck_gaps.append({'host_monotonic_ns': time.monotonic_ns(), 'outcome': outcome,
+                                      'initial': _read_evidence(read, view), 'recheck': retry_evidence})
+
+    def _wait_recheck(self):
+        until = time.monotonic() + _RECHECK_WAIT_S
+        while not self.is_set() and (remaining := until - time.monotonic()) > 0:
+            self.closed.wait(min(remaining, 0.02))
+        return not self.is_set()
+
+    def _recheck(self, previous, previous_read, read, baseline, view, round_deadline):
+        now = time.monotonic()
+        if previous is None or not previous[0][-1]:
+            outcome = 'skipped_no_baseline'
+        elif now < self.next_recheck:
+            outcome = 'skipped_backoff'
+        elif round_deadline - now < _RECHECK_WAIT_S + _RECHECK_MIN_QUERY_S:
+            outcome = 'skipped_budget'
+        elif not self._wait_recheck():
+            outcome = 'cancelled_before_query'
+        else:
+            return self._read_recheck(previous, previous_read, read, baseline, view, round_deadline)
+        self._record_gap(read, view, outcome)
+        return read, baseline, view, False
+
+    def _read_recheck(self, previous, previous_read, read, baseline, view, round_deadline):
+        now = time.monotonic()
+        if round_deadline - now < _RECHECK_MIN_QUERY_S:
+            self._record_gap(read, view, 'skipped_budget')
+            return read, baseline, view, False
+        deadline = min(round_deadline, now + _RECHECK_MAX_QUERY_S)
+        try:
+            retry = observe_wagame_surface(self.client, self.key, stop_event=self, deadline_s=deadline)
+        except (OSError, ValueError):
+            retry = {'status': 'render_query_failed'}
+        rebaseline, revised = _window(previous, retry)
+        finished = time.monotonic()
+        evidence = _read_evidence(retry, revised)
+        if self.is_set():
+            self._record_gap(read, view, 'cancelled', evidence)
+            return read, baseline, view, False
+        if finished >= deadline or retry['status'] == 'recheck_deadline_elapsed':
+            outcome = 'timed_out'
+        elif revised[0] is None and _present_intervals(previous_read, retry, revised) is not None:
+            outcome = 'recovered'
+        else:
+            outcome = 'failed'
+            if revised[0] is None:
+                revised = ('recheck_continuity_unverified', revised[1], None, None)
+                evidence['advanced'] = None
+                evidence['window_reason'] = revised[0]
+        if outcome == 'recovered':
+            self.recheck_backoff = _RECHECK_INTERVAL_S
+        else:
+            self.recheck_backoff = min(self.recheck_backoff * 2, _RECHECK_MAX_BACKOFF_S)
+        self.next_recheck = finished + self.recheck_backoff
+        self._record_gap(read, view, outcome, evidence)
+        if outcome == 'timed_out':
+            return read, baseline, view, False
+        return retry, rebaseline, revised, outcome == 'recovered'
+
     def _run(self):
-        previous = None
+        previous = previous_read = None
+        frame_contiguous = False
         while not self.is_set():
             start = time.monotonic()
             try:
                 observed = observe_wagame_surface(self.client, self.key, stop_event=self)
-                previous, view = _window(previous, observed)
             except (OSError, ValueError):
-                previous, view = None, ('render_query_failed', None, None, None)
+                observed = {'status': 'render_query_failed'}
+            if self.is_set():
+                return
+            baseline, view = _window(previous, observed)
+            recovered = False
+            if view[0] in _RECHECK_REASONS:
+                observed, baseline, view, recovered = self._recheck(
+                    previous, previous_read, observed, baseline, view, start + _PERIOD_S)
+            elif view[0] not in (None, 'first_window'):
+                self._record_gap(observed, view, 'not_eligible')
+            # Recovery establishes a new baseline for subsequent frame intervals.
+            # The FPS rate uses the real read interval, with no frame-time point for the interruption.
+            frame = _present_intervals(previous_read, observed, view) if frame_contiguous and not recovered else None
+            previous = baseline
+            previous_read = observed if baseline is not None else None
+            frame_contiguous = baseline is not None and view[0] not in ('no_new_records', 'recheck_continuity_unverified')
             with self.lock:
+                active_witness_ns = time.monotonic_ns()
                 if self.is_set():
                     return
-                self.pending = view
+                self._enqueue(view, frame, active_witness_ns=active_witness_ns)
             if self.closed.wait(max(0.0, _PERIOD_S - (time.monotonic() - start))):
                 return
 
@@ -100,13 +255,63 @@ class WechatGameFps:
             self.thread = threading.Thread(target=self._run, name='harmony-wagame-fps', daemon=True)
             self.thread.start()
         with self.lock:
-            view, self.pending = self.pending, None
-        if view is None:
-            return _fps_metric('waiting_for_window', None, None, None)
+            now = time.monotonic_ns()
+            while self.pending:
+                reason, stamp, elapsed, count, frame, _ = self.pending.popleft()
+                if reason is None and not 0 <= now - stamp <= _MAX_AGE_NS:
+                    self.expired += 1
+                    self.frame_gap = True
+                    continue
+                self.delivered += 1
+                metric = _fps_metric(reason, stamp, elapsed, count)
+                if frame is not None:
+                    if self.frame_gap:
+                        self.frame_gap = False
+                        self.frame_windows_suppressed += 1
+                    else:
+                        metric['frame_interval_observation'] = {key: value for key, value in frame.items()
+                                                                if key != 'present_records_newest_first'}
+                return metric
+        return None
+
+    def _enqueue(self, view, frame=None, *, active_witness_ns=None):
         reason, stamp, elapsed, count = view
-        if reason is None and not 0 <= time.monotonic_ns() - stamp <= _MAX_AGE_NS:
-            return _fps_metric('stale_observation', None, None, None)
-        return _fps_metric(reason, stamp, elapsed, count)
+        self.produced += 1
+        if len(self.pending) == _PENDING_CAPACITY:
+            self.overwritten += 1
+            self.frame_gap = True
+        completed = stamp if stamp is not None else (active_witness_ns or time.monotonic_ns())
+        self.pending.append((reason, completed, elapsed, count, frame, active_witness_ns))
+
+    def terminal_window_archive(self, stop_observed_host_monotonic_ns):
+        """Preserve unread windows without delivering an invented resource point."""
+        with self.lock:
+            windows = []
+            for reason, stamp, elapsed, count, frame, witness in self.pending:
+                before_stop = (type(stamp) is int and type(witness) is int
+                               and type(stop_observed_host_monotonic_ns) is int
+                               and 0 <= stamp <= witness <= stop_observed_host_monotonic_ns)
+                windows.append({
+                    'disposition': 'before_stop_proven' if before_stop else 'stop_cutoff_unproven',
+                    'read_host_monotonic_ns': stamp, 'active_witness_host_monotonic_ns': witness,
+                    'duration_ns': elapsed, 'new_records': count, 'reason_code': reason,
+                    'frame_observation': frame,
+                })
+        return {'policy': 'archive_only_no_resource_alignment', 'windows': windows,
+                'stop_observed_host_monotonic_ns': stop_observed_host_monotonic_ns}
+
+    def window_summary(self):
+        with self.lock:
+            return {'capacity': _PENDING_CAPACITY, 'produced': self.produced, 'delivered': self.delivered,
+                    'overwritten': self.overwritten, 'expired': self.expired,
+                    'unconsumed_at_stop': len(self.pending),
+                    'frame_windows_suppressed': self.frame_windows_suppressed}
+
+    def gap_recheck_summary(self):
+        with self.lock:
+            return {'counts': {reason: counts.copy() for reason, counts in self.recheck_counts.items()},
+                    'recent_gap_capacity': _RECHECK_GAP_CAPACITY, 'older_gaps_omitted': self.recheck_gaps_dropped,
+                    'recent_gaps': list(self.recheck_gaps)}
 
     def close(self):
         self.closed.set()

@@ -86,7 +86,7 @@ class TestRawFrames(unittest.TestCase):
         self.assertFalse(frames["available"])
         self.assertNotIn("timestamps_ns", frames)
 
-    def test_sample_keeps_existing_jank_window_semantics(self):
+    def test_sample_uses_proven_cross_window_interval_for_jank(self):
         class Adb:
             output = ""
             def shell(self, command):
@@ -98,7 +98,7 @@ class TestRawFrames(unittest.TestCase):
             return self.fps.sample(ts)
         read([100_000_000, 116_666_667], 1)
         result = read([116_666_667, 133_333_334, 150_000_001], 2)
-        self.assertEqual(result["jank_total"], 1)
+        self.assertEqual(result["jank_total"], 2)
         self.assertEqual(result["_raw_frames"]["intervals_ns"], ["16666667", "16666667"])
 
 

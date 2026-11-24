@@ -42,12 +42,6 @@ class HarmonyBackend:
             self.default_capture_window = {'rounds':60,'timeout_s':90,'mode':'points',
                 'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v],'start_label':'▶ 开始采集'}
             self.capture_notice = '最多采集60轮，超时上限90秒，可提前停止；指标来源与范围见图表说明。'
-        if self.capture_profile == 'app_recording':
-            self.default_capture_window = {'mode':'manual','rounds':None,'timeout_s':None,
-                'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v],
-                'start_label':'▶ 开始采集','max_duration_s':3600,'max_samples':3600,
-                'max_raw_bytes':64*1024*1024}
-            self.capture_notice = '手动开始与停止；安全上限为1小时、3600点或64 MiB原文，达到任一上限自动结束。'
         source = os.environ.get("PERFCOLLECT_HARMONY_SOURCE")
         if not source:
             # Development checkout discovery; no absolute machine path in product.
@@ -64,6 +58,13 @@ class HarmonyBackend:
             raise RuntimeError("Harmony后端未安装；请配置PERFCOLLECT_HARMONY_SOURCE源码目录") from exc
         self.adapter = HarmonyAdapter.bounded(find_hdc(os.environ.get("PERFCOLLECT_HDC")),
                                               output_budget_bytes=2 * 1024 * 1024)
+        if self.capture_profile == 'app_recording':
+            limits = self.adapter.app_recording_limits()
+            self.default_capture_window = {'mode':'manual', 'rounds':None, 'timeout_s':None,
+                'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v],
+                'start_label':'▶ 开始采集', **{key: limits[key] for key in (
+                    'max_duration_s', 'max_samples', 'max_raw_bytes', 'max_segments', 'max_index_bytes')}}
+            self.capture_notice = None
         self.client = self.adapter.client
         self.request_type = CaptureRequest
         self._device_info = {}
@@ -431,7 +432,7 @@ class HarmonyBackend:
             raise RuntimeError('采集已取消，未启动设备命令。')
         self._save_process_evidence(scope,'app-processes.json',native)
         prepared = self.adapter.prepare_app_recording(native,session_id,serial,package,
-            **({'wechat_game': True} if package == 'com.tencent.wechat' else {}),
+            **({'wechat_game': True, 'stop_event': stop} if package == 'com.tencent.wechat' else {}),
             help_response=help_response,connection_generation=generation,
             **{'include_'+name:True for name in ('temperature','fps','network','gpu')
                if getattr(self,'_include_'+name,False)})

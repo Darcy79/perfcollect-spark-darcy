@@ -15,6 +15,7 @@ dumpsys meminfo 执行较慢（~0.5s），内存采样建议节流（间隔 ≥2
 """
 
 import re
+import time
 
 # smaps_rollup：行首精确匹配（Pss_Anon/Pss_File/Pss_Shmem 以 Pss_ 前缀，不能误匹配）
 _ROLLUP_RSS_RE = re.compile(r"^Rss:\s+(\d+)\s+kB", re.MULTILINE)
@@ -35,6 +36,7 @@ _VMRSS_RE = re.compile(r"VmRSS:\s+(\d+)\s+kB")
 # dumpsys meminfo 执行较慢（~0.5s），两次真实采样的最小间隔（秒）
 # 节流窗口内的 sample 返回空值（不采、不产生重复点），避免采样间隔被拖长
 MIN_INTERVAL = 2.0
+SMAPS_PERMISSION_RETRY_SECONDS = 60.0
 
 
 def _kb(v):
@@ -75,12 +77,15 @@ def parse_meminfo(out):
 
 
 class MemCollector:
-    def __init__(self, adb, pid_resolver, package="", min_interval=MIN_INTERVAL):
+    def __init__(self, adb, pid_resolver, package="", min_interval=MIN_INTERVAL, *,
+                 clock=time.monotonic):
         self.adb = adb
         self.pid_resolver = pid_resolver
         self.package = package
         self.min_interval = min_interval
         self._last_real_ts = None
+        self._clock = clock
+        self._smaps_denied = None  # (pid, monotonic retry deadline)
 
     def sample(self, ts):
         # 节流：距上次真实采样不足 min_interval 秒时，跳过本轮（返回空值）
@@ -90,18 +95,26 @@ class MemCollector:
         pid = self.pid_resolver.current_pid(ts)
         result = {"pid": pid, "pss_kb": None, "vmrss_kb": None, "swap_pss_kb": None}
 
-        # 1) 优先 smaps_rollup：毫秒级 + Pss/Rss 同源（Android 8+；部分 ROM SELinux 限制
-        #    读他进程 smaps，失败自动回退 dumpsys）
-        if pid:
+        # Only an explicit denial for this device path suppresses another probe.
+        # Keep a single PID so every observed target change invalidates the entry.
+        if self._smaps_denied is not None:
+            denied_pid, retry_at = self._smaps_denied
+            if pid != denied_pid or self._clock() >= retry_at:
+                self._smaps_denied = None
+        if pid and self._smaps_denied is None:
+            path = f"/proc/{pid}/smaps_rollup"
             try:
-                out = self.adb.shell(["cat", f"/proc/{pid}/smaps_rollup"])
-                d = parse_smaps_rollup(out)
-                if d:
-                    result["pss_kb"] = d["pss_kb"]
-                    result["vmrss_kb"] = d["rss_kb"]
-                    return result
-            except Exception:
-                pass
+                out = self.adb.shell(["cat", path])
+                smaps = parse_smaps_rollup(out)
+            except Exception as error:
+                out = str(error)
+                smaps = None
+            if smaps:
+                result["pss_kb"] = smaps["pss_kb"]
+                result["vmrss_kb"] = smaps["rss_kb"]
+                return result
+            if any(path in line and "permission denied" in line.lower() for line in out.splitlines()):
+                self._smaps_denied = (pid, self._clock() + SMAPS_PERMISSION_RETRY_SECONDS)
 
         # 2) 回退 dumpsys meminfo（App Summary 同源解析）——仅当有 pid 时。
         #    pid 为 None（进程消失/解析失败）不得回退包名维度：dumpsys meminfo

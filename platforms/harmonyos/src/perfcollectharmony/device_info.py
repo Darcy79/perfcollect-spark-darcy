@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
+from dataclasses import replace
 import math
 import re
 import hashlib
@@ -20,53 +21,59 @@ HARDWARE_FIELDS = ('ram_total_bytes', 'cpu_hardware', 'screen_resolution')
 OPTIONAL_METADATA_FIELDS = ('model', 'os') + HARDWARE_FIELDS
 HARDWARE_SOURCES = {
     'ram_total_bytes': '/proc/meminfo:MemTotal',
-    'cpu_hardware': '/proc/cpuinfo:Hardware',
+    'cpu_hardware': 'const.product.soc_model',
     'screen_resolution': 'SP_daemon -screen:activeMode',
 }
 
 
-def _hardware_values(response):
-    """Only complete, successful sections; never infer hardware from model/storage."""
+def deviceinfo_fields(response):
+    """Project only unique, validated hardware fields before publishing command evidence."""
+    if not response.ok:
+        return {}
     result = {}
-    for name, section in zip(HARDWARE_FIELDS, ('meminfo', 'cpuinfo', 'screen')):
-        value = None
-        reason = 'field_not_reported'
-        if not response.ok:
-            reason = classify_failure(result=response)['code']
+    for name, pattern in (
+            ('cpu_hardware', r'^[ \t]*deviceTypeName[ \t]*[:=][ \t]*([^\r\n]+)'),
+            ('screen_resolution', r'^[ \t]*(activeMode[ \t]*[:=][^\r\n]*)')):
+        rows = re.findall(pattern, response.stdout, re.M | re.I)
+        if len(rows) != 1:
+            continue
+        projected = replace(response, stdout=rows[0].strip(), stderr='',
+                            retained_stdout_bytes_sha256=None, retained_stderr_bytes_sha256=None)
+        if _hardware_value(name, projected)['value'] is not None:
+            result[name] = projected
+    return result
+
+
+def _hardware_value(name, response):
+    value = None
+    reason = classify_failure(result=response)['code'] if not response.ok else 'field_missing_invalid_or_ambiguous'
+    if response.ok:
+        text = response.stdout
+        if name == 'ram_total_bytes':
+            rows = re.findall(r'^MemTotal:[ \t]*([0-9]{1,18})[ \t]+kB[ \t]*\r?$', text, re.M)
+            if len(rows) == 1 and int(rows[0]) > 0:
+                value = int(rows[0]) * 1024
+        elif name == 'cpu_hardware':
+            candidate = text.strip()
+            if (re.fullmatch(r'[\w][\w .+()/\-]{0,127}', candidate) and any(c.isalpha() for c in candidate)
+                    and candidate.lower() not in ('unknown', 'default', 'none', 'null', 'na', 'n/a', 'aarch64', 'arm64',
+                                                  'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64')):
+                value = candidate
         else:
-            matches = re.findall(r'^__PCH_META_' + section + r'_BEGIN__\r?\n(.*?)'
-                r'^__PCH_META_' + section + r'_END__:([0-9]+)\r?$',
-                response.stdout, re.M | re.S)
-            if len(matches) != 1:
-                reason = 'metadata_section_missing_or_ambiguous'
-            elif matches[0][1] != '0':
-                reason = 'metadata_section_failed'
-            else:
-                text = matches[0][0]
-                if name == 'ram_total_bytes':
-                    rows = re.findall(r'^MemTotal:[ \t]*([0-9]{1,18})[ \t]+kB[ \t]*\r?$', text, re.M)
-                    if len(rows) == 1 and int(rows[0]) > 0:
-                        value = int(rows[0]) * 1024
-                elif name == 'cpu_hardware':
-                    rows = re.findall(r'^Hardware[ \t]*:[ \t]*([^\r\n]+)', text, re.M)
-                    if len(rows) == 1:
-                        candidate = rows[0].strip()
-                        if (0 < len(candidate) <= 256 and all(ord(c) >= 32 for c in candidate)
-                                and candidate.lower() not in ('unknown', 'default', 'none', 'null', 'na', 'n/a')):
-                            value = candidate
-                else:
-                    rows = re.findall(r'^activeMode:[ \t]*([0-9]{1,5})x([0-9]{1,5})'
-                                      r'(?:[ \t]*,[ \t]*refreshrate=[0-9.]+)?[ \t]*\r?$', text, re.M)
-                    if len(rows) == 1 and all(0 < int(n) <= 65535 for n in rows[0]):
-                        value = str(int(rows[0][0])) + '×' + str(int(rows[0][1]))
-                if value is None:
-                    reason = 'field_missing_invalid_or_ambiguous'
-        result[name] = field(value, HARDWARE_SOURCES[name], None if value is not None else reason)
-        result[name]['returned_stdout_sha256'] = hashlib.sha256(response.stdout.encode('utf-8')).hexdigest()
-        result[name]['observed_host_monotonic_ns'] = response.received_host_monotonic_ns
-    result['ram_total_bytes'].update(unit='bytes', scope='device',
-        semantics='kernel-reported total usable RAM; excludes reserved memory; not marketed capacity')
-    result['screen_resolution'].update(unit='px', scope='current_active_screen_mode')
+            rows = re.findall(r'^[ \t]*activeMode[ \t]*[:=][ \t]*([0-9]{1,5})[ \t]*[xX×][ \t]*([0-9]{1,5})'
+                              r'(?:[ \t]*,[ \t]*refreshrate[ \t]*[:=][ \t]*[0-9]+(?:\.[0-9]+)?)?[ \t]*\r?$',
+                              text, re.M | re.I)
+            if len(rows) == 1 and all(0 < int(n) <= 65535 for n in rows[0]):
+                value = f'{int(rows[0][0])}×{int(rows[0][1])}'
+    source = HARDWARE_SOURCES[name]
+    if response.argv[-1:] == ('SP_daemon -deviceinfo',):
+        source = 'SP_daemon -deviceinfo:' + ('deviceTypeName' if name == 'cpu_hardware' else 'activeMode')
+    result = field(value, source, None if value is not None else reason)
+    if name == 'ram_total_bytes':
+        result.update(unit='bytes', scope='device',
+                      semantics='kernel-reported total usable RAM; excludes reserved memory; not marketed capacity')
+    if name == 'screen_resolution':
+        result.update(unit='px', scope='current_active_screen_mode')
     return result
 
 
@@ -119,17 +126,16 @@ def target_metadata(target):
 def resolve_metadata(base, responses):
     result = deepcopy(base)
     for name in OPTIONAL_METADATA_FIELDS:
-        if name not in responses and not (name in HARDWARE_FIELDS and 'hardware' in responses):
+        response = responses.get(name)
+        if response is None:
             result[name] = field(None, None, 'metadata_response_not_returned')
-    for name, response in responses.items():
-        if name == 'hardware':
-            result.update(_hardware_values(response))
             continue
-        if name not in ('model', 'os'):
-            continue
-        value = response.stdout.strip() if response.ok else ''
-        result[name] = field(value or None, 'device_param_response',
-            None if value else 'empty_response' if response.ok else classify_failure(result=response)['code'])
+        if name in HARDWARE_FIELDS:
+            result[name] = _hardware_value(name, response)
+        else:
+            value = response.stdout.strip() if response.ok else ''
+            result[name] = field(value or None, 'device_param_response',
+                None if value else 'empty_response' if response.ok else classify_failure(result=response)['code'])
         result[name]['returned_stdout_sha256'] = hashlib.sha256(response.stdout.encode('utf-8')).hexdigest()
         result[name]['observed_host_monotonic_ns'] = response.received_host_monotonic_ns
     return result

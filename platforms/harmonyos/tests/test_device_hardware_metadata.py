@@ -11,34 +11,35 @@ from perfcollectharmony.device_info import HARDWARE_FIELDS, DeviceInfoCache
 from perfcollectharmony.hdc import CommandResult, HdcClient
 
 
-def section(name, text, rc=0):
-    return f'__PCH_META_{name}_BEGIN__\n{text}\n__PCH_META_{name}_END__:{rc}\n'
-
-
-def hardware(mem='MemTotal: 12000000 kB', cpu='Hardware\t: synthetic-chip',
-             screen='activeMode: 1260x2720, refreshrate=120', mem_rc=0):
-    return section('meminfo', mem, mem_rc) + section('cpuinfo', cpu) + section('screen', screen)
+def hardware(mem='MemTotal: 12000000 kB', cpu='synthetic-chip',
+             screen='activeMode: 1260x2720, refreshRate=120'):
+    return {'cat /proc/meminfo': mem, 'param get const.product.soc_model': cpu, 'SP_daemon -screen': screen}
 
 
 def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transport='USB'):
     calls = []
     def runner(argv, timeout):
         calls.append((tuple(argv), timeout))
+        command = argv[-1]
         if argv[-3:] == ('list', 'targets', '-v'):
             return CommandResult(tuple(argv), 0, f'PHONE {transport} Connected', '')
-        if argv[-1].startswith('param get'):
+        if command in ('param get const.product.model', 'param get const.ohos.fullname'):
             if stop is not None:
                 stop.set()
             return CommandResult(tuple(argv), 0, 'synthetic-model', '')
-        if argv[-1] == 'hidumper -s NetsysNative':
-            if isinstance(netsys, Exception):
-                raise netsys
-            if isinstance(netsys, CommandResult):
-                return netsys
-            return CommandResult(tuple(argv), 0, netsys or '', '')
-        if exception:
+        if command == 'hidumper -s NetsysNative':
+            value = netsys or ''
+        elif exception:
             raise exception
-        return response or CommandResult(tuple(argv), 0, hardware(), '')
+        elif isinstance(response, CommandResult):
+            return response
+        else:
+            value = (response or hardware()).get(command, '')
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, CommandResult):
+            return value
+        return CommandResult(tuple(argv), 0, value, '')
     return HarmonyAdapter(HdcClient('synthetic-never-execute', runner=runner)), calls
 
 
@@ -54,14 +55,12 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertEqual('synthetic-chip', info['cpu_hardware']['value'])
         self.assertEqual('1260×2720', info['screen_resolution']['value'])
         self.assertEqual('usb', info['transport']['value'])
-        self.assertEqual(hardware(), result['evidence']['metadata.hardware']['stdout'])
-        self.assertEqual(5, len(calls))  # discover, model, OS, hardware and network snapshot
-        self.assertEqual(3, calls[-2][1])
-        command = calls[-2][0][-1]
-        for query in ('cat /proc/meminfo', 'cat /proc/cpuinfo', 'SP_daemon -screen'):
-            self.assertEqual(1, command.count(query))
-        self.assertIn('pch_meta_rc=$?', command)
-        self.assertNotIn('hidumper', command)
+        self.assertEqual('const.product.soc_model', info['cpu_hardware']['source'])
+        self.assertEqual(hardware()['SP_daemon -screen'], result['evidence']['metadata.screen_resolution']['stdout'])
+        self.assertEqual(8, len(calls))
+        for query, budget in (('cat /proc/meminfo', 2), ('param get const.product.soc_model', 2),
+                              ('SP_daemon -deviceinfo', 3), ('SP_daemon -screen', 3)):
+            self.assertEqual([budget], [timeout for argv, timeout in calls if argv[-1] == query])
 
     def test_usb_preflight_resolves_only_the_netsys_default_id(self):
         manager = 'Netsys connect manager :\n'
@@ -106,7 +105,7 @@ class HardwareMetadataTests(unittest.TestCase):
                 result = adapter.preflight('PHONE', include_metadata=True)
                 self.assertEqual('ready', result['status'])
                 self.assertNotIn('network_state', result['target']['metadata'])
-                self.assertEqual(5, len(calls))
+                self.assertEqual(8, len(calls))
 
     def test_non_usb_and_lightweight_preflight_skip_route_query(self):
         for transport, include_metadata in (('TCP', True), ('UART', True), ('Wi-Fi', True), ('USB', False)):
@@ -134,24 +133,26 @@ class HardwareMetadataTests(unittest.TestCase):
                           'activeMode: 1x2\nactiveMode: 2x1')]
         for raw in cases:
             with self.subTest(raw=raw):
-                adapter, _ = adapter_for(CommandResult(('fake',), 0, raw, ''))
+                adapter, _ = adapter_for(raw)
                 info = adapter.preflight('PHONE', include_metadata=True)['target']['metadata']
                 for name in HARDWARE_FIELDS:
                     self.assertIsNone(info[name]['value'])
                     self.assertTrue(info[name]['reason'])
 
     def test_failed_section_preserves_other_valid_values(self):
-        adapter, _ = adapter_for(CommandResult(('fake',), 0, hardware(mem_rc=1), ''))
+        responses = hardware()
+        responses['cat /proc/meminfo'] = CommandResult(('fake',), 1, '', 'Permission denied')
+        adapter, _ = adapter_for(responses)
         result = adapter.preflight('PHONE', include_metadata=True)
         info = result['target']['metadata']
         self.assertEqual('ready', result['status'])
         self.assertIsNone(info['ram_total_bytes']['value'])
-        self.assertEqual('metadata_section_failed', info['ram_total_bytes']['reason'])
+        self.assertEqual('permission_denied', info['ram_total_bytes']['reason'])
         self.assertEqual('synthetic-chip', info['cpu_hardware']['value'])
         self.assertEqual('1260×2720', info['screen_resolution']['value'])
 
     def test_transport_failure_truncation_and_timeout_do_not_block_preflight(self):
-        good = CommandResult(('fake',), 0, hardware(), '')
+        good = CommandResult(('fake',), 0, 'MemTotal: 12000000 kB', '')
         for response in (replace(good, timed_out=True), replace(good, output_complete=False),
                          replace(good, output_limited=True), replace(good, returncode=1),
                          replace(good, stderr='Permission denied'), replace(good, stdout='')):
@@ -161,9 +162,25 @@ class HardwareMetadataTests(unittest.TestCase):
                 self.assertEqual('ready', result['status'])
                 for name in HARDWARE_FIELDS:
                     self.assertIsNone(result['target']['metadata'][name]['value'])
-                self.assertEqual(5, len(calls))
+                self.assertEqual(8, len(calls))
         adapter, _ = adapter_for(exception=OSError('synthetic startup failure'))
         self.assertEqual('ready', adapter.preflight('PHONE', include_metadata=True)['status'])
+
+    def test_deviceinfo_projects_only_safe_fields_and_independent_ram_failure(self):
+        responses = hardware()
+        responses.update({'SP_daemon -deviceinfo':
+            'sn: PRIVATE-DEVICE\nname: PRIVATE-NAME\ndeviceTypeName: Synthetic SoC\nactiveMode: 1040 x 1800\n',
+            'cat /proc/meminfo': CommandResult(('fake',), 1, '', 'Permission denied')})
+        adapter, calls = adapter_for(responses)
+        result = adapter.preflight('PHONE', include_metadata=True)
+        metadata = result['target']['metadata']
+        self.assertEqual('Synthetic SoC', metadata['cpu_hardware']['value'])
+        self.assertEqual('SP_daemon -deviceinfo:deviceTypeName', metadata['cpu_hardware']['source'])
+        self.assertEqual('1040×1800', metadata['screen_resolution']['value'])
+        self.assertEqual('permission_denied', metadata['ram_total_bytes']['reason'])
+        self.assertNotIn('PRIVATE-', repr(result))
+        self.assertEqual(6, len(calls))
+        self.assertNotIn('metadata.hardware', result['evidence'])
 
     def test_cancel_during_model_query_skips_hardware(self):
         stop = threading.Event()
@@ -180,7 +197,7 @@ class HardwareMetadataTests(unittest.TestCase):
         opts = dict(include_metadata=True, metadata_cache=DeviceInfoCache(), connection_scope='one')
         first = adapter.preflight('PHONE', **opts)
         second = adapter.preflight('PHONE', **opts)
-        self.assertEqual(7, len(calls))
+        self.assertEqual(10, len(calls))
         self.assertEqual(2, sum(argv[-1] == 'hidumper -s NetsysNative' for argv, _ in calls))
         self.assertEqual('hit', second['target']['metadata']['cache']['status'])
         for name in HARDWARE_FIELDS:

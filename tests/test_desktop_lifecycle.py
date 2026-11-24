@@ -1,5 +1,6 @@
 """Desktop ownership boundaries; no physical devices or GUI required."""
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,9 +149,60 @@ class DesktopLifecycleTests(unittest.TestCase):
         desktop.window.destroy.assert_called_once_with()
 
     def test_explicit_missing_ios_runtime_is_not_silently_ignored(self):
+        from builtin_platforms import default_ios_backend
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(RuntimeError):
-                capture_environment(Path(folder), {'PERFCOLLECT_IOS_PYTHON': str(Path(folder) / 'missing.exe')})
+            for setting, detail in (('PERFCOLLECT_IOS_PYTHON', 'iOS Python 不存在'),
+                                    ('PERFCOLLECT_IOS_SOURCE', '没有已准备的 Python')):
+                with self.subTest(setting=setting):
+                    python, env = capture_environment(Path(folder), {
+                        'LOCALAPPDATA': folder, setting: str(Path(folder) / 'missing')})
+                    self.assertEqual(python, sys.executable)
+                    with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(RuntimeError, detail):
+                        default_ios_backend()
+
+    def test_stale_ios_marker_is_reported_only_on_ios_discovery(self):
+        from workspace import Preparation
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            marker = root / 'PerfCollect/runtimes/ios-py312/ready.sha256'
+            marker.parent.mkdir(parents=True)
+            marker.write_text('stale', encoding='ascii')
+            with patch.dict(os.environ, {'LOCALAPPDATA': folder}, clear=True), patch('desktop.ServiceProcess') as service:
+                Desktop(root, root).prepare_capture_service()
+            command = service.call_args.args[0]
+            self.assertEqual(command[0], sys.executable)
+            with patch.dict(os.environ, service.call_args.kwargs['env'], clear=True):
+                harmony = Mock()
+                harmony.devices.return_value = []
+                prep = Preparation(Mock(), harmony_factory=lambda: harmony)
+                self.assertEqual(prep.snapshot()['platform'], 'android')
+                self.assertTrue(prep.set_platform('ios')[0])
+                prep.refresh()
+                self.assertIn('iOS 环境与依赖版本不一致', prep.snapshot()['message'])
+                self.assertTrue(prep.set_platform('harmonyos')[0])
+                prep.refresh()
+                harmony.devices.assert_called_once_with()
+                self.assertNotIn('iOS', prep.snapshot()['message'])
+
+    def test_verified_ios_runtime_still_hosts_discovery_and_worker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'platforms/ios'
+            lock = source / 'deployment/requirements-windows-ios-py312.lock'
+            lock.parent.mkdir(parents=True)
+            lock.write_bytes(b'line\r\n')
+            runtime = root / 'PerfCollect/runtimes/ios-py312'
+            python = runtime / 'Scripts/python.exe'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            for data in (b'line\n', b'line\r\n'):
+                with self.subTest(data=data):
+                    (runtime / 'ready.sha256').write_text(hashlib.sha256(data).hexdigest(), encoding='ascii')
+                    selected, env = capture_environment(root, {'LOCALAPPDATA': folder})
+                    self.assertEqual(selected, str(python))
+                    self.assertEqual(env['PERFCOLLECT_IOS_PYTHON'], selected)
+                    self.assertEqual(env['PERFCOLLECT_IOS_SOURCE'], str(source))
+                    self.assertNotIn('PERFCOLLECT_DESKTOP_IOS_ERROR', env)
 
     def test_history_process_survives_capture_service_stop(self):
         with tempfile.TemporaryDirectory() as folder:

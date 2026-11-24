@@ -95,6 +95,16 @@ class OwnedArchiveTests(unittest.TestCase):
         self.rows[-1]['payload']['spool_archive']['directory']='../outside'
         self.assertFalse(evidence_status(self.report,self.rows)['complete'])
 
+    def test_long_manual_recording_verifies_the_last_referenced_segment(self):
+        from owned_evidence_fixture import write_owned_report
+        report,rows=write_owned_report(Path(self.temp.name)/'long', segment_count=10601)
+        self.assertTrue(evidence_status(report,rows)['complete'])
+        raw=rows[2]['payload']['raw_evidence']
+        ref=json.loads(raw['text'])
+        ref['owned_spool_ref']['through_segment']['offset']+=1
+        raw.update(text=json.dumps(ref), owned_spool_ref=ref['owned_spool_ref'])
+        self.assertFalse(evidence_status(report,rows)['complete'])
+
     def test_owned_cli_replay_preserves_directory_and_verifies_evidence(self):
         from platform_cli import main
         from platform_capture import read_report_rows

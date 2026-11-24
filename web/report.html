@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=196">
+<link rel="stylesheet" href="/assets/style.css?v=206">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -89,7 +89,6 @@
       <div id="report-label-timeline" class="label-timeline report-label-compact report-label-timeline" style="display:none"></div>
       <div class="summary" id="report-summary"></div>
       <!-- v61：数据完整度卡片（缺数率/缺数原因/缺数区间），无缺数时自动隐藏 -->
-      <div class="completeness" id="report-completeness" style="display:none"></div>
       <section class="chart-card">
         <div class="chart-head"><h2>FPS / Jank<span class="h2-q" title="FPS = SurfaceFlinger 上屏帧率（受屏幕刷新率封顶：60Hz 屏≤60）。引擎/开发者工具显示的多为「渲染循环帧率」（可达 61~63），两者口径不同、数值对不上属正常，非采集异常。详见 指标说明.md「一、1 口径对比」">?</span></h2><div id="stat-fps" class="stat-line"></div></div>
         <div id="chart-fps" class="chart"></div>
@@ -122,9 +121,9 @@
 <!-- v48（UI优化 3.4）：深色 toast 浮层（替代失败类 alert） -->
 <div class="pd-toast" id="pd-toast"></div>
 
-<script src="/assets/echarts.min.js?v=196"></script>
-<script src="/assets/app.js?v=196"></script>
-<script src="/assets/report_actions.js?v=196"></script>
-<script src="/assets/report.js?v=196"></script>
+<script src="/assets/echarts.min.js?v=206"></script>
+<script src="/assets/app.js?v=206"></script>
+<script src="/assets/report_actions.js?v=206"></script>
+<script src="/assets/report.js?v=206"></script>
 </body>
 </html>

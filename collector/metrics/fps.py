@@ -27,7 +27,7 @@
      并非纯"2×刷新周期"口径，详见 _jank_threshold_ns 与常量区注释
   7) 百分位/Jank 只算本次新增帧（2026-08-21）：128 槽缓冲 ~2.13s 数据窗 > 0.5s 采样
      间隔，若对全缓冲 gaps 计算，一次 2–3.6s 的卡死帧会留缓冲 30–60s，期间每个采样点
-     的 P95/Max/Jank 被重复污染 → 只对 ts > 上次缓冲最大时间戳的新增帧算 gaps
+     的 P95/Max/Jank 被重复污染。只计算新增帧终止的间隔，首帧须有重叠末帧才可跨窗。
 
 容错冗余（2026-08-12 自查优化）：
   - 游戏不在前台 → 渲染层销毁 → 报 no_layer，5s 节流重试 --list
@@ -128,7 +128,7 @@ MIN_FRAMES_FOR_RHYTHM = 8        # 新帧数下限，不足回退 refresh_ns 口
 
 class FpsCollector:
     def __init__(self, adb, package, process_pattern="appbrand",
-                 retry_interval=DEFAULT_RETRY_INTERVAL):
+                 retry_interval=DEFAULT_RETRY_INTERVAL, *, target_resolver=None):
         self.adb = adb
         self.package = package
         self.process_pattern = process_pattern
@@ -141,7 +141,10 @@ class FpsCollector:
         # 最近一次由新帧算出的帧时间分布（无新帧时沿用；层切换时随基准一并重置）
         self._last_frame_stats = None
         self._raw_last_ts = None
+        self._raw_covered = False
+        self._raw_layer = None
         self._raw_layer_generation = 0
+        self.target_resolver = target_resolver
         # FPS 双通道（2026-08-13 扩展支持任意 App）：
         #   sf  = SurfaceFlinger --latency（微信小游戏 SurfaceView 层）
         #   gfx = dumpsys gfxinfo 增量（普通 View 应用——SF 窗口层无帧统计）
@@ -165,11 +168,49 @@ class FpsCollector:
         """旧签名兼容：只返回层名（可能 None）。错误码区分见 resolve_layer_ex()。"""
         return self.resolve_layer_ex()[0]
 
+    def _layer_component(self, raw):
+        if raw.startswith("SurfaceView["):
+            component = raw[len("SurfaceView["):].partition("]")[0]
+        else:
+            match = re.match(r"^(?:[A-Fa-f0-9]+\s+)?([^\s#]+)", raw)
+            component = match[1] if match else ""
+        owner, slash, activity = component.partition("/")
+        package, _, process = owner.partition(":")
+        if not slash or not activity or package != self.package:
+            return None
+        name = activity.rsplit(".", 1)[-1]
+        pattern = self.process_pattern
+        resolved_name = getattr(self.target_resolver, "proc_name", None)
+        if isinstance(resolved_name, str):
+            resolved_package, _, resolved_process = resolved_name.partition(":")
+            if resolved_package == package and process and resolved_process != process:
+                return None
+        else:
+            resolved_process = ""
+        if not pattern:
+            return component
+        appbrand_pattern = re.fullmatch(r"appbrand([0-9]*)", pattern)
+        if appbrand_pattern:
+            proc = re.fullmatch(r"appbrand([0-9]*)", process)
+            ui = re.fullmatch(r"AppBrandUI([0-9]*)", name, re.IGNORECASE)
+            if (process and not proc) or not (proc or ui):
+                return None
+            expected = re.fullmatch(r"appbrand([0-9]+)", resolved_process)
+            indexes = {int(match[1]) for match in (proc, ui, expected, appbrand_pattern)
+                       if match and match[1]}
+            if len(indexes) > 1:
+                return None
+            return component
+        if pattern in (owner, process, activity, name):
+            return component
+        return None
+
     def resolve_layer_ex(self):
-        """匹配目标应用渲染层，返回 (layer, err)。err 三值（2026-09-11 事故修复）：
+        """匹配目标应用渲染层，返回 (layer, err)：
           None         匹配成功（layer 非 None）
           "no_layer"   --list 执行成功但没有匹配层（应用不在前台/渲染层未创建）
           "probe_fail" --list 执行失败（异常）或输出为空（adb 链路抖动/设备半死）
+          "ambiguous_layer" 存在多个候选，无法验证哪一个属于当前目标
 
         优先级：
           1) SurfaceView[...](BLAST)  —— SurfaceView 渲染（小游戏/视频类，帧统计最准）
@@ -181,29 +222,23 @@ class FpsCollector:
             out = self.adb.shell(["dumpsys", "SurfaceFlinger", "--list"])
         except Exception:
             return None, "probe_fail"
-        if not out or not out.strip():
+        if not isinstance(out, str) or not out.strip():
             # --list 正常时永远有系统层输出；全空 = 链路异常而非"无渲染层"
             return None, "probe_fail"
 
-        def _hit(raw):
-            if self.package and self.package not in raw:
-                return False
-            if self.process_pattern and self.process_pattern not in raw:
-                return False
-            return bool(self.package or self.process_pattern)
-
-        blast, normal, window = [], [], []
+        blast, normal, window = {}, {}, {}
         for line in out.splitlines():
             raw = line.strip()
             if not raw:
                 continue
-            if not _hit(raw):
+            component = self._layer_component(raw)
+            if not component:
                 continue
             if raw.startswith("SurfaceView["):
                 if "(BLAST)" in raw:
-                    blast.append(raw)
+                    blast[raw] = component
                 else:
-                    normal.append(raw)
+                    normal[raw] = component
                 continue
             # 窗口层兜底：跳过容器/装饰层/输入层，只留应用窗口层
             skip_prefix = ("ActivityRecord{", "Input ", "Dim layer", "Wallpaper",
@@ -214,10 +249,21 @@ class FpsCollector:
             skip_kw = ("ActivityRecordInputSink",)
             if any(raw.startswith(p) for p in skip_prefix) or any(k in raw for k in skip_kw):
                 continue
-            window.append(raw)
-        # 优先 BLAST，其次普通 SurfaceView，最后窗口层（普通 View 应用）
-        layer = (blast or normal or window or [None])[0]
-        return layer, (None if layer else "no_layer")
+            window[raw] = component
+        surfaces = blast | normal
+        if self.layer in surfaces:
+            return self.layer, None
+        candidates = surfaces or window
+        if not surfaces and self.layer in window:
+            return self.layer, None
+        if not candidates:
+            return None, "no_layer"
+        # A single normal surface and its BLAST counterpart can share a component.
+        if len(set(candidates.values())) == 1 and len(normal) <= 1:
+            preferred = blast or normal or window
+            if len(preferred) == 1:
+                return next(iter(preferred)), None
+        return None, "ambiguous_layer"
 
     def _reset_frame_baseline(self):
         """清空与"当前层缓冲"绑定的帧统计基准（层重建后旧基准全部失效）。
@@ -229,6 +275,7 @@ class FpsCollector:
         self._last_seen_ts = None
         self._last_frame_stats = None
         self._raw_last_ts = None
+        self._raw_covered = False
         self._raw_layer_generation += 1
 
     def _set_layer(self, layer):
@@ -243,7 +290,14 @@ class FpsCollector:
         重置后首个采样点按"首轮"处理：整个缓冲都算新帧，直接出该层自己的统计。
         """
         if layer != self.layer:
+            previous_stamp = self._raw_last_ts
             self._reset_frame_baseline()
+            if layer is None or layer == self._raw_layer:
+                # A read failure may unbind the same layer. Keep its watermark
+                # to filter a replay, while requiring fresh coverage to join.
+                self._raw_last_ts = previous_stamp
+            else:
+                self._raw_layer = layer
         self.layer = layer
         self.layer_is_surfaceview = bool(layer and layer.startswith("SurfaceView["))
         if self.layer_is_surfaceview:
@@ -277,7 +331,7 @@ class FpsCollector:
             layer, err = self.resolve_layer_ex()
             self._last_probe_err = None if layer else (err or "no_layer")
             self._next_resolve = ts + self.retry_interval
-            if layer:
+            if layer or err in ("ambiguous_layer", "no_layer"):
                 self._set_layer(layer)
             return True
         return False
@@ -451,7 +505,7 @@ class FpsCollector:
         return FPS_CAP_FALLBACK_HZ
 
     def _raw_frames(self, timestamps):
-        """Independent evidence stream; never changes the FPS/Jank baseline.
+        """Build the observed intervals shared by the sidecar and short-window statistics.
 
         SF timestamps are kept as decimal strings (JS Number cannot represent
         every nanosecond). Only an overlapping buffer proves the cross-read
@@ -467,10 +521,11 @@ class FpsCollector:
         if previous is None:
             flags.append("initial_buffer")
         fresh = [stamp for stamp in stamps if previous is None or stamp > previous]
-        predecessor = previous if previous in stamps else None
+        predecessor = previous if self._raw_covered and previous in stamps else None
         if fresh and previous is not None and predecessor is None:
-            flags.append("buffer_no_overlap")
+            flags.append("coverage_interrupted" if previous in stamps else "buffer_no_overlap")
         if not stamps:
+            self._raw_covered = False
             flags.append("empty_buffer")
         # A bounded batch even if a device returns an unexpectedly large buffer.
         omitted = max(0, len(fresh) - 4096)
@@ -484,6 +539,8 @@ class FpsCollector:
             predecessor = stamp
         if stamps:
             self._raw_last_ts = stamps[-1]
+        if fresh:
+            self._raw_covered = True
         return {"available": True, "source": "surfaceflinger_latency",
                 "clock_domain": "device_surfaceflinger", "clock_alignment": None,
                 "layer": self.layer, "layer_generation": self._raw_layer_generation,
@@ -501,6 +558,9 @@ class FpsCollector:
             if not self.layer or self.mode == "gfx":
                 self.adb.close_fps_probe()
         self._apply_process_reset()
+        if self.layer and self.target_resolver is not None and not self._layer_component(self.layer):
+            self._set_layer(None)
+            self._next_resolve = 0.0
         # gfx 通道（普通 View 应用）优先走增量
         if self.mode == "gfx":
             return self._sample_gfx(ts)
@@ -514,6 +574,9 @@ class FpsCollector:
                 hint = ("渲染层读取失败(链路抖动)" if err == "probe_fail" else None)
                 # 之前匹配到过 SurfaceView 层（微信小游戏等）→ 层只是暂时丢失（重建/切场），
                 # 保留 sf 通道等 5s 重匹配找回；此时切 gfxinfo 会因 WebGL 恒 0 帧让 FPS 永久归零
+                if err == "ambiguous_layer":
+                    return {"layer": None, "total_frames": None, "fps": None,
+                            "jank_rate": None, "error": err, "hint": "多个渲染层，无法确认采集目标"}
                 if self._ever_surfaceview:
                     return {"layer": None, "total_frames": None, "fps": None,
                             "jank_rate": None, "error": err,
@@ -526,6 +589,7 @@ class FpsCollector:
                         "hint": hint or "应用未在前台或无渲染层"}
 
         queried_layer = self.layer
+        queried_process = getattr(self.target_resolver, "proc_name", None)
         try:
             out = (getattr(self.adb, "fps_shell", None) or self.adb.shell)(["dumpsys", "SurfaceFlinger", "--latency", self.layer])
         except Exception as e:
@@ -538,12 +602,15 @@ class FpsCollector:
         self.refresh_ns = refresh
         n = len(timestamps)
 
+        if n == 0 and self.layer_is_surfaceview:
+            self._try_resolve(ts)
+
         # 关键：窗口层（非 SurfaceView）通常不提供 SF 帧统计 → 自动切 gfxinfo 通道
         # （微信小游戏是 SurfaceView 层，不走此分支，静止画面正常显示 0）
         # 层与稀疏缓冲适配（2026-08-27）：窗口层 total_frames 可能为 1（无统计意义），
         # 且游戏启动初期 SurfaceView 渲染层尚未创建时不能死等——先主动重匹配
         # （5s 节流内不动作），SurfaceView 出现即换层；仍无帧再试 gfxinfo。
-        if n <= 1 and not self.layer_is_surfaceview:
+        if n <= 1 and self.layer and not self.layer_is_surfaceview:
             self._try_resolve(ts)
             if self.layer and self.layer_is_surfaceview:
                 try:
@@ -555,8 +622,18 @@ class FpsCollector:
                 except Exception:
                     n = 0
                     queried_layer = None
-            if n <= 1 and self._gfx_read() is not None:
+            if n <= 1 and self._last_probe_err != "ambiguous_layer" and self._gfx_read() is not None:
                 return self._switch_to_gfx(ts)
+
+        if self._last_probe_err == "ambiguous_layer":
+            return {"layer": None, "total_frames": None, "fps": None,
+                    "jank_rate": None, "error": "ambiguous_layer", "hint": "多个渲染层，无法确认采集目标"}
+
+        if (self._process_reset_requested.is_set()
+                or queried_process != getattr(self.target_resolver, "proc_name", None)):
+            self.notify_process_changed()
+            return {"layer": None, "total_frames": None, "fps": None,
+                    "jank_rate": None, "error": "process_changed_during_query"}
 
         result = {"layer": self.layer, "total_frames": n, "fps": None, "jank_rate": None,
                   "jank_count": 0, "jank_total": 0,
@@ -573,6 +650,10 @@ class FpsCollector:
         result["_raw_frames"] = (
             self._raw_frames(timestamps) if queried_layer == self.layer else
             {"available": False, "reason": "layer_changed_during_query"})
+
+        if not result["_raw_frames"]["available"]:
+            result.update(fps=None, total_frames=None, error="layer_changed_during_query")
+            return result
 
         # 新鲜度：以"缓冲最新帧时间戳是否推进"判断（帧时间戳与 uptime 基准不同，
         # 不能直接比较；持续渲染则最新帧单调前移，静止/暂停则不变）
@@ -619,20 +700,19 @@ class FpsCollector:
                 result["stale"] = True
         self._last_max_ts = cur_max
 
-        # Jank 率 / 帧时间百分位：只对本次新增帧计算（2026-08-21 修复缓冲残留污染）。
-        # 新增帧 = ts > 上次缓冲最大时间戳 的条目；首轮（_last_seen_ts=None）取全缓冲。
-        # 注意与上面 FPS 的口径差异（见上方"口径说明"注释）：这是有意的时间窗分工。
-        new_ts = timestamps if self._last_seen_ts is None \
-            else [t for t in timestamps if t > self._last_seen_ts]
-        if timestamps:
-            self._last_seen_ts = timestamps[-1]
-        jank_threshold = self._jank_threshold_ns(new_ts)   # 节奏校准阈值（2026-08-27）
-        if len(new_ts) >= 2:
-            gaps = [new_ts[i] - new_ts[i - 1] for i in range(1, len(new_ts))]
+        # 节奏阈值仍由本窗新增帧定义；已证明重叠的首个间隔也计入统计。
+        frames = result["_raw_frames"]
+        new_ts = [int(stamp) for stamp in frames["timestamps_ns"]]
+        self._last_seen_ts = self._raw_last_ts
+        if "timestamp_regression" in frames["coverage_flags"]:
+            self._last_frame_stats = None
+        gaps = [int(gap) for gap in frames["intervals_ns"] if gap is not None]
+        if gaps:
+            jank_threshold = self._jank_threshold_ns(new_ts)
             over = sum(1 for g in gaps if g > jank_threshold)
             result["jank_count"] = over
             result["jank_total"] = len(gaps)
-            result["jank_rate"] = round(over / (len(new_ts) - 1), 4)
+            result["jank_rate"] = round(over / len(gaps), 4)
             # 帧时间分布（ms）：P50 / P95 / Max。P95 用 ceil(n*0.95)-1 取排序值，
             # 与前端统计栏口径统一（此前后端 int(n*0.95) 差一位次）
             sorted_gaps = sorted(gaps)

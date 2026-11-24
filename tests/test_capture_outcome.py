@@ -8,9 +8,10 @@ from capture_outcome import CaptureOutcome, completion_message, invoke_capture
 
 class CaptureOutcomeTests(unittest.TestCase):
     def test_cancelled_with_saved_samples_does_not_claim_no_sampling(self):
-        message = completion_message(CaptureOutcome('cancelled', 'user_stop', samples=2))
-        self.assertIn('已保存 2 个样本', message)
-        self.assertNotIn('未完成正式采样', message)
+        for reason in ('user_stop', 'user_requested'):
+            outcome = CaptureOutcome('cancelled', reason, samples=2)
+            self.assertIsNone(completion_message(outcome))
+            self.assertIn('产物生成失败', completion_message(outcome, {'artifacts': [{'status': 'failed'}]}))
 
     def test_missing_result_never_becomes_success(self):
         result = invoke_capture(lambda: None)

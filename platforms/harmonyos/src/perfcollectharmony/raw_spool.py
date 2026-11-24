@@ -6,8 +6,26 @@ import json
 import os
 
 
+DEFAULT_SPOOL_SEGMENTS = 8192
+DEFAULT_SPOOL_INDEX_BYTES = 4 * 1024 * 1024
+MAX_SPOOL_RAW_BYTES = 128 * 1024 * 1024
+MAX_SPOOL_SEGMENTS = 32768
+MAX_SPOOL_INDEX_BYTES = 8 * 1024 * 1024
+
+
+def validate_spool_limits(max_bytes, max_segments, max_index_bytes):
+    if type(max_bytes) is not int or not 65536 <= max_bytes <= MAX_SPOOL_RAW_BYTES:
+        raise ValueError('raw quota must be 64KiB..128MiB')
+    if type(max_segments) is not int or not 1 <= max_segments <= MAX_SPOOL_SEGMENTS:
+        raise ValueError('segment count must be 1..32768')
+    if type(max_index_bytes) is not int or not 256 <= max_index_bytes <= MAX_SPOOL_INDEX_BYTES:
+        raise ValueError('index quota must be 256B..8MiB')
+
+
 class SpoolQuotaExceeded(RuntimeError):
-    pass
+    def __init__(self, limit):
+        self.limit = limit
+        super().__init__(f'{limit} quota exceeded before writing this chunk')
 
 
 @dataclass(frozen=True)
@@ -33,6 +51,7 @@ class SpooledCommandResult:
     reason: str | None = None
     remote_cleanup: str = 'unverified'
     stop_error: str | None = None
+    exceeded_quota: str | None = None
 
     @property
     def transport_ok(self):
@@ -41,13 +60,9 @@ class SpooledCommandResult:
 
 
 class RawSpool:
-    def __init__(self,path,*,max_bytes=8*1024*1024,max_segments=8192,max_index_bytes=4*1024*1024):
-        if type(max_bytes) is not int or not 65536<=max_bytes<=64*1024*1024:
-            raise ValueError('raw quota must be 64KiB..64MiB')
-        if type(max_segments) is not int or not 1<=max_segments<=8192:
-            raise ValueError('segment count must be 1..8192')
-        if type(max_index_bytes) is not int or not 256<=max_index_bytes<=4*1024*1024:
-            raise ValueError('index quota must be 256B..4MiB')
+    def __init__(self, path, *, max_bytes=8*1024*1024,
+                 max_segments=DEFAULT_SPOOL_SEGMENTS, max_index_bytes=DEFAULT_SPOOL_INDEX_BYTES):
+        validate_spool_limits(max_bytes, max_segments, max_index_bytes)
         self.path=Path(path).resolve();self.path.mkdir(parents=True,exist_ok=False)
         self.max_bytes=max_bytes;self.max_segments=max_segments;self.max_index_bytes=max_index_bytes
         self.bytes_written=0;self.index_bytes=0;self.segment_count=0;self.closed=False
@@ -64,9 +79,12 @@ class RawSpool:
         record={'segment_id':self.segment_count,'stream':stream,'offset':self.bytes_written,
             'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'received_host_monotonic_ns':stamp}
         line=(json.dumps(record,separators=(',',':'))+'\n').encode('utf-8')
-        if (self.bytes_written+len(data)>self.max_bytes or self.segment_count>=self.max_segments
-                or self.index_bytes+len(line)>self.max_index_bytes):
-            raise SpoolQuotaExceeded('raw/index/segment quota exceeded before writing this chunk')
+        for limit, exceeds in (
+                ('max_raw_bytes', self.bytes_written + len(data) > self.max_bytes),
+                ('max_segments', self.segment_count >= self.max_segments),
+                ('max_index_bytes', self.index_bytes + len(line) > self.max_index_bytes)):
+            if exceeds:
+                raise SpoolQuotaExceeded(limit)
         if self.raw.write(data)!=len(data):raise OSError('short raw spool write')
         os.fsync(self.raw.fileno())
         if self.index.write(line)!=len(line):raise OSError('short spool index write')
@@ -91,7 +109,8 @@ class RawSpool:
             physical=os.fstat(self.raw.fileno()).st_size
             manifest={'format':'harmony-raw-spool-v1','indexed_raw_bytes':self.bytes_written,
                 'physical_raw_bytes':physical,'index_bytes':self.index_bytes,'segments':self.segment_count,
-                'quota_bytes':self.max_bytes,'outcome':outcome,'local_process_id':self.owner_pid,
+                'quota_bytes':self.max_bytes,'quota_segments':self.max_segments,
+                'quota_index_bytes':self.max_index_bytes,'outcome':outcome,'local_process_id':self.owner_pid,
                 'local_process_reaped':self.local_process_reaped,'remote_cleanup':'unverified',
                 'hash_scope':'only indexed durable chunks; omitted/unobserved bytes are unknown'}
             with (self.path/'manifest.json').open('x',encoding='utf-8') as target:
@@ -107,7 +126,7 @@ def owned_spool_archive(directory,session_id):
     if Path(directory).is_symlink():raise ValueError('owned spool directory must not be a symlink')
     root=Path(directory).resolve()
     files=[]
-    for name,limit in (('raw.bin',64*1024*1024),('segments.jsonl',4*1024*1024),('manifest.json',256*1024)):
+    for name,limit in (('raw.bin',MAX_SPOOL_RAW_BYTES),('segments.jsonl',MAX_SPOOL_INDEX_BYTES),('manifest.json',256*1024)):
         path=root/name
         if path.is_symlink() or path.stat().st_size>limit:raise ValueError('invalid owned spool archive file')
         digest=hashlib.sha256();size=0

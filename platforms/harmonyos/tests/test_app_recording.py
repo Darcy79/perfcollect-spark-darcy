@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -388,8 +389,10 @@ class AppRecordingTests(unittest.TestCase):
         data = b''.join(row(i) for i in range(66)) + b'invalid tail\norder:0 timestamp=67'
         with tempfile.TemporaryDirectory() as directory:
             recording = LocalRecording(directory)
-            self.assertEqual({'max_duration_s':3600,'max_samples':3600,'max_raw_bytes':64*1024**2,
-                              'idle_timeout_s':10},recording.prepared['limits'])
+            limits = recording.adapter.app_recording_limits()
+            self.assertEqual({'max_duration_s':7200,'max_samples':10800,'max_raw_bytes':128*1024**2,
+                              'idle_timeout_s':10,'max_segments':32768,'max_index_bytes':8*1024**2}, limits)
+            self.assertEqual(limits, recording.prepared['limits'])
             result = recording.collect(data, points=65)
             self.assertEqual(('cancelled','user_stop',65,65),
                              (result.status,result.reason,result.sample_count,result.batch_count))
@@ -403,6 +406,11 @@ class AppRecordingTests(unittest.TestCase):
             self.assertEqual(50,recording.terminal['collector']['start_ticks'])
             self.assertEqual('owned_exit_observed',recording.terminal['remote_cleanup'])
             self.assertTrue(recording.terminal['transport']['local_process_reaped'])
+            manifest = json.loads((recording.path/'manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(limits['max_raw_bytes'], manifest['quota_bytes'])
+            self.assertEqual(limits['max_segments'], manifest['quota_segments'])
+            self.assertEqual(limits['max_index_bytes'], manifest['quota_index_bytes'])
+            self.assertEqual(limits, recording.events[0]['payload']['limits'])
             self.assertFalse(recording.terminal['raw_complete'])
             self.assertTrue(recording.terminal['truncated_tail'])
             self.assertEqual(data,(recording.path/'raw.bin').read_bytes())
@@ -546,6 +554,25 @@ class AppRecordingTests(unittest.TestCase):
             self.assertEqual(('failed','raw_quota_exceeded',1),(result.status,result.reason,result.sample_count))
             self.assertLessEqual((recording.path/'raw.bin').stat().st_size,65536)
             self.assertFalse(recording.terminal['raw_complete'])
+            self.assertEqual('max_raw_bytes', recording.terminal['transport']['exceeded_quota'])
+
+    def test_formal_segment_quota_reaps_and_archives_indexed_prefix(self):
+        from perfcollectharmony.hdc import _available_pipe_bytes
+
+        def small_chunks(pipe):
+            return min(_available_pipe_bytes(pipe), 48)
+
+        with tempfile.TemporaryDirectory() as directory:
+            recording = LocalRecording(directory, limits=RecordingLimits(8, 10, 65536, 5, max_segments=2))
+            with patch('perfcollectharmony.hdc._available_pipe_bytes', side_effect=small_chunks):
+                result = recording.collect(row(0) + row(1), wait_for_identity=False)
+            self.assertEqual(('failed', 'raw_quota_exceeded'), (result.status, result.reason))
+            transport = recording.terminal['transport']
+            self.assertTrue(transport['local_process_reaped'])
+            self.assertEqual((2, 'max_segments'), (transport['segment_count'], transport['exceeded_quota']))
+            self.assertGreater(transport['unpersisted_observed_bytes'], 0)
+            verify_owned_spool_archive(recording.path, recording.terminal['spool_archive'], 'recording-test')
+
 
 
 if __name__ == '__main__':

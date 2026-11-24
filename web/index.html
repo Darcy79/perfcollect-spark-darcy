@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=196">
+<link rel="stylesheet" href="/assets/style.css?v=206">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -14,7 +14,10 @@
 </defs></svg>
 <header>
   <h1><span class="brand-mark" aria-hidden="true">P</span>PerfCollect <small>采集工作台</small></h1>
-  <a class="workspace-history" href="/report.html" target="_blank" rel="noopener">历史报告 ↗</a>
+  <div class="workspace-header-actions">
+    <button id="capture-new" class="workspace-header-link" type="button" hidden disabled>准备下一次采集 →</button>
+    <a class="workspace-history workspace-header-link" href="/report.html" target="_blank" rel="noopener">历史报告 ↗</a>
+  </div>
   <div id="target-home"></div>
   <div id="target-box">
     <label for="tb-select" class="tb-label">被测应用</label>
@@ -28,7 +31,6 @@
     <span id="st-device">设备: -</span>
     <span id="st-system">系统: -</span>
     <span>连接：<span id="st-connection">—</span></span>
-    <span id="st-network-note" hidden style="color:#ffca28"></span>
     <span id="st-hardware"></span>
     <span id="st-network-field" hidden>网络：<span id="st-network-state"></span></span>
     <span id="st-pid">进程: -</span>
@@ -110,7 +112,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     <div class="drag-hint live-tools">↕ 拖动图卡调整顺序 · 悬停联动 · 点击锁定观测 <a id="platform-live-report" target="_blank" rel="noopener">本次报告 ↗</a></div>
     <div id="platform-live-cards" class="platform-metric-grid"></div>
   </section>
-  <section id="capture-result" hidden role="status"><div><h2 id="capture-result-title">采集已停止</h2><p id="capture-result-message">可以继续查看当前曲线，或准备下一次采集。</p></div><button id="capture-new" class="wz-btn primary" type="button">准备下一次采集 →</button></section>
+  <section id="capture-result" hidden role="status"><div><h2 id="capture-result-title">采集已停止</h2><p id="capture-result-message">可以继续查看当前曲线，或准备下一次采集。</p></div></section>
   <div class="drag-hint" style="position:relative">
     <span>↕ 拖动卡片可调整顺序（自动记住）</span>
     <span class="hint-btn" id="hint-btn" title="报告文件说明">?</span>
@@ -135,11 +137,12 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script src="/assets/echarts.min.js?v=196"></script>
-<script src="/assets/app.js?v=196"></script>
+<script src="/assets/echarts.min.js?v=206"></script>
+<script src="/assets/app.js?v=206"></script>
 <script>
 (function () {
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
+  var androidPlotsVisible = false;
   var startedAt = null;
   var rows = [];
   var pollTimer = null;
@@ -172,7 +175,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var scale={ns:1e9,us:1e6,ms:1e3,s:1}[s.platform_time_unit];
     var elapsed=scale && observed.length && s.platform_origin!=null ? (observed[observed.length-1].time-s.platform_origin)/scale : 0;
     document.getElementById('st-elapsed').textContent='时长: '+Math.round(Math.max(0,elapsed))+'s';
-    var version=s.report_name+'|'+count+'|'+s.platform_batches;
+    var version=s.platform_series_cursor || s.report_name+'|'+count+'|'+s.platform_batches;
     if(version===platformCardsVersion)return;
     platformCardsVersion=version;
     var model=window.PerfReportModel.fromLive(s);
@@ -186,7 +189,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   var latestStatus = {};
   function renderAndroidOverview() {
     var el=document.getElementById('android-live-summary');
-    el.hidden=!rows.length || (document.body.dataset.captureFormat && document.body.dataset.captureFormat!=='android-samples-v3');
+    el.hidden=!androidPlotsVisible || !rows.length;
     if(el.hidden)return;
     var row=rows[rows.length-1],items=[];
     function item(key,label,value,unit,note,eventCount){items.push({key:key,label:label,
@@ -208,10 +211,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   var annotations = [];
   var annotationBusy = false;
 
-  function init() {
-    mountSelect(wzEl('cp-device'), '选择手机');
-    mountSelect(wzEl('tb-select'), '被测应用');
-    mountSelect(wzEl('wz-scene-select'), '采集对象');
+  function mountAndroidCharts() {
     [
   {
     "key": "fps",
@@ -240,20 +240,41 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   }
 ].forEach(function(spec) {
       window.PerfCharts.createMetricCard(document.querySelector('main'), {title:spec.title, help:spec.help, plotId:'chart-'+spec.key, statId:'stat-'+spec.key});
+      charts[spec.key] = window.PerfCharts.makeChart('chart-'+spec.key, 'live');
     });
-    charts.fps = window.PerfCharts.makeChart('chart-fps', 'live');
-    charts.frametime = window.PerfCharts.makeChart('chart-frametime', 'live');
-    charts.cpu = window.PerfCharts.makeChart('chart-cpu', 'live');
-    charts.mem = window.PerfCharts.makeChart('chart-mem', 'live');
-    charts.net = window.PerfCharts.makeChart('chart-net', 'live');
-    charts.temp = window.PerfCharts.makeChart('chart-temp', 'live');
     window.PerfCharts.enableLink('live');
     window.PerfCharts.enableClickPin('main');
+    window.PerfCharts.initSortable('main');
+  }
+
+  function updateAndroidCharts(visible) {
+    if (androidPlotsVisible === visible) return;
+    androidPlotsVisible = visible;
+    if (visible) {
+      render(); // /api/latest can arrive before the first status.
+    } else if (charts.fps) {
+      window.PerfCharts.clearPin();
+      window.PerfCharts.setPinData([]);
+      Object.keys(charts).forEach(function(key) {
+        var chart = charts[key];
+        var card = chart.getDom().parentElement;
+        chart.dispose();
+        card.remove();
+        charts[key] = null;
+      });
+      echarts.disconnect('live');
+      wzEl('android-live-summary').hidden = true;
+    }
+  }
+
+  function init() {
+    mountSelect(wzEl('cp-device'), '选择手机');
+    mountSelect(wzEl('tb-select'), '被测应用');
+    mountSelect(wzEl('wz-scene-select'), '采集对象');
     initAnnotations();
     initTarget();
     initWizard();   // v59：启动向导按钮绑定
     refreshStatus();
-    window.PerfCharts.initSortable('main');
     setInterval(function () { if (Date.now() - statusLastRequest >= statusPollDelay) refreshStatus(); }, 250);
     // 先拉一次已采集的数据做初始渲染，再开启 SSE 实时流
     poll().then(startStream);
@@ -273,8 +294,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   }
 
   function render() {
-    if (document.body.dataset.captureFormat && document.body.dataset.captureFormat !== 'android-samples-v3') return;
-    if (!rows.length) return;
+    if (!androidPlotsVisible || !rows.length) return;
+    if (!charts.fps) mountAndroidCharts();
     window.PerfCharts.renderAll(charts, rows);
     renderAndroidOverview();
     window.PerfCharts.updateStats(charts, rows);
@@ -333,7 +354,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         if (!res || !res.ok) { annotationMessage((res && res.error) || '保存失败', true); return; }
         annotations = Array.isArray(res.annotations) ? res.annotations : annotations.concat([res.annotation]);
         renderAnnotationState();
-        annotationMessage(res.annotation.text + ' 已开始 · 点击“＋ 分段”可继续切换');
+        annotationMessage('');
       }).catch(function () {
         annotationBusy = false;
         annotationMessage('打点失败：看板服务不可用', true);
@@ -351,7 +372,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         if (!res || !res.ok) { annotationMessage((res && res.error) || '改名失败', true); renderAnnotationState(); return; }
         annotations = Array.isArray(res.annotations) ? res.annotations : annotations;
         renderAnnotationState();
-        annotationMessage('已改名为 ' + res.annotation.text);
+        annotationMessage('');
       }).catch(function () { annotationMessage('改名失败：看板服务不可用', true); renderAnnotationState(); });
   }
 
@@ -873,11 +894,12 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var preparing = phase !== 'running' && !reviewing;
     document.body.classList.add('workspace-enabled');
     document.body.dataset.workspacePhase = phase;
-    wzEl('capture-result').hidden = !reviewing;
+    wzEl('capture-result').hidden = !reviewing || (phase === 'completed' && !s.completion_error && !s.platform_failure_reason);
+    wzEl('capture-new').hidden = phase !== 'completed';
     wzEl('capture-new').disabled = phase !== 'completed';
     wzEl('capture-result-title').textContent = phase === 'saving' ? '正在保存本次采集…' : '采集已停止';
     if (phase !== 'saving' && (s.platform_capture_route === 'finite_stream_probe' || s.platform_capture_route === 'ordinary_app_window' || s.platform_capture_route === 'ios_stream' || s.platform_capture_route === 'controlled_app_owned_n60' || s.platform_capture_route === 'app_recording' || s.platform_capture_route === 'ios_graphics' || s.platform_capture_route === 'ios_combined' || s.platform_capture_route === 'ios_network' || s.platform_capture_route === 'ios_continuous')) wzEl('capture-result-title').textContent = window.PerfProcessObservation.state(s);
-    wzEl('capture-result-message').textContent = phase === 'saving' ? '曲线保留在此，保存完成后可准备下一次采集。' : s.completion_error || (s.capture_format === 'perfcollect-platform-v1' ? '采集记录已保存，可打开历史报告，或准备下一次采集。' : '曲线已保留，可以继续查看，或准备下一次采集。');
+    wzEl('capture-result-message').textContent = phase === 'saving' ? '曲线保留在此，保存完成后可准备下一次采集。' : s.completion_error || s.platform_failure_reason || (s.capture_format === 'perfcollect-platform-v1' ? '采集记录已保存，可打开历史报告，或准备下一次采集。' : '曲线已保留，可以继续查看，或准备下一次采集。');
     document.querySelector('.workspace-history').href = reviewing && s.report_name ? '/report.html#name=' + encodeURIComponent(s.report_name) : '/report.html';
     wzEl('workspace-prelude').hidden = !preparing;
     var targetBox = wzEl('target-box');
@@ -1045,10 +1067,17 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if (statusPending) return;
     statusPending = true; statusLastRequest = Date.now();
     var request = ++statusRequest;
-    // The server snapshot already has a bounded, sparse display window. Fetch it
-    // intact so many FPS objects cannot crowd out CPU/memory/network metrics.
-    fetch('/api/status').then(function (r) { return r.json(); }).then(function (s) {
+    var previous = latestStatus;
+    var cursor = Array.isArray(previous.platform_series) ? previous.platform_series_cursor || '' : '';
+    fetch('/api/status?series_cursor=' + encodeURIComponent(cursor)).then(function (r) { return r.json(); }).then(function (s) {
       if (request !== statusRequest) return;
+      if (s.platform_series_cursor && !Array.isArray(s.platform_series)) {
+        if (s.platform_series_cursor !== cursor || s.report_name !== previous.report_name || s.platform !== previous.platform) {
+          delete previous.platform_series_cursor;
+          return; // A missing baseline must be fetched in full on the next poll.
+        }
+        s.platform_series = previous.platform_series;
+      }
       latestStatus=s;
       renderAndroidOverview();
       statusPollDelay = startPending || s.phase === 'starting' || s.phase === 'initializing' ? 250 : s.running && s.capture_format === 'perfcollect-platform-v1' ? 500 : 2000;
@@ -1058,9 +1087,6 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         (s.device_info && s.device_info.system_version || '未获取');
       var connection = s.connection || (s.device_info && s.device_info.connection) || {};
       window.PerfCharts.showConnection(document.getElementById('st-connection'),connection.label || connection.transport,s.device === '断连');
-      var networkNote = document.getElementById('st-network-note');
-      networkNote.textContent = connection.network_note || '';
-      networkNote.hidden = !connection.network_note;
       document.getElementById('st-pid').hidden=s.platform==='ios';
       document.getElementById('st-hardware').textContent=window.PerfCharts.deviceInfoLines(s.device_info).filter(function(row){return ['芯片','CPU核数','分辨率','运行内存'].includes(row.label);}).map(function(row){return row.label+' '+row.value;}).join(' · ');
       var networkStateRoot=document.getElementById('st-network-state');
@@ -1123,6 +1149,14 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       var batchVisible = displayFormat === 'perfcollect-platform-v1' && !!s.report_name;
       document.body.dataset.captureFormat = displayFormat || 'unsupported';
       wzEl('platform-live').hidden = !batchVisible;
+      if (!batchVisible && platformCardsVersion) {
+        var platformCards = wzEl('platform-live-cards');
+        window.PerfPlatformCards.dispose(platformCards);
+        platformCards.replaceChildren();
+        platformCardsVersion = '';
+      }
+      updateAndroidCharts(displayFormat === 'android-samples-v3' &&
+        wzEl('workspace-prelude').hidden && !document.querySelector('main').hidden);
       if (batchVisible) {
         renderPlatformLive(s);
         wzEl('platform-live-report').href = '/report.html#name=' + encodeURIComponent(s.report_name);

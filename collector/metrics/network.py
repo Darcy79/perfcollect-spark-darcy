@@ -26,6 +26,7 @@ class NetworkCollector:
         except Exception:
             return None
         rx = tx = 0
+        interfaces = 0
         for line in out.splitlines():
             if ":" not in line:
                 continue
@@ -35,11 +36,15 @@ class NetworkCollector:
             fields = rest.split()
             if len(fields) >= 9:
                 try:
-                    rx += int(fields[0])   # rx_bytes
-                    tx += int(fields[8])   # tx_bytes
+                    rx_bytes, tx_bytes = int(fields[0]), int(fields[8])
+                    if rx_bytes < 0 or tx_bytes < 0:
+                        return None
+                    rx += rx_bytes
+                    tx += tx_bytes
+                    interfaces += 1
                 except ValueError:
                     return None
-        return rx, tx
+        return (rx, tx) if interfaces else None
 
     def sample(self, ts):
         pid = self.pid_resolver.current_pid(ts)

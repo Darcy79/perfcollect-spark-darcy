@@ -61,6 +61,9 @@ class HarmonyAdapter:
         self.hooks = hooks
         self._recording_snapshot_lock = threading.Lock()
         self._recording_snapshot = None
+        self._wechat_submitter_lock = threading.Lock()
+        self._wechat_submitter = None
+        self._wechat_prepared = None
 
     @classmethod
     def bounded(cls, executable, *, output_budget_bytes=2 * 1024 * 1024):
@@ -335,6 +338,12 @@ class HarmonyAdapter:
         from .app_window import prepare_app_window
         return prepare_app_window(apps_response,session_id,connect_key,package,**kwargs)
 
+    @staticmethod
+    def app_recording_limits():
+        """Return the same internal budgets used by formal app recording."""
+        from .recording_lifecycle import APP_RECORDING_LIMITS
+        return asdict(APP_RECORDING_LIMITS)
+
     def plan_manual_recording(self, request, limits=None):
         from .recording_lifecycle import manual_recording_plan
         return manual_recording_plan(request,limits)
@@ -388,9 +397,50 @@ class HarmonyAdapter:
         from .app_help import AppHelpSession
         return AppHelpSession(self.client, connect_key)
 
-    def prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs):
+    def bind_wechat_render_submitter(self, connect_key, *, stop_event=None, trace_capture=None):
+        from .wechat_submitter import bind_wechat_render_submitter
+        with self._wechat_submitter_lock:
+            self._wechat_submitter = None
+            binding, reason = bind_wechat_render_submitter(
+                self, connect_key, stop_event=stop_event, trace_capture=trace_capture)
+            if binding is None:
+                return {'status': 'unverified', 'reason': reason}
+            self._wechat_submitter = binding
+        return {'status': 'verified', 'pid': binding.pid, 'scope': binding.scope, 'source': binding.source}
+
+    def _consume_wechat_preparation(self, preparation):
+        with self._wechat_submitter_lock:
+            pending = self._wechat_prepared
+            if pending is None or pending[0] is not preparation:
+                return None
+            self._wechat_prepared = None
+            return pending[1]
+
+    def prepare_app_recording(self, apps_response, session_id, connect_key, package, *,
+                              stop_event=None, **kwargs):
         from .app_recording import prepare_app_recording
-        return prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs)
+        from .wechat_submitter import WECHAT_PACKAGE, bind_wechat_render_submitter
+        if kwargs.get('wechat_game') is not True or package != WECHAT_PACKAGE or kwargs.get('selected_pid') is not None:
+            return prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs)
+        if stop_event is None:
+            with self._recording_snapshot_lock:
+                snapshot_receipt = self._recording_snapshot
+                if snapshot_receipt is not None and snapshot_receipt[0] is apps_response:
+                    stop_event = snapshot_receipt[2]
+        with self._wechat_submitter_lock:
+            binding, self._wechat_submitter = self._wechat_submitter, None
+            self._wechat_prepared = None
+            screening = {}
+            if binding is None or binding.key != connect_key or not binding.fresh():
+                binding, reason = bind_wechat_render_submitter(self, connect_key, stop_event=stop_event,
+                    prepared_apps=apps_response, screen_diagnostic=screening)
+                if reason is not None and not screening:
+                    screening.update(candidate_count=0, elapsed_ms=0, reason=reason)
+            result = prepare_app_recording(self, apps_response, session_id, connect_key, package,
+                                           _binding=binding, _screening=screening or None, **kwargs)
+            if binding is not None and result.get('recording_process_locked'):
+                self._wechat_prepared = (result, binding)
+            return result
 
     def collect_app_recording(self, preparation, emit, stop_event=None, **kwargs):
         from .app_recording import collect_app_recording

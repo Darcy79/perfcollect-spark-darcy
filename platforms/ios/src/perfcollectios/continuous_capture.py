@@ -4,7 +4,7 @@ from collections import deque
 import time
 import types
 import importlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import activity_frame_probe as probe
@@ -74,6 +74,12 @@ class _CompactFreshnessWatch:
         if self.ack_wait_since is not None and now - self.ack_wait_since >= self.ack_limit_ns + self.grace_ns:
             return 'ack_stall'
         return None
+
+
+@dataclass(frozen=True)
+class _SourceTasks:
+    receive: asyncio.Task
+    derive: asyncio.Task
 
 
 async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,stop_event=None,
@@ -148,7 +154,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     startup_timing['archive_ready_host_perf_ns']=time.perf_counter_ns()
     loop=asyncio.get_running_loop();source_ready={s:asyncio.Event() for s in SOURCES};projection_ready=asyncio.Event()
     archive.budget.wall_timings=meter.wall;archive.budget.cpu_timings=meter.thread_cpu
-    binding=Binding(target);delivery=DeliveryArchive(archive,emit);projectors={};owners={};adapters={};tasks=[]
+    binding=Binding(target);delivery=DeliveryArchive(archive,emit);projectors={};owners={};adapters={}
+    source_tasks={}
     formal_compact=manual and lean and policy.get('stop_policy')=='manual' and delivery.reference_delivery
     compact_watch=_CompactFreshnessWatch(policy['freshness']) if formal_compact else None
     statuses={s:{'required':policy['sources'][s]['required'] and not (coreprofile_enabled and s=='app_frames'),
@@ -519,6 +526,12 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             'segment_id':state.segment,'segment_messages':state.message_count,
             'recent_slow_spans':meter.wall.snapshot()['recent_slow_spans']}
 
+    def start_source_tasks(source, adapter, projector):
+        source_tasks[source] = _SourceTasks(
+            receive=asyncio.create_task(receiver(source, adapter)),
+            derive=asyncio.create_task(derive(source, projector)),
+        )
+
     async def start_coreprofile():
         from .coreprofile_graphics import CoreProfileSource
         source='app_frames'
@@ -551,7 +564,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         statuses[source]['status']='running'
         receipt['coreprofile_graphics']['status']='running'
         startup_timing['source_ready_host_perf_ns'][source]=time.perf_counter_ns()
-        tasks.extend([asyncio.create_task(receiver(source,adapter)),asyncio.create_task(derive(source,projector))])
+        start_source_tasks(source, adapter, projector)
 
     async def start_source(source):
         if lean and first_error is not None:raise RuntimeError(first_error['reason'])
@@ -620,7 +633,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         projectors[source]=projector
         if delayed_activity:await start_adapter()
         startup_timing['source_ready_host_perf_ns'][source]=time.perf_counter_ns()
-        tasks.extend([asyncio.create_task(receiver(source,adapter)),asyncio.create_task(derive(source,projector))])
+        start_source_tasks(source, adapter, projector)
 
     delivery_task=watch_task=validation_task=temperature_task=None
     manual_ready=None
@@ -702,7 +715,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         stop.set()
         if network_confirmation is not None:
             network_confirmation.request_stop()
-        receivers=tasks[::2];derivers=tasks[1::2]
+        receivers=[group.receive for group in source_tasks.values()]
+        derivers=[group.derive for group in source_tasks.values()]
         try:
             async with asyncio.timeout(policy['stop_grace_s']):await asyncio.gather(*receivers,return_exceptions=True)
         except Exception as exc:fail(exc,'stop_grace')
@@ -717,9 +731,11 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             try:
                 async with asyncio.timeout_at(derive_deadline):await delivery_task
             except Exception as exc:fail(exc,'delivery_grace')
-        for task in [*tasks,delivery_task,watch_task,validation_task]:
+        cleanup_tasks=[task for group in source_tasks.values() for task in (group.receive, group.derive)]
+        cleanup_tasks.extend((delivery_task,watch_task,validation_task))
+        for task in cleanup_tasks:
             if task is not None and not task.done():task.cancel()
-        await asyncio.gather(*(t for t in [*tasks,delivery_task,watch_task,validation_task] if t is not None),return_exceptions=True)
+        await asyncio.gather(*(t for t in cleanup_tasks if t is not None),return_exceptions=True)
         unsettled=any(worker.unsettled for worker in workers.values())
         for source,adapter in reversed(list(adapters.items())):
             if source not in owners:

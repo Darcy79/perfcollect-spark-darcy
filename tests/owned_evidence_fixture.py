@@ -6,20 +6,24 @@ from pathlib import Path
 from platform_capture import read_events, FORMAT
 
 
-def write_owned_report(root):
+def write_owned_report(root, segment_count=1):
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
     folder=root/'owned-raw';folder.mkdir()
     raw=b'synthetic raw stdout\n'
-    segment={'segment_id':0,'offset':0,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),
-             'stream':'stdout','received_host_monotonic_ns':100}
-    manifest={'format':'harmony-raw-spool-v1','physical_raw_bytes':len(raw),'indexed_raw_bytes':len(raw),
+    digest=hashlib.sha256(raw).hexdigest()
+    with (folder/'segments.jsonl').open('w',encoding='utf-8') as index:
+        for i in range(segment_count):
+            segment={'segment_id':i,'offset':i*len(raw),'bytes':len(raw),'sha256':digest,
+                     'stream':'stdout','received_host_monotonic_ns':100+i}
+            index.write(json.dumps(segment)+'\n')
+    size=len(raw)*segment_count
+    manifest={'format':'harmony-raw-spool-v1','physical_raw_bytes':size,'indexed_raw_bytes':size,
               'outcome':{'raw_complete':True}}
-    (folder/'raw.bin').write_bytes(raw)
-    (folder/'segments.jsonl').write_text(json.dumps(segment)+'\n',encoding='utf-8')
+    (folder/'raw.bin').write_bytes(raw*segment_count)
     (folder/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
     archive={'format':'harmony-owned-spool-archive-v1','directory':'owned-raw','session_id':'owned-test',
              'source_directory':'Z:/unavailable/original/location','raw_complete':True,
-             'physical_raw_bytes':len(raw),'indexed_raw_bytes':len(raw),'files':[]}
+             'physical_raw_bytes':size,'indexed_raw_bytes':size,'files':[]}
     for name in ('raw.bin','segments.jsonl','manifest.json'):
         data=(folder/name).read_bytes()
         archive['files'].append({'file':'owned-raw/'+name,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()})

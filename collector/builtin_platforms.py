@@ -41,6 +41,9 @@ def default_harmony_backend():
     return HarmonyBackend(capture_profile=profile)
 
 def default_ios_backend():
+    runtime_error = os.environ.get('PERFCOLLECT_DESKTOP_IOS_ERROR')
+    if runtime_error:
+        raise RuntimeError(runtime_error)
     from ios_continuous_backend import IOSContinuousBackend
     return IOSContinuousBackend(production=True)
 

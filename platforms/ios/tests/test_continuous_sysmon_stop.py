@@ -2,13 +2,15 @@
 from private_replay_refs import load_recording
 import asyncio
 import base64
-import contextlib
+from functools import partial
 import importlib.util
 import json
 import logging
 import shutil
+import sys
 from pathlib import Path
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -25,15 +27,26 @@ from long_activity_fixture import configuration
 ROOT=Path(__file__).resolve().parents[1];HERE=ROOT/'docs-local/ios-sysmon-stop-fence-20261106'
 FIXTURE=load_recording(ROOT/'fixtures/sysmon-stop-tail-20261106.json');PID=FIXTURE['selected_pid']
 
+REPLAY_DEADLINE_S=45
+STOP_GRACE_S=10
+PREFIX_SOURCES={'sysmon','app_frames','graphics','network'}
+
+
 def load_old(name):
     path=HERE/'baseline'/(name+'.py');spec=importlib.util.spec_from_file_location('perfcollectios._old_stop_'+name,path)
     module=importlib.util.module_from_spec(spec)
-    import sys
     sys.modules[spec.name]=module;spec.loader.exec_module(module);return module
 
 
 class SysmonStopTests(unittest.TestCase):
     def scenario(self,mode,*,save_evidence=False):
+        directory_owner=tempfile.TemporaryDirectory(prefix='sysmon-stop-replay-')
+        # Let unittest report a cleanup failure separately from the replay or
+        # assertion that caused it, after the event loop and fake DVT exit.
+        self.addCleanup(directory_owner.cleanup)
+        workers=[];files=[]
+        self.addCleanup(self.close_replay_resources,workers,files)
+
         async def run():
             from bpylist2 import archiver
             from pymobiledevice3.dtx.message import DTXMessage,DTXMessageType
@@ -42,6 +55,9 @@ class SysmonStopTests(unittest.TestCase):
             tail=[(item['type'],archiver.archive(item['payload']) if item['type']=='data' else item['payload']) for item in FIXTURE['events']]
             order=[];warnings=[];cancelled=asyncio.Event();tail_sent=asyncio.Event()
             code_used=None
+            loop=asyncio.get_running_loop();stop=asyncio.Event();prefix=set();input_finished=set()
+            sysmon_cancel_requested=asyncio.Event();activity_fenced=asyncio.Event()
+            append_injected=threading.Event()
             class Log(logging.Handler):
                 def emit(self,record):
                     if 'No channel registered' in record.msg:
@@ -51,6 +67,9 @@ class SysmonStopTests(unittest.TestCase):
             class Dvt(MultiDvt):
                 def __init__(self):
                     super().__init__(count=3,interval=.15)
+                    # This replay stresses Sysmon close, not an unrelated
+                    # Activity burst of 60,000 padding opcodes per sample.
+                    self.data.packet=partial(self.data.packet,padding_noops=0)
                     for row in [*self.data.rows,self.data.metadata]:
                         proc=row['values'][row['columns'].index('process')];proc[0]=PID.to_bytes(len(proc[0]),'little')
                 def framed(self,code,payload,data=False):
@@ -72,9 +91,18 @@ class SysmonStopTests(unittest.TestCase):
                 async def memory_on(self,code):
                     nonlocal code_used
                     code_used=code;self.framed(code,{'k':0});self.framed(code,initial,True)
+                async def frames_on(self,code):
+                    await super().frames_on(code)
+                    input_finished.add('app_frames')
+                    stop_when_ready()
+
+                async def graphics_on(self,code):
+                    await super().graphics_on(code)
+                    input_finished.add('graphics')
+                    stop_when_ready()
+
                 async def tail(self,wait_cancel=False):
                     if wait_cancel:await cancelled.wait()
-                    await asyncio.sleep(.025)
                     for kind,payload in tail:
                         order.append('tail_DATA' if kind=='data' else 'tail_control_'+str(payload['k']))
                         self.framed(code_used,payload,kind=='data')
@@ -93,9 +121,11 @@ class SysmonStopTests(unittest.TestCase):
                     if method=='stopSamplingForPIDs:':
                         self.counter+=1;identifier=self.counter
                         self.dtx._pending_replies[identifier]=asyncio.get_running_loop().create_future()
-                        # Keep the shared DVT alive long enough to observe late
-                        # Sysmon delivery, as the actual multi-source close did.
-                        async def reply():await asyncio.sleep(.18);self.rpc_reply(identifier)
+                        # Put this reply behind the Sysmon tail in the same DTX
+                        # FIFO, so network teardown cannot overtake that input.
+                        async def reply():
+                            await tail_sent.wait()
+                            self.rpc_reply(identifier)
                         self.jobs.append(asyncio.create_task(reply()));return identifier
                     if method=='stop' and is_sysmon:
                         self.counter+=1;identifier=self.counter
@@ -108,6 +138,8 @@ class SysmonStopTests(unittest.TestCase):
                         elif mode=='tail_after_both_replies':
                             self.rpc_reply(identifier);order.append('source_stop_reply')
                             self.jobs.append(asyncio.create_task(self.tail(True)))
+                        elif mode=='foreign_cancel_ack':
+                            self.rpc_reply(identifier);order.append('source_stop_reply')
                         elif mode=='tail_after_source_reply':
                             self.rpc_reply(identifier);order.append('source_stop_reply')
                             self.jobs.append(asyncio.create_task(self.tail()))
@@ -119,52 +151,177 @@ class SysmonStopTests(unittest.TestCase):
                     if method=='_channelCanceled:' and int(args[0])==code_used:
                         self.counter+=1;identifier=self.counter
                         self.dtx._pending_replies[identifier]=asyncio.get_running_loop().create_future()
-                        order.append('cancel_request')
+                        order.append('cancel_request');sysmon_cancel_requested.set()
+                        if mode=='cancel_future_replaced':
+                            async def replace_future():
+                                self.dtx._pending_replies[identifier]=loop.create_future()
+                                order.append('cancel_future_replaced')
+                                self.rpc_reply(identifier);order.append('cancel_reply')
+                            await asyncio.create_task(replace_future())
+                            return identifier
                         async def cancel_reply():
+                            if mode=='foreign_cancel_ack':
+                                await activity_fenced.wait()
+                                await self.tail()
                             if mode=='tail_after_source_reply':await tail_sent.wait()
-                            self.rpc_reply(identifier);order.append('cancel_reply');cancelled.set()
+                            self.rpc_reply(identifier);order.append('cancel_reply')
                         self.jobs.append(asyncio.create_task(cancel_reply()));return identifier
+                    if method=='_channelCanceled:' and mode=='foreign_cancel_ack':
+                        channel=self.dtx._channels.get(int(args[0]))
+                        if channel is not None and channel.identifier.endswith('activitytracetap'):
+                            self.counter+=1;identifier=self.counter
+                            self.dtx._pending_replies[identifier]=loop.create_future()
+                            async def activity_reply():
+                                await sysmon_cancel_requested.wait()
+                                self.rpc_reply(identifier)
+                            self.jobs.append(asyncio.create_task(activity_reply()))
+                            return identifier
                     return await super().dispatch(channel_code,method,args,expects_reply)
             fn=capture.run_continuous_metrics_owned
+            tap_source=capture.TapSource
             if mode=='before':
                 old_probe=load_old('activity_frame_probe');old_sources=load_old('continuous_sources');old_capture=load_old('continuous_capture')
                 old_sources.probe=old_probe;old_capture.TapSource=old_sources.TapSource;fn=old_capture.run_continuous_metrics_owned
+                tap_source=old_sources.TapSource
+            start_original=tap_source.start
+
+            async def start_and_observe_close(adapter):
+                await start_original(adapter)
+                session=adapter.session
+                trace_original=session.trace_stop
+                if adapter.source=='sysmon' and mode=='tail_after_both_replies':
+                    drain_held=True
+                    pending_original=session.has_stop_tail_pending
+                    session.has_stop_tail_pending=lambda: drain_held or pending_original()
+
+                    async def release_drain():
+                        nonlocal drain_held
+                        await asyncio.sleep(.45)
+                        order.append('release_local_drain')
+                        drain_held=False
+
+                def trace_stop(phase, **evidence):
+                    trace_original(phase, **evidence)
+                    if adapter.source=='app_frames' and phase=='cancel_reply_fenced':
+                        if mode=='foreign_cancel_ack':
+                            order.append('activity_cancel_fenced')
+                            activity_fenced.set()
+                        return
+                    if adapter.source!='sysmon':
+                        return
+                    if phase=='cancel_reply_fenced':
+                        order.append('sysmon_cancel_fenced')
+                    if phase=='cancel_reply_returned' and mode=='tail_after_both_replies':
+                        self.assertFalse(session.service._channel._closed)
+                        order.append('sysmon_ack_while_open')
+                        dvt.jobs.append(asyncio.create_task(release_drain()))
+                        cancelled.set()
+                    if phase=='owned_channel_closed':
+                        self.assertTrue(session.service._channel._closed)
+                        order.append('local_cancelled')
+                        if mode=='before':
+                            cancelled.set()
+
+                session.trace_stop=trace_stop
+
             original=ConfirmedFile.append
+            file_init=ConfirmedFile.__init__
+            worker_init=capture.StageWorker.__init__
+
+            def track_file(file,*args,**kwargs):
+                file_init(file,*args,**kwargs)
+                files.append(file)
+
+            def track_worker(worker,*args,**kwargs):
+                worker_init(worker,*args,**kwargs)
+                workers.append(worker)
+
             def append(file,raw,**kwargs):
                 if file.path.name=='native-packets.jsonl' and file.path.parent.parent.name=='sysmon' and file.length>1000:
+                    if mode in ('slow_raw_commit','raw_write_failure'):
+                        append_injected.set()
                     if mode=='slow_raw_commit':time.sleep(.08)
                     if mode=='raw_write_failure':raise OSError('injected tail archive failure')
                 return original(file,raw,**kwargs)
-            HERE.mkdir(exist_ok=True)
-            # An explicit unsettled-worker failure must be reaped by its
-            # process; keep its workspace diagnostics instead of deleting
-            # files still owned by the worker during TemporaryDirectory exit.
-            directory_owner=(contextlib.nullcontext(tempfile.mkdtemp(prefix='failed-owned-worker-',dir=HERE))
-                if mode=='raw_write_failure' else tempfile.TemporaryDirectory())
-            with guarded_sdk() as (_,budget),directory_owner as directory,patch.object(ConfirmedFile,'append',append):
-                dvt=Dvt();logger=dvt.dtx.logger;handler=Log();logger.addHandler(handler);previous=logger.propagate;logger.propagate=False
-                params=request();params['continuous']['duration_s']=1;params['continuous']['stop_grace_s']=1
+            with (guarded_sdk() as (_,budget), patch.object(ConfirmedFile,'append',append),
+                  patch.object(ConfirmedFile,'__init__',track_file),
+                  patch.object(capture.StageWorker,'__init__',track_worker),
+                  patch.object(tap_source,'start',start_and_observe_close)):
+                dvt=Dvt();logger=dvt.dtx.logger;handler=Log();logger.addHandler(handler)
+                original_pending=dvt.dtx._pending_replies
+                previous=logger.propagate;previous_level=logger.level
+                logger.propagate=False;logger.setLevel(logging.WARNING)
+                params=request();params['continuous']['duration_s']=20
+                params['continuous']['stop_grace_s']=STOP_GRACE_S
                 params['continuous']['storage']['segment_max_messages']=64
-                config={**configuration(Path(directory)/'capture'),**params,'pid':PID};points=[]
+                config={**configuration(Path(directory_owner.name)/'capture'),**params,'pid':PID};points=[]
                 async def validate():return {'pid':PID,'instance_key':'fixture-instance'}
+
+                def stop_when_ready():
+                    if prefix==PREFIX_SOURCES and input_finished=={'app_frames','graphics'}:
+                        stop.set()
+
+                def acknowledge_prefix(source):
+                    prefix.add(source)
+                    stop_when_ready()
+
+                def emit(point):
+                    points.append(point)
+                    loop.call_soon_threadsafe(acknowledge_prefix,point['source'])
+                    return True
+
                 try:
-                    result=await fn(dvt,types.SimpleNamespace(budget=budget),config,emit=lambda p:points.append(p) or True,validate_target=validate)
+                    async with asyncio.timeout(REPLAY_DEADLINE_S):
+                        result=await fn(dvt,types.SimpleNamespace(budget=budget),config,
+                                        emit=emit,validate_target=validate,stop_event=stop)
+                    self.assertIs(dvt.dtx._pending_replies,original_pending)
+                    self.assertEqual(prefix,PREFIX_SOURCES,result['error'])
+                    self.assertTrue(stop.is_set(),result)
+                    self.assertTrue(tail_sent.is_set(),result['error'])
+                    if mode in ('slow_raw_commit','raw_write_failure'):
+                        self.assertTrue(append_injected.is_set(),result['error'])
                     native=[]
                     for path in sorted((Path(config['output'])/'segments/sysmon').glob('*/native-packets.jsonl')):
                         with path.open('rb') as stream:native.extend(json.loads(line) for line in stream)
                     verified=verify_archive(config['output'],expect_complete=result['status'] in ('completed','stopped','degraded'))
+                    self.assertEqual(verified['ACKs'],len(points),result['error'])
+                    self.assertEqual(result['delivery']['locally_confirmed_ACKs'],len(points),result['error'])
                     report={'device_operations':False,'mode':mode,'result':result,'points':points,
                         'sysmon_packets':native,'wire_order':order,'SDK_warnings':warnings,'sysmon_channel':code_used,'physical':verified}
-                    HERE.mkdir(exist_ok=True);(HERE/(mode+'.json')).write_text(json.dumps(report,indent=2),encoding='utf-8')
                     if save_evidence:
                         destination=HERE/'evidence'/mode;destination.parent.mkdir(exist_ok=True)
                         shutil.copytree(config['output'],destination)
+                        with (destination/'replay-report.json').open('x',encoding='utf-8') as out:
+                            json.dump(report,out,indent=2)
                     return report
-                finally:await dvt.close();logger.removeHandler(handler);logger.propagate=previous
+                finally:
+                    replay_error=sys.exception()
+                    try:
+                        async with asyncio.timeout(3):
+                            await dvt.close()
+                    except Exception as cleanup_error:
+                        if replay_error is None:
+                            raise
+                        replay_error.add_note(f'Fixture DVT close also failed: {cleanup_error!r}')
+                    finally:
+                        logger.removeHandler(handler);logger.propagate=previous;logger.setLevel(previous_level)
         return asyncio.run(run())
 
+    def close_replay_resources(self,workers,files):
+        # Production can delegate unsettled I/O to process reaping. The
+        # in-process replay joins its workers before closing owned files.
+        deadline=time.monotonic()+5
+        for worker in workers:
+            worker.close()
+            for thread in worker.executor._threads:
+                thread.join(max(0,deadline-time.monotonic()))
+                self.assertFalse(thread.is_alive(),f'Replay worker {worker.name} did not exit')
+        for file in files:
+            file.close()
+
     def good(self,report):
-        result=report['result'];self.assertEqual(result['status'],'completed',result['error'])
+        result=report['result'];self.assertEqual(result['status'],'stopped',result['error'])
+        self.assertEqual(result['stop_reason'],'user_requested')
         self.assertEqual(result['tail_integrity']['status'],'confirmed_drained')
         self.assertFalse([event for event in report['SDK_warnings'] if event.get('dropped')])
         self.assertFalse([event for event in report['SDK_warnings'] if event.get('channel')==report['sysmon_channel']])
@@ -186,24 +343,75 @@ class SysmonStopTests(unittest.TestCase):
         report=self.scenario('before')
         self.assertEqual(report['result']['status'],'failed')
         self.assertEqual(report['result']['error']['code'],'source_post_cancel_message')
-        self.assertTrue(report['SDK_warnings']);self.assertLess(report['wire_order'].index('cancel_reply'),report['wire_order'].index('tail_DATA'))
+        self.assertEqual(report['result']['error']['stage'],'sysmon.source')
+        self.assertTrue(report['SDK_warnings'])
+        order=report['wire_order']
+        self.assertLess(order.index('cancel_reply'),order.index('local_cancelled'))
+        self.assertLess(order.index('local_cancelled'),order.index('tail_DATA'))
 
-    def test_source_stop_reply_fences_real_full_process_tail_and_controls(self):self.good(self.scenario('normal'))
-    def test_data_after_source_reply_before_cancel_reply_is_still_archived(self):self.good(self.scenario('tail_after_source_reply'))
+    def test_source_stop_reply_fences_real_full_process_tail_and_controls(self):
+        report=self.scenario('normal')
+        self.good(report)
+        order=report['wire_order']
+        self.assertLess(order.index('tail_DATA'),order.index('source_stop_reply'))
+        self.assertLess(order.index('cancel_reply'),order.index('sysmon_cancel_fenced'))
+
+    def test_data_after_source_reply_before_cancel_reply_is_still_archived(self):
+        report=self.scenario('tail_after_source_reply')
+        self.good(report)
+        order=report['wire_order']
+        self.assertLess(order.index('source_stop_reply'),order.index('tail_DATA'))
+        self.assertLess(order.index('tail_control_5'),order.index('cancel_reply'))
+    def test_other_cancel_reply_cannot_fence_sysmon_while_both_closes_are_pending(self):
+        report=self.scenario('foreign_cancel_ack')
+        self.good(report)
+        order=report['wire_order']
+        self.assertLess(order.index('cancel_request'),order.index('activity_cancel_fenced'))
+        self.assertLess(order.index('activity_cancel_fenced'),order.index('tail_DATA'))
+        self.assertLess(order.index('tail_DATA'),order.index('sysmon_cancel_fenced'))
+
     def test_disk_commit_in_progress_during_close_keeps_owned_read_and_ACKs(self):self.good(self.scenario('slow_raw_commit'))
 
     def test_missing_source_reply_is_bounded_failure_with_prefix(self):
         report=self.scenario('missing_source_reply');self.assertEqual(report['result']['status'],'failed')
         self.assertEqual(report['result']['sources']['sysmon']['tail_integrity']['status'],'unknown')
+        self.assertEqual(report['result']['error']['type'],'TimeoutError')
+        self.assertIn(report['result']['error']['stage'],('sysmon.close','stop_grace'))
+        self.assertIn('source_stop_request_reply_True',report['wire_order'])
+        self.assertNotIn('source_stop_reply',report['wire_order'])
         self.assertNotIn('cancel_request',report['wire_order']);self.assertTrue(report['points'])
 
     def test_late_data_after_both_replies_is_not_certified_complete(self):
-        report=self.scenario('tail_after_both_replies');self.assertEqual(report['result']['status'],'failed')
-        self.assertEqual(report['result']['error']['code'],'source_post_cancel_message')
-        self.assertEqual(report['result']['sources']['sysmon']['tail_integrity']['status'],'unknown')
+        report=self.scenario('tail_after_both_replies')
+        result=report['result'];self.assertEqual(result['status'],'failed',result['error'])
+        error=result['error']
+        self.assertEqual((error['stage'],error['code']),('sysmon.source','source_post_cancel_message'))
+        self.assertIs(error['owned_queue_snapshot']['channel_closed'],False)
+        order=report['wire_order']
+        self.assertLess(order.index('sysmon_cancel_fenced'),order.index('tail_DATA'))
+        self.assertLess(order.index('tail_control_5'),order.index('release_local_drain'))
+        self.assertLess(order.index('release_local_drain'),order.index('local_cancelled'))
+        self.assertEqual(result['sources']['sysmon']['tail_integrity']['status'],'unknown')
+        self.assertEqual(result['sources']['sysmon']['source_observations'],1)
+        self.assertEqual([packet['kind'] for packet in report['sysmon_packets']],['plist','data'])
+        self.assertFalse([event for event in result['wire_budget']['events'] if event['kind']=='reader_exception'])
+
+    def test_cancel_rpc_return_without_the_original_future_cannot_certify_drain(self):
+        report=self.scenario('cancel_future_replaced')
+        result=report['result'];self.assertEqual(result['status'],'failed',result['error'])
+        error=result['error']
+        self.assertEqual((error['stage'],error['code']),('sysmon.source','source_cancel_reply_unconfirmed'))
+        self.assertEqual(result['sources']['sysmon']['tail_integrity']['status'],'unknown')
+        order=report['wire_order']
+        self.assertLess(order.index('cancel_future_replaced'),order.index('cancel_reply'))
+        self.assertNotIn('sysmon_cancel_fenced',order)
+        self.assertTrue(report['points'])
 
     def test_tail_write_failure_preserves_confirmed_points_and_fails(self):
         report=self.scenario('raw_write_failure');self.assertEqual(report['result']['status'],'failed')
+        error=report['result']['error']
+        self.assertEqual((error['stage'],error['type'],error['reason']),
+                         ('sysmon.receive','OSError','injected tail archive failure'))
         self.assertTrue(report['points']);self.assertEqual(report['result']['sources']['sysmon']['tail_integrity']['status'],'unknown')
 
 

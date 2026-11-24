@@ -8,6 +8,20 @@ def sample(t,value,unit='widgets'):
     return {'source_timestamp':{'value':t,'unit':'ms'},'metrics':{'custom':{'value':value,'unit':unit}}}
 
 class LiveProjectionTests(unittest.TestCase):
+    def test_render_attribution_can_expire_while_the_recorded_process_is_stable(self):
+        def observation(t, instance, scope):
+            row = sample(t, 10)
+            row['target'] = {'recording_process_instance': instance}
+            row['metrics']['custom']['scope'] = scope
+            return row
+        live = LiveBatchProjection()
+        live.accept([observation(1, 'first', 'wechat_render_subprocess')], 0)
+        state = live.accept([observation(2, 'first', 'wechat_process_unattributed')], 1)
+        self.assertEqual(state['platform_changed_metrics'], [])
+        self.assertTrue(state['platform_latest']['custom']['attribution_varied'])
+        state = live.accept([observation(3, 'second', 'wechat_process_unattributed')], 2)
+        self.assertEqual(state['platform_changed_metrics'], ['custom'])
+
     def test_session_totals_survive_eviction_and_preserve_missing_weights(self):
         live = LiveBatchProjection(1)
         def weighted(t, v, weight):
