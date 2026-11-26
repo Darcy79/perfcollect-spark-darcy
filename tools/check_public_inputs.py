@@ -60,13 +60,18 @@ def _is_public_device_catalog(raw, hit_terms):
     return len(set(APPLE_MODEL_IN_TEXT.findall(raw))) >= CATALOG_MIN_MODELS
 
 
-def git_inputs(staged):
-    args = ["git","ls-files","--cached"] if staged else ["git","ls-files","-co","--exclude-standard"]
-    paths = subprocess.check_output(args + ["-z"], cwd=ROOT).split(b"\0")
-    for entry in filter(None, paths):
+def git_inputs(staged, changed_only=False):
+    if changed_only:
+        # 日常提交只看这次改动；发版前用 --staged-all 复检整棵树。
+        listed = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+                                         cwd=ROOT).split(b"\0")
+    else:
+        args = ["git", "ls-files", "--cached"] if staged else ["git", "ls-files", "-co", "--exclude-standard"]
+        listed = subprocess.check_output(args + ["-z"], cwd=ROOT).split(b"\0")
+    for entry in filter(None, listed):
         name = entry.decode()
         if staged:
-            yield name, subprocess.check_output(["git","show",":"+name],cwd=ROOT)
+            yield name, subprocess.check_output(["git", "show", ":" + name], cwd=ROOT)
         elif (ROOT / name).is_file():
             yield name, (ROOT / name).read_bytes()
 
@@ -74,8 +79,11 @@ def git_inputs(staged):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--staged",action="store_true",help="read the index rather than the worktree")
-    group.add_argument("--zip",type=Path)
+    group.add_argument("--staged", action="store_true",
+                       help="check only the files staged in this commit (fast, for daily pushes)")
+    group.add_argument("--staged-all", action="store_true",
+                       help="check every tracked file in the index (slow, before a release)")
+    group.add_argument("--zip", type=Path)
     args = parser.parse_args()
     rules = ROOT / "docs-local/privacy-review/private-terms.json"
     terms = [s.casefold().replace(chr(92), "/") for s in json.loads(rules.read_text(encoding="utf-8"))] if rules.is_file() else []
@@ -99,7 +107,11 @@ def main():
                 print("[BLOCK] Unexpected distribution layout")
                 return 1
             return verify((name.partition("/")[2], archive.read(name)) for name in entries)
-    return verify(git_inputs(args.staged))
+    if args.staged_all:
+        return verify(git_inputs(True, changed_only=False))
+    if args.staged:
+        return verify(git_inputs(True, changed_only=True))
+    return verify(git_inputs(False))
 
 if __name__ == "__main__":
     sys.exit(main())
