@@ -9,7 +9,7 @@ import uuid
 from capture_output_scope import CaptureOutputScope
 from capture_outcome import CaptureOutcome
 from platform_capture import BatchReceiver
-from platform_live import LiveBatchProjection, device_cpu_observation
+from platform_live import LiveBatchProjection, device_cpu_observation, harmony_cpu_device
 from platform_capture_policy import ApplicationCapturePolicy
 from platform_targets import PlatformProcessTargets, PROCESS_SELECTION
 from metric_registry import event_samples
@@ -197,6 +197,11 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                     latest = event["payload"]["samples"][-1]
                     if platform == "ios":
                         web.set_status(device_info=device_cpu_observation(web.status.get("device_info"), event["payload"]["samples"]))
+                    elif platform == 'harmonyos':
+                        device = web.status.get('device_info')
+                        enriched = harmony_cpu_device(device, event['payload']['samples'])
+                        if enriched is not device:
+                            web.set_status(device_info=enriched)
                     web.set_status(platform_samples=receiver.count,
                                    **live.accept(event["payload"]["samples"], time.time(),
                                                  received_monotonic_ns=received_ns,

@@ -414,10 +414,15 @@ class HarmonyAdapter:
             return pending[1]
 
     def prepare_app_recording(self, apps_response, session_id, connect_key, package, *,
-                              stop_event=None, **kwargs):
+                              stop_event=None, selected_start_ticks=None, **kwargs):
         from .app_recording import prepare_app_recording
-        from .wechat_submitter import WECHAT_PACKAGE, bind_wechat_render_submitter
-        if kwargs.get('wechat_game') is not True or package != WECHAT_PACKAGE or kwargs.get('selected_pid') is not None:
+        from .wechat_submitter import (WECHAT_PACKAGE, bind_wechat_render_submitter, manual_runtime_binding,
+                                       runtime_candidates)
+        manual_runtime = selected_start_ticks is not None
+        selected_pid = kwargs.get('selected_pid')
+        if kwargs.get('wechat_game') is not True or package != WECHAT_PACKAGE or (selected_pid is not None and not manual_runtime):
+            if manual_runtime:
+                raise ValueError('selected_start_ticks requires WeChat runtime candidate selection')
             return prepare_app_recording(self, apps_response, session_id, connect_key, package, **kwargs)
         if stop_event is None:
             with self._recording_snapshot_lock:
@@ -425,16 +430,24 @@ class HarmonyAdapter:
                 if snapshot_receipt is not None and snapshot_receipt[0] is apps_response:
                     stop_event = snapshot_receipt[2]
         with self._wechat_submitter_lock:
+            runtime_evidence = {}
             binding, self._wechat_submitter = self._wechat_submitter, None
             self._wechat_prepared = None
             screening = {}
-            if binding is None or binding.key != connect_key or not binding.fresh():
+            candidates = None
+            if manual_runtime:
+                binding = manual_runtime_binding(self.client, connect_key, apps_response, selected_pid,
+                                                 selected_start_ticks, stop_event)
+            elif binding is None or binding.key != connect_key or not binding.fresh():
                 binding, reason = bind_wechat_render_submitter(self, connect_key, stop_event=stop_event,
-                    prepared_apps=apps_response, screen_diagnostic=screening)
+                    prepared_apps=apps_response, screen_diagnostic=screening, runtime_evidence=runtime_evidence)
                 if reason is not None and not screening:
                     screening.update(candidate_count=0, elapsed_ms=0, reason=reason)
+            if not manual_runtime and (binding is None or not binding.verified or binding.name == WECHAT_PACKAGE):
+                candidates = runtime_candidates(self.client, connect_key, apps_response, runtime_evidence, stop_event)
             result = prepare_app_recording(self, apps_response, session_id, connect_key, package,
-                                           _binding=binding, _screening=screening or None, **kwargs)
+                                           _binding=binding, _screening=screening or None,
+                                           _runtime_candidates=candidates or None, **kwargs)
             if binding is not None and result.get('recording_process_locked'):
                 self._wechat_prepared = (result, binding)
             return result

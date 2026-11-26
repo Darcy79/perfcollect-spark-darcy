@@ -782,12 +782,8 @@ class HdcClient:
         return client._inspection(lambda: client.shell(connect_key, command, timeout_s=timeout_s))
 
     def wechat_cpu_screen(self, connect_key, pids, *, stop_event):
-        if (not 1 <= len(pids) <= 8 or any(type(pid) is not int or not 0 < pid <= 2**31 - 1 for pid in pids)
-                or len(set(pids)) != len(pids)):
-            raise ValueError('1..8 distinct numeric PID arguments required')
-        command = 'cat ' + ' '.join(f'/proc/{pid}/stat' for pid in pids)
         deadline = time.monotonic() + 2
-        first = self._render_query(connect_key, command, stop_event, timeout_s=2, output_budget_bytes=32768)
+        first = self.wechat_candidate_stats(connect_key, pids, stop_event=stop_event)
         if stop_event.is_set() or first.timed_out or not first.output_complete or first.output_limited:
             return (first,)
         if stop_event.wait(0.35):
@@ -795,13 +791,22 @@ class HdcClient:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return (first,)
-        return first, self._render_query(connect_key, command, stop_event, timeout_s=remaining, output_budget_bytes=32768)
+        return first, self.wechat_candidate_stats(connect_key, pids, stop_event=stop_event, timeout_s=remaining)
 
     def wechat_process_stat(self, connect_key, pid, *, stop_event):
         if type(pid) is not int or not 0 < pid <= 2**31 - 1:
             raise ValueError('positive numeric PID required')
         return self._render_query(connect_key, f'cat /proc/{pid}/stat', stop_event,
                                   timeout_s=2, output_budget_bytes=4096)
+
+    def wechat_candidate_stats(self, connect_key, pids, *, stop_event, timeout_s=2):
+        if not 0 < timeout_s <= 2:
+            raise ValueError('candidate stat timeout must be >0 and <=2 seconds')
+        if (not 1 <= len(pids) <= 8 or any(type(pid) is not int or not 0 < pid < 2**31 for pid in pids)
+                or len(set(pids)) != len(pids)):
+            raise ValueError('1..8 distinct numeric PID arguments required')
+        command = 'cat ' + ' '.join(f'/proc/{pid}/stat' for pid in pids)
+        return self._render_query(connect_key, command, stop_event, timeout_s=timeout_s, output_budget_bytes=32768)
 
     def render_service_surfaces(self, connect_key, *, stop_event=None, timeout_s=3):
         return self._render_query(connect_key, 'hidumper -s RenderService -a surface', stop_event, timeout_s=timeout_s)

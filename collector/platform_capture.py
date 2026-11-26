@@ -456,6 +456,10 @@ def read_report_rows(path, *, verify_evidence=True, chart_view=False):
                 rows = chart_report_rows(read_events(path), compact=compact)
             else:
                 rows = list(read_events(path))
+            if not chart_view and rows[0].get("platform") == "harmonyos":
+                from platform_live import harmony_cpu_device
+                rows[0]["device_info"] = harmony_cpu_device(rows[0].get("device_info"),
+                    (s for row in rows for s in row.get("payload", {}).get("samples", [])))
             if rows[0].get("platform") == "ios":
                 from platform_live import device_cpu_observation
                 rows[0]["device_info"] = device_cpu_observation(rows[0].get("device_info"),

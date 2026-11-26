@@ -82,6 +82,35 @@ CORE_NAMES = {
     "systemUsage": ("system_pct", "%"),
     "userUsage": ("user_pct", "%"),
 }
+_CORE_PERCENT = re.compile(r'[0-9]{1,3}(?:\.[0-9]{1,12})?')
+
+
+def reported_logical_cpu_count(fields, *, timestamp_ms):
+    """Project evidence from one caller-validated complete SmartPerf round."""
+    core_ids = set()
+    for field in fields:
+        match = CORE_FIELD.fullmatch(field)
+        if match is not None:
+            index = match[1]
+            if not index.isascii() or len(index) > 4 or (len(index) > 1 and index[0] == '0'):
+                return None
+            core_ids.add(int(index))
+    count = len(core_ids)
+    if not count or count > 8192 or core_ids != set(range(count)):
+        return None
+    for index in range(count):
+        usage = fields.get(f'cpu{index}Usage', '')
+        idle = fields.get(f'cpu{index}idleUsage', '')
+        if not _CORE_PERCENT.fullmatch(usage) or not _CORE_PERCENT.fullmatch(idle):
+            return None
+        used, idle = Decimal(usage), Decimal(idle)
+        if used > 100 or idle > 100 or abs(used + idle - 100) > Decimal('0.01'):
+            return None
+    return {'value': count, 'unit': 'logical_cpus', 'scope': 'device',
+            'source': 'SP_daemon.per_core_usage_and_idle', 'reason': None,
+            'semantics': 'logical CPUs reported in one complete SmartPerf round',
+            'source_timestamp_ms': timestamp_ms,
+            'evidence_fields': ['cpu{index}Usage', 'cpu{index}idleUsage']}
 
 
 def _number(raw: str) -> int | float:

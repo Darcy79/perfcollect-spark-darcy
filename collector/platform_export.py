@@ -272,7 +272,12 @@ def export_model(rows):
     ends = [r['payload'] for r in rows if r.get('event') == 'session_end']
     if not ends:
         raise ValueError('采集尚未收尾，暂不能导出离线报告')
-    return {'meta': rows[0], 'end': ends[-1],
+    meta = rows[0]
+    if meta.get('platform') == 'harmonyos':
+        from platform_live import harmony_cpu_device
+        meta = {**meta, 'device_info': harmony_cpu_device(meta.get('device_info'),
+                (s for row in rows for s in event_samples(row)))}
+    return {'meta': meta, 'end': ends[-1],
             'network_observations':[r['payload']['observation'] for r in rows if r.get('event')=='diagnostic' and r.get('payload',{}).get('kind')=='ios_network_state_v1'],
             'public_notice': next((r['payload']['public_notice'] for r in rows
                                    if r.get('event') == 'session_info' and r['payload'].get('public_notice')), None),
@@ -373,6 +378,11 @@ def _chart_rows(rows, compact):
         payload = row.get('payload') or {}
         samples = event_samples(row)
         if samples:
+            if meta.get('platform') == 'harmonyos' and not (meta.get('device_info') or {}).get('cpu_count'):
+                from platform_live import harmony_cpu_device
+                device = harmony_cpu_device(meta.get('device_info'), samples)
+                if device is not None:
+                    meta['device_info'] = device
             projected = (chart_sample(s) for s in samples)
             body = {'samples': [packer.pack(s) for s in projected] if packer else list(projected)}
             if kind == 'diagnostic':

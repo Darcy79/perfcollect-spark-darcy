@@ -136,6 +136,30 @@ class LocalRecording:
 
 
 class AppRecordingTests(unittest.TestCase):
+    def test_logical_cpu_observation_is_delivered_once_from_one_confirmed_round(self):
+        observed_fields = {field: value for index in range(14) for field, value in (
+            (f'cpu{index}Usage', '23.500000'), (f'cpu{index}idleUsage', '76.500000'))}
+
+        def encode(index, fields):
+            original = row(index)
+            start = original.count(b'\n')
+            return original + ''.join(f'order:{offset} {key}={value}\n'
+                                       for offset, (key, value) in enumerate(fields.items(), start)).encode()
+
+        invalid = {**observed_fields, 'cpu13idleUsage': '75.000000'}
+        with tempfile.TemporaryDirectory() as directory:
+            recording = LocalRecording(directory)
+            result = recording.collect(encode(0, invalid) + encode(1, observed_fields)
+                                       + encode(2, observed_fields) + row(3), points=3)
+        self.assertEqual(3, result.sample_count)
+        samples = [event['payload']['samples'][0] for event in recording.events
+                   if event['event'] == 'sample_batch']
+        self.assertNotIn('cpu_count_observation', samples[0])
+        observation = samples[1]['cpu_count_observation']
+        self.assertEqual((14, 'logical_cpus', 'SP_daemon.per_core_usage_and_idle', 2),
+                         tuple(observation[key] for key in ('value', 'unit', 'source', 'source_timestamp_ms')))
+        self.assertNotIn('cpu_count_observation', samples[2])
+
     def test_recording_snapshot_uses_only_live_explicit_device_ps_and_keeps_evidence(self):
         adapter = HarmonyAdapter.bounded('test-hdc')
         response = CommandResult(('test-hdc', '-t', 'DEVICE_A', 'shell', 'ps -ef'), 0,

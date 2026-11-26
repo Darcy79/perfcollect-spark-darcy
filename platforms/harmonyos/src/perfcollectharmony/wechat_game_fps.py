@@ -13,6 +13,8 @@ _MAX_WINDOW_NS = 8_000_000_000
 _MAX_AGE_NS = 2_000_000_000
 _PENDING_CAPACITY = 8
 _RECHECK_GAP_CAPACITY = 16
+_TIMING_CAPACITY = 8
+_RETAINED_GAP_REASONS = ('no_game_surface', 'surface_query_failed', 'timing_query_failed')
 _RECHECK_REASONS = ('no_game_surface', 'no_new_records')
 _RECHECK_OUTCOMES = ('recovered', 'failed', 'timed_out', 'cancelled', 'cancelled_before_query',
                      'skipped_no_baseline', 'skipped_backoff', 'skipped_budget')
@@ -25,12 +27,24 @@ _MAX_TERMINAL_RECORDS_PER_WINDOW = 512
 _TIMESTAMP_LIMIT = (1 << 63) - 1
 
 
+def _layer_identity(read):
+    layer = read['layer']
+    return layer['name'], layer['node_id'], layer['layer_id'], read.get('buffer_queue_id')
+
+
+def _contradicts_layer(previous, read):
+    if previous is None or not read.get('layer'):
+        return False
+    identity = _layer_identity(read)
+    expected = previous[0]
+    return identity[:3] != expected[:3] or (identity[3] is not None and identity[3] != expected[3])
+
+
 def _window(previous, current):
     """Count only a new leading run followed by the surviving prefix of the prior buffer."""
     if current['status'] != 'observed':
         return None, (current['status'], None, None, None)
-    layer = current['layer']
-    identity = (layer['name'], layer['node_id'], layer['layer_id'], current.get('buffer_queue_id'))
+    identity = _layer_identity(current)
     stamp = current['read_host_monotonic_ns']
     pairs = tuple(tuple(pair) for pair in current['timestamp_pairs']
                   if all(0 < column < _TIMESTAMP_LIMIT for column in pair))
@@ -127,6 +141,14 @@ def _read_evidence(read, view):
             'advanced': True if reason is None else False if reason == 'no_new_records' else None}
 
 
+def _keep_slowest(records, timing, score):
+    if score <= 0 or (len(records) == _TIMING_CAPACITY and score <= records[-1][0]):
+        return
+    records.append((score, timing))
+    records.sort(key=lambda item: item[0], reverse=True)
+    del records[_TIMING_CAPACITY:]
+
+
 class WechatGameFps:
     """At most one worker and a bounded FIFO of completed observations."""
 
@@ -144,6 +166,9 @@ class WechatGameFps:
         self.recheck_counts = {reason: dict.fromkeys(_RECHECK_OUTCOMES, 0) for reason in _RECHECK_REASONS}
         self.recheck_gaps = deque(maxlen=_RECHECK_GAP_CAPACITY)
         self.recheck_gaps_dropped = 0
+        self.slowest_work = []
+        self.slowest_successful_work = []
+        self.longest_intervals = []
         self.next_recheck = 0.0
         self.recheck_backoff = _RECHECK_INTERVAL_S
         self.thread = None
@@ -167,7 +192,21 @@ class WechatGameFps:
             self.closed.wait(min(remaining, 0.02))
         return not self.is_set()
 
-    def _recheck(self, previous, previous_read, read, baseline, view, round_deadline):
+    def _observe(self, timings, phase, *, deadline_s=None):
+        started_ns = time.monotonic_ns()
+        options = {'stop_event': self}
+        if deadline_s is not None:
+            options['deadline_s'] = deadline_s
+        try:
+            read = observe_wagame_surface(self.client, self.key, **options)
+        except (OSError, ValueError):
+            read = {'status': 'render_query_failed'}
+        commands = read.get('command_durations_ns', {})
+        timings[phase] = {'status': read['status'], 'duration_ns': time.monotonic_ns() - started_ns,
+                          'enumeration_ns': commands.get('enumeration'), 'timestamps_ns': commands.get('timestamps')}
+        return read
+
+    def _recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings):
         now = time.monotonic()
         if previous is None or not previous[0][-1]:
             outcome = 'skipped_no_baseline'
@@ -175,23 +214,23 @@ class WechatGameFps:
             outcome = 'skipped_backoff'
         elif round_deadline - now < _RECHECK_WAIT_S + _RECHECK_MIN_QUERY_S:
             outcome = 'skipped_budget'
-        elif not self._wait_recheck():
-            outcome = 'cancelled_before_query'
         else:
-            return self._read_recheck(previous, previous_read, read, baseline, view, round_deadline)
+            wait_started_ns = time.monotonic_ns()
+            ready = self._wait_recheck()
+            timings['recheck_wait_ns'] = time.monotonic_ns() - wait_started_ns
+            if ready:
+                return self._read_recheck(previous, previous_read, read, baseline, view, round_deadline, timings)
+            outcome = 'cancelled_before_query'
         self._record_gap(read, view, outcome)
         return read, baseline, view, False
 
-    def _read_recheck(self, previous, previous_read, read, baseline, view, round_deadline):
+    def _read_recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings):
         now = time.monotonic()
         if round_deadline - now < _RECHECK_MIN_QUERY_S:
             self._record_gap(read, view, 'skipped_budget')
             return read, baseline, view, False
         deadline = min(round_deadline, now + _RECHECK_MAX_QUERY_S)
-        try:
-            retry = observe_wagame_surface(self.client, self.key, stop_event=self, deadline_s=deadline)
-        except (OSError, ValueError):
-            retry = {'status': 'render_query_failed'}
+        retry = self._observe(timings, 'recheck', deadline_s=deadline)
         rebaseline, revised = _window(previous, retry)
         finished = time.monotonic()
         evidence = _read_evidence(retry, revised)
@@ -215,39 +254,75 @@ class WechatGameFps:
         self.next_recheck = finished + self.recheck_backoff
         self._record_gap(read, view, outcome, evidence)
         if outcome == 'timed_out':
+            if _contradicts_layer(previous, retry):
+                return retry, None, view, False
             return read, baseline, view, False
         return retry, rebaseline, revised, outcome == 'recovered'
 
     def _run(self):
         previous = previous_read = None
         frame_contiguous = False
+        retained_after_missing = False
+        last_start_ns = last_read_ns = last_wait_ns = last_work_ns = None
         while not self.is_set():
             start = time.monotonic()
-            try:
-                observed = observe_wagame_surface(self.client, self.key, stop_event=self)
-            except (OSError, ValueError):
-                observed = {'status': 'render_query_failed'}
+            start_ns = time.monotonic_ns()
+            timings = {'round_start_ns': start_ns, 'round_start_interval_ns': None if last_start_ns is None
+                       else start_ns - last_start_ns, 'previous_loop_wait_ns': last_wait_ns,
+                       'previous_work_ns': last_work_ns,
+                       'read_interval_ns': None, 'recheck': None, 'recheck_wait_ns': None}
+            observed = self._observe(timings, 'initial')
             if self.is_set():
                 return
+            if retained_after_missing and time.monotonic_ns() - previous[1] > _MAX_WINDOW_NS:
+                previous = previous_read = None
+                retained_after_missing = False
             baseline, view = _window(previous, observed)
             recovered = False
             if view[0] in _RECHECK_REASONS:
                 observed, baseline, view, recovered = self._recheck(
-                    previous, previous_read, observed, baseline, view, start + _PERIOD_S)
+                    previous, previous_read, observed, baseline, view, start + _PERIOD_S, timings)
             elif view[0] not in (None, 'first_window'):
                 self._record_gap(observed, view, 'not_eligible')
+            if retained_after_missing and view[0] is None and not recovered:
+                if _present_intervals(previous_read, observed, view) is None:
+                    view = ('gap_continuity_unverified', view[1], None, None)
+                    self._record_gap(observed, view, 'not_eligible')
             # Recovery establishes a new baseline for subsequent frame intervals.
             # The FPS rate uses the real read interval, with no frame-time point for the interruption.
             frame = _present_intervals(previous_read, observed, view) if frame_contiguous and not recovered else None
-            previous = baseline
-            previous_read = observed if baseline is not None else None
-            frame_contiguous = baseline is not None and view[0] not in ('no_new_records', 'recheck_continuity_unverified')
+            retained_after_missing = (view[0] in _RETAINED_GAP_REASONS and previous is not None
+                                      and bool(previous[0][-1]) and bool(previous_read.get('frame_records'))
+                                      and not _contradicts_layer(previous, observed))
+            if not retained_after_missing:
+                previous = baseline
+                previous_read = observed if baseline is not None else None
+            frame_contiguous = baseline is not None and view[0] not in (
+                'no_new_records', 'recheck_continuity_unverified', 'gap_continuity_unverified')
             with self.lock:
                 active_witness_ns = time.monotonic_ns()
                 if self.is_set():
                     return
                 self._enqueue(view, frame, active_witness_ns=active_witness_ns)
-            if self.closed.wait(max(0.0, _PERIOD_S - (time.monotonic() - start))):
+            read_ns = baseline[1] if baseline is not None else None
+            if read_ns is not None:
+                timings['read_interval_ns'] = None if last_read_ns is None else read_ns - last_read_ns
+                last_read_ns = read_ns
+            wait_s = max(0.0, _PERIOD_S - (time.monotonic() - start))
+            wait_started_ns = time.monotonic_ns()
+            closed = self.closed.wait(wait_s)
+            last_wait_ns = time.monotonic_ns() - wait_started_ns
+            last_start_ns = start_ns
+            last_work_ns = wait_started_ns - start_ns
+            timings.update(window_reason=view[0], fps_window_ns=view[2], work_ns=last_work_ns,
+                           requested_loop_wait_ns=int(wait_s * 1e9), loop_wait_ns=last_wait_ns)
+            with self.lock:
+                _keep_slowest(self.slowest_work, timings, last_work_ns)
+                if view[0] is None:
+                    _keep_slowest(self.slowest_successful_work, timings, last_work_ns)
+                _keep_slowest(self.longest_intervals, timings,
+                              max(timings['round_start_interval_ns'] or 0, timings['read_interval_ns'] or 0))
+            if closed:
                 return
 
     def next_metric(self):
@@ -311,7 +386,11 @@ class WechatGameFps:
         with self.lock:
             return {'counts': {reason: counts.copy() for reason, counts in self.recheck_counts.items()},
                     'recent_gap_capacity': _RECHECK_GAP_CAPACITY, 'older_gaps_omitted': self.recheck_gaps_dropped,
-                    'recent_gaps': list(self.recheck_gaps)}
+                    'recent_gaps': list(self.recheck_gaps),
+                    'window_timing': {'clock': 'host_monotonic_ns', 'capacity_per_list': _TIMING_CAPACITY,
+                                      'slowest_work': [row for _, row in self.slowest_work],
+                                      'slowest_successful_work': [row for _, row in self.slowest_successful_work],
+                                      'longest_intervals': [row for _, row in self.longest_intervals]}}
 
     def close(self):
         self.closed.set()

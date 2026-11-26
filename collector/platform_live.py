@@ -181,6 +181,18 @@ class LiveBatchProjection:
                 'platform_series':sorted(arrivals,key=itemgetter('time')) if self.sources else arrivals, 'platform_changed_metrics':sorted(self.changed)}
 
 
+def harmony_cpu_device(device, samples):
+    for sample in samples:
+        obs = sample.get('cpu_count_observation')
+        if not isinstance(obs, dict) or obs.get('source') != 'SP_daemon.per_core_usage_and_idle':
+            continue
+        count = obs.get('value')
+        if type(count) is int and 0 < count <= 4096 and not (device or {}).get('cpu_count'):
+            return {**(device or {}), 'cpu_count': count,
+                    'fields': {**((device or {}).get('fields') or {}), 'cpu_count': deepcopy(obs)}}
+    return device
+
+
 def device_cpu_observation(device, samples, *, chart_templates=None):
     """Enrich same-session device metadata from an existing Sysmon CPU metric."""
     result = deepcopy(device) if isinstance(device, dict) else {}

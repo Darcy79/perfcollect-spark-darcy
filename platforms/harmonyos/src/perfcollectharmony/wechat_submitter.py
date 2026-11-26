@@ -16,6 +16,8 @@ LEASE_NS = 30_000_000_000
 TRACE_NS = 4_000_000_000
 TRACE_BYTES = 12 * 1024 * 1024
 CPU_SCREEN_SOURCE = "layer_owner_cpu_corroborated"
+MANUAL_RUNTIME_SOURCE = 'manual_wechat_runtime_candidate'
+_XWEB_NAME = re.compile(re.escape(WECHAT_PACKAGE) + r':Native_libxwebcore[0-9]+')
 _TRACE_CANDIDATES = 4
 _RECORD = re.compile(r'^.*?-(\d+)\s+\(\s*(\d+)\)\s+\[[0-9]+\].*?'
                      r'\s+([0-9]+\.[0-9]+):\s+(\w+):\s+(.*)$')
@@ -31,14 +33,14 @@ class Submitter:
     pid: int
     token: str
     layer: tuple
-    queue_id: str
+    queue_id: str | None
     source: str
     received_ns: int
     start_ticks: int | None = None
 
     @property
     def verified(self):
-        return self.source != CPU_SCREEN_SOURCE
+        return self.source not in (CPU_SCREEN_SOURCE, MANUAL_RUNTIME_SOURCE)
 
     @property
     def scope(self):
@@ -150,6 +152,69 @@ def _stat_screen_row(line):
     return pid, ticks, int(tail[11]) + int(tail[12])
 
 
+def _runtime_rows(apps, key):
+    snapshot = host_process_snapshot(apps, WECHAT_PACKAGE)
+    stamp = snapshot['snapshot_received_host_monotonic_ns']
+    if (apps.get('connect_key') != key or snapshot['status'] != 'observed'
+            or type(stamp) is not int or not 0 <= time.monotonic_ns() - stamp <= LEASE_NS):
+        return []
+    return [row for row in snapshot['related_processes'] if _XWEB_NAME.fullmatch(row['name'])]
+
+
+def _candidate_ticks(client, key, pids, stop):
+    probe = getattr(client, 'wechat_candidate_stats', None)
+    if not pids or _stopped(stop) or probe is None:
+        return {}
+    if stop is None:
+        stop = threading.Event()
+    try:
+        result = probe(key, pids, stop_event=stop)
+        if not result.ok or _stopped(stop):
+            return {}
+        ticks = {}
+        for line in result.stdout.splitlines():
+            pid, start_ticks, _ = _stat_screen_row(line)
+            if pid not in pids or pid in ticks:
+                return {}
+            ticks[pid] = start_ticks
+        return ticks
+    except (OSError, HdcError, ValueError):
+        return {}
+
+
+def runtime_candidates(client, key, apps, evidence, stop):
+    rows = _runtime_rows(apps, key)
+    pids = sorted(row['pid'] for row in rows)
+    if not pids:
+        return []
+    if len(pids) > 8 or len(pids) != len(set(pids)) or pids[-1] >= 2**31:
+        return []
+    ticks = evidence.get('stat_ticks')
+    if ticks is None:
+        ticks = _candidate_ticks(client, key, pids, stop)
+    candidates = []
+    for row in rows:
+        pid, name = row['pid'], row['name']
+        candidates.append({'pid': pid, 'process_name': name, 'parent_pid': row['ppid'],
+                           'process_instance': {'start_ticks': ticks.get(pid), 'scope': 'same_hdc_connection',
+                                                'source': '/proc/PID/stat:starttime'},
+                           'manual_selectable': pid in ticks,
+                           'layer_creator_observed': pid == evidence.get('owner_pid'),
+                           'runtime_role': None, 'game_association': None})
+    return candidates
+
+
+def manual_runtime_binding(client, key, apps, pid, expected_ticks, stop):
+    if type(pid) is not int or type(expected_ticks) is not int or expected_ticks <= 0:
+        raise ValueError('manual WeChat runtime selection requires numeric PID and start ticks')
+    rows = [row for row in _runtime_rows(apps, key) if row['pid'] == pid]
+    ticks = _candidate_ticks(client, key, [pid], stop).get(pid) if len(rows) == 1 else None
+    if ticks != expected_ticks:
+        raise ValueError('fresh WeChat runtime candidate process instance required for manual recording')
+    return Submitter(key, rows[0]['name'], pid, f'connection_stat:{pid}:{ticks}', (), None,
+                     MANUAL_RUNTIME_SOURCE, time.monotonic_ns(), ticks)
+
+
 def _screen_rows(responses, pids):
     rounds = []
     for response in responses:
@@ -182,7 +247,7 @@ def _screen_rows(responses, pids):
     return {pid: (after[pid][0], after[pid][1] - before[pid][1]) for pid in pids}
 
 
-def _cpu_screen(client, key, node, apps, stop, diagnostic):
+def _cpu_screen(client, key, node, apps, stop, diagnostic, runtime_evidence):
     layer, queue, _ = node
     owner = layer[1] >> 32
     snapshot = host_process_snapshot(apps, WECHAT_PACKAGE)
@@ -216,6 +281,8 @@ def _cpu_screen(client, key, node, apps, stop, diagnostic):
         deltas = _screen_rows(responses, pids)
     except ValueError as exc:
         return None, str(exc)
+    if runtime_evidence is not None:
+        runtime_evidence['stat_ticks'] = {pid: ticks for pid, (ticks, _) in deltas.items()}
     ticks, activity = deltas[owner]
     if activity <= 0:
         return None, 'layer_owner_cpu_inactive'
@@ -229,7 +296,7 @@ def _cpu_screen(client, key, node, apps, stop, diagnostic):
 
 
 def bind_wechat_render_submitter(adapter, key, *, stop_event=None, trace_capture=None,
-                                 prepared_apps=None, screen_diagnostic=None):
+                                 prepared_apps=None, screen_diagnostic=None, runtime_evidence=None):
     """Bind from live observations. A supplied trace recorder must own an exclusive lease."""
     if not isinstance(key, str) or not key.strip():
         raise ValueError('explicit HDC connect key required')
@@ -248,11 +315,15 @@ def bind_wechat_render_submitter(adapter, key, *, stop_event=None, trace_capture
                                      reason='cancelled' if _stopped(stop_event) else 'render_layer_unavailable')
         return None, 'render_queue_unavailable'
     layer, queue, pid = node
+    if runtime_evidence is not None:
+        runtime_evidence['owner_pid'] = layer[1] >> 32
     proof_ns = time.monotonic_ns()
     if pid is None and trace_capture is None:
         if prepared_apps is None:
             return None, 'producer_pid_unavailable'
-        binding, reason = _cpu_screen(client, key, node, prepared_apps, stop_event, screen_diagnostic)
+        binding, reason = _cpu_screen(client, key, node, prepared_apps, stop_event, screen_diagnostic, runtime_evidence)
+        if binding is not None and _XWEB_NAME.fullmatch(binding.name):
+            binding, reason = None, 'runtime_candidate_render_association_unverified'
         screen_diagnostic['reason'] = reason
         return binding, reason
     if prepared_apps is None:
@@ -341,6 +412,8 @@ def check_process_instance(client, binding, stop_event):
 def check_render_association(client, binding, stop_event):
     if _stopped(stop_event):
         return 'cancelled'
+    if binding.source == MANUAL_RUNTIME_SOURCE:
+        return None
     if binding.source == 'live_binder_flush_correlation' and not binding.fresh():
         return 'render_submitter_evidence_expired'
     try:

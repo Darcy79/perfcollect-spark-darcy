@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from perfcollectharmony.hdc import CommandResult, HdcClient
 from perfcollectharmony.jsonl_writer import write_capture
-from perfcollectharmony.metrics import map_round
+from perfcollectharmony.metrics import map_round, reported_logical_cpu_count
 from perfcollectharmony.sampling import SamplingError, build_command, capture_stdout
 from tools.collect_harmony import collect
 
@@ -42,6 +42,17 @@ class MetricsTests(unittest.TestCase):
         for name in ("fps", "child_pss", "net_up_delta", "mem_pss_kb"):
             self.assertIsNone(metrics[name]["value"])
         self.assertIsNone(result["frame_intervals_ns"])
+
+    def test_logical_cpu_count_rejects_incomplete_or_conflicting_core_sets(self):
+        for fields in (
+                {'cpu0Usage': '30'},
+                {'cpu1Usage': '30', 'cpu1idleUsage': '70'},
+                {'cpu0Usage': '30', 'cpu0idleUsage': '70', 'cpu2Frequency': '1000'},
+                {'cpu0Usage': '30', 'cpu0idleUsage': '70', 'cpu00Usage': '30'},
+                {'cpu0Usage': 'NA', 'cpu0idleUsage': '70'},
+                {'cpu0Usage': '110', 'cpu0idleUsage': '0'}):
+            with self.subTest(fields=fields):
+                self.assertIsNone(reported_logical_cpu_count(fields, timestamp_ms=1))
 
     def test_jitters_cpu_cores_units_and_raw_precision(self):
         fields = {

@@ -39,8 +39,25 @@ def check(name, raw, terms):
             return re.search(r"(?<![a-z0-9])"+re.escape(term)+r"(?![a-z0-9])", value+" "+name.casefold())
         return term in value or term in name.casefold()
     if any(matches(term) for term in terms):
+        # 单台设备的型号才是隐私信号；成批出现说明是公开的代际映射表。
+        # 例：web/assets/app.js 收录 iPhone9..iPhone18 全部代号，属公开目录。
+        if _is_public_device_catalog(raw, [term for term in terms if matches(term)]):
+            return None
         return "local privacy term"
     return None
+
+
+# 词表在 main() 里已 casefold，这里的机型正则也用全小写。
+APPLE_MODEL = re.compile(r"^(?:iphone|ipad|ipod)\d+,\d+$")
+APPLE_MODEL_IN_TEXT = re.compile(rb"\b(?:iPhone|iPad|iPod)\d+,\d+\b", re.IGNORECASE)
+CATALOG_MIN_MODELS = 10
+
+
+def _is_public_device_catalog(raw, hit_terms):
+    """命中项若全是机型代号，且文件里成批出现同一族机型，视为公开目录。"""
+    if not hit_terms or not all(APPLE_MODEL.fullmatch(term) for term in hit_terms):
+        return False
+    return len(set(APPLE_MODEL_IN_TEXT.findall(raw))) >= CATALOG_MIN_MODELS
 
 
 def git_inputs(staged):

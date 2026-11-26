@@ -72,6 +72,17 @@ class RenderSurfaceTests(unittest.TestCase):
                 self.assertEqual(status, snapshot['status'])
                 self.assertEqual(timeouts, [timeout for _, timeout in calls])
 
+    def test_monotonic_phase_timings_keep_enumerated_queue_on_timing_failure(self):
+        failed = CommandResult(('synthetic',), 1, '', 'failure')
+        adapter, calls = adapter_for(surface(GAME) + 'BufferQueue:\n default-size = [1, 1], uniqueId = 17\n', failed)
+        with patch('perfcollectharmony.render_surface.time') as clock:
+            clock.monotonic_ns.side_effect = [10, 25, 30, 75]
+            snapshot = observe_wagame_surface(adapter.client, 'PHONE')
+        self.assertEqual('timing_query_failed', snapshot['status'])
+        self.assertEqual('17', snapshot['buffer_queue_id'])
+        self.assertEqual({'enumeration': 15, 'timestamps': 45}, snapshot['command_durations_ns'])
+        self.assertEqual(2, len(calls))
+
     def test_queries_only_visible_exact_layer_and_deduplicates_pairs(self):
         output = (timing(OTHER, '999:998\n')
                   + timing(GAME, '90:91\n80:82\n90:91\n80:83\n')

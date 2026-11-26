@@ -37,6 +37,92 @@ def fixture(directory, *, owner=124, producer=None, receipt=None):
 
 
 class CpuScreenTests(unittest.TestCase):
+    def _same_name_xweb_candidates(self, directory, *, producer=None):
+        recording, data = fixture(directory, producer=producer)
+        client = recording.adapter.client
+        name = WECHAT_PACKAGE + ':Native_libxwebcore0'
+        original_shell = client.shell.side_effect
+
+        def shell(key, command, *, timeout_s):
+            response = original_shell(key, command, timeout_s=timeout_s)
+            if command == 'ps -ef':
+                text = response.stdout.replace(CHILD, name) + f'u0 125 123 0 0 0 0 {name}\n'
+                return replace(response, stdout=text)
+            return response
+
+        client.shell.side_effect = shell
+        recording.apps = recording.adapter.recording_target_snapshot('SYNTHETIC')
+        ticks = {123: 50, 124: 60, 125: 70}
+        client.wechat_candidate_stats = Mock(side_effect=lambda key, pids, stop_event: CommandResult(
+            ('synthetic',), 0, '\n'.join(stat(pid, 50, ticks[pid]) for pid in pids), ''))
+        client.wechat_process_stat = Mock(side_effect=lambda key, pid, stop_event: CommandResult(
+            ('synthetic',), 0, stat(pid, 50, ticks[pid]), ''))
+        return recording, data, name, ticks
+
+    def test_same_name_runtime_candidates_do_not_inherit_creator_cpu_rank(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recording, _, name, ticks = self._same_name_xweb_candidates(directory)
+            client = recording.adapter.client
+            client.wechat_cpu_screen.return_value = tuple(CommandResult(
+                ('synthetic',), 0, '\n'.join(stat(pid, total, ticks[pid]) for pid, total in totals), '')
+                for totals in (((123, 20), (124, 30), (125, 30)), ((123, 21), (124, 80), (125, 45))))
+            prepared = prepare(recording)
+            self.assertEqual(123, prepared['target']['pid'])
+            self.assertEqual('wechat_host_process_unattributed', prepared['process_scope'])
+            self.assertIsNone(prepared['render_target'])
+            self.assertEqual('runtime_candidate_render_association_unverified', prepared['process_screening']['reason'])
+            candidates = prepared['wechat_runtime_candidates']
+            self.assertEqual([(124, name, 60), (125, name, 70)], [
+                (item['pid'], item['process_name'], item['process_instance']['start_ticks']) for item in candidates])
+            self.assertEqual([True, False], [item['layer_creator_observed'] for item in candidates])
+            self.assertTrue(all(item['manual_selectable'] and item['runtime_role'] is None
+                                and item['game_association'] is None for item in candidates))
+            client.wechat_candidate_stats.assert_not_called()
+
+    def test_exact_producer_distinguishes_same_name_runtime_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recording, _, name, _ = self._same_name_xweb_candidates(directory, producer=125)
+            prepared = prepare(recording)
+            self.assertEqual((125, name), (prepared['target']['pid'], prepared['target']['process_name']))
+            self.assertIn('-PID 125 ', prepared['command'])
+            self.assertEqual({'pid': 125, 'name': name, 'source': 'render_service_producer_pid', 'verified': True},
+                             prepared['render_target'])
+            recording.adapter.client.wechat_candidate_stats.assert_not_called()
+
+    def test_explicit_host_producer_keeps_separate_candidates_and_ticks_gate_manual_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recording, data, name, ticks = self._same_name_xweb_candidates(directory, producer=123)
+            client = recording.adapter.client
+            prepared = prepare(recording)
+            self.assertEqual(123, prepared['target']['pid'])
+            client.wechat_candidate_stats.assert_called_once()
+            candidate = prepared['wechat_runtime_candidates'][1]
+            self.assertEqual(125, candidate['pid'])
+            with self.assertRaisesRegex(ValueError, 'process instance'):
+                prepare(recording, selected_pid=125, selected_start_ticks=69)
+            recording.prepared = prepare(recording, selected_pid=125,
+                                         selected_start_ticks=candidate['process_instance']['start_ticks'])
+            self.assertIn('-PID 125 ', recording.prepared['command'])
+            self.assertIsNone(recording.prepared['render_target'])
+            surface_calls = client.render_service_surfaces.call_count
+            data = data.replace(b'ProcId=123', b'ProcId=125').replace(WECHAT_PACKAGE.encode(), name.encode())
+            result = recording.collect(data, points=2, wait_for_identity=False)
+            self.assertEqual(2, result.sample_count)
+            for event in recording.events:
+                if event['event'] == 'sample_batch':
+                    sample, = event['payload']['samples']
+                    self.assertEqual(125, sample['target']['process_id'])
+                    self.assertEqual('wechat_process_unattributed', sample['metrics']['mem_pss_kb']['scope'])
+                    self.assertIsNone(sample['target']['render_target'])
+            self.assertEqual(surface_calls, client.render_service_surfaces.call_count)
+
+        with tempfile.TemporaryDirectory() as directory:
+            recording, data, _, ticks = self._same_name_xweb_candidates(directory, producer=123)
+            recording.prepared = prepare(recording, selected_pid=125, selected_start_ticks=ticks[125])
+            ticks[125] += 1
+            result = recording.collect(data, wait_for_identity=False)
+            self.assertEqual(('failed', 'target_instance_changed', 0), (result.status, result.reason, result.sample_count))
+
     def test_locks_child_or_host_without_claiming_render_submitter(self):
         for pid, name, scope, deltas in (
                 (124, CHILD, 'wechat_process_unattributed', (4, 10)),

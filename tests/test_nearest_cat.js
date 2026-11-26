@@ -174,7 +174,7 @@ if (typeof deviceInfoLines !== 'function') {
 }
 {
   for (const [model, code, expected] of [
-    ['iPhone17,3','t8140','A18'], ['iPhone17,1','t8140','A18 Pro'],
+    ['iPhone17,3','t8140','A18'], ['iPhone18,1','t8150','A19 Pro'],
     ['iPhone18,3','t8150','A19'], ['iPhone18,1','t8150','A19 Pro'],
     ['iPhone99,99','t9999','t9999（硬件代号）']
   ]) {

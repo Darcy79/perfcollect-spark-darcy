@@ -17,13 +17,13 @@ from .frame_jank import frame_interval_fields
 from .hdc import HdcError, _RecordingStartupTiming, build_pid_recording_command, spooled_runner
 from .hosted_target import host_process_snapshot, select_host_binding
 from .incremental import IncrementalRounds
-from .metrics import map_round
+from .metrics import map_round, reported_logical_cpu_count
 from .raw_spool import owned_spool_archive
 from .recording_lifecycle import APP_RECORDING_LIMITS, RecordingLimits
 from .sampling_rates import metric_timing
 from .stream_capture import StreamRequest, stream_readiness
 from .wechat_game_fps import WECHAT_PACKAGE, WechatGameFps
-from .wechat_submitter import check_binding, check_process_instance, check_render_association
+from .wechat_submitter import MANUAL_RUNTIME_SOURCE, check_binding, check_process_instance, check_render_association
 
 MODE = 'app_recording'
 _STARTUP_SNAPSHOT_MAX_AGE_NS = 1_000_000_000
@@ -52,7 +52,7 @@ class _RecordingFrozen(Exception):
 def prepare_app_recording(adapter, apps_response, session_id, connect_key, package, *,
                           help_response, connection_generation, selected_pid=None, limits=None,
                           include_temperature=False, include_fps=False, include_network=False,
-                          include_gpu=False, wechat_game=False, _binding=None, _screening=None):
+                          include_gpu=False, wechat_game=False, _binding=None, _screening=None, _runtime_candidates=None):
     if type(wechat_game) is not bool or (wechat_game and package != WECHAT_PACKAGE):
         raise ValueError('wechat_game requires the exact HarmonyOS WeChat package')
     if wechat_game and type(include_fps) is not bool:
@@ -63,7 +63,8 @@ def prepare_app_recording(adapter, apps_response, session_id, connect_key, packa
     process_scope = 'wechat_host_process_unattributed'
     scope_reason = 'host_fallback_no_render_submitter'
     submitter = None
-    if wechat_game and selected_pid is None and _binding is not None and _binding.fresh():
+    if (wechat_game and _binding is not None and _binding.fresh()
+            and (selected_pid is None or (_binding.source == MANUAL_RUNTIME_SOURCE and selected_pid == _binding.pid))):
         snapshot = host_process_snapshot(apps_response, package)
         rows = [row for row in snapshot['related_processes'] if row['pid'] == _binding.pid]
         if (apps_response.get('connect_key') == _binding.key == connect_key
@@ -100,7 +101,8 @@ def prepare_app_recording(adapter, apps_response, session_id, connect_key, packa
                     if verified else None,
                 'render_target_reason': None if verified else scope_reason}
                if wechat_game else {}),
-            **({'process_screening': _screening} if _screening is not None else {})}
+            **({'process_screening': _screening} if _screening is not None else {}),
+            **({'wechat_runtime_candidates': _runtime_candidates} if _runtime_candidates is not None else {})}
 
 
 def _shell(client, key, command, timeout=2):
@@ -228,7 +230,8 @@ def collect_app_recording(adapter, preparation, emit, stop_event=None, *, spool_
     current = prepare_app_recording(adapter, apps_response, preparation['session_id'],
         target['connect_key'], target['package'], selected_pid=selected_pid, limits=limits,
         help_response=help_response, connection_generation=preparation['readiness']['connection_generation'],
-        wechat_game=wechat_game, _binding=binding, _screening=preparation.get('process_screening'), **options)
+        wechat_game=wechat_game, _binding=binding, _screening=preparation.get('process_screening'),
+        _runtime_candidates=preparation.get('wechat_runtime_candidates'), **options)
     if preparation != current:
         raise ValueError('App recording preparation differs from current evidence')
     path = Path(spool_directory).absolute()
@@ -288,6 +291,7 @@ class _Recording:
         self.collector_exit = None
         self.remote_cleanup = 'unverified'
         self.seq = self.count = 0
+        self.cpu_count_reported = False
         self.last_time = None
         self.seen = {}
         self.chunk = {}
@@ -378,6 +382,11 @@ class _Recording:
                   'metric_timing': metric_timing(metrics, stamp, self.seen),
                   'source_timestamp': {'value': stamp, 'unit': 'ms',
                                        'clock_domain': 'SP_daemon_timestamp_epoch_unverified'}}
+        if not self.cpu_count_reported:
+            cpu_count = reported_logical_cpu_count(fields, timestamp_ms=stamp)
+            if cpu_count is not None:
+                sample['cpu_count_observation'] = cpu_count
+                self.cpu_count_reported = True
         if self.wechat_game:
             sample['target'].update(process_scope=process_scope, process_scope_reason=scope_reason,
                                     render_target=render_target,
@@ -642,7 +651,8 @@ class _Recording:
                   'limits': asdict(self.limits),
                   'command': self.command, 'remote_cleanup': 'unverified',
                   'transport_origin': 'injected' if self.injected else 'direct_hdc',
-                  **({key: self.preparation[key] for key in ('render_target', 'render_target_reason', 'process_screening')
+                  **({key: self.preparation[key] for key in ('render_target', 'render_target_reason', 'process_screening',
+                                                           'wechat_runtime_candidates')
                       if key in self.preparation} if self.wechat_game else {})})
         self.poll()
         if self.close.is_set():

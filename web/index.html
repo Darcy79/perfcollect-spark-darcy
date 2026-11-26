@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=221">
+<link rel="stylesheet" href="/assets/style.css?v=222">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -58,11 +58,6 @@
       <button id="cp-mode-wifi" type="button" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#icon-wifi"/></svg><span>Wi-Fi 无线<small id="cp-wifi-state">请先选择设备</small></span></button>
     </div>
     <div id="cp-wireless-details" class="workspace-reveal" aria-hidden="true" inert><div><p>工具将自动建立并验证无线连接。准备完成前请保留USB线。</p></div></div>
-    <details id="cp-direct-wifi" hidden><summary>通过无线调试地址连接</summary>
-      <label for="cp-endpoint">手机无线调试地址</label>
-      <input id="cp-endpoint" placeholder="IP:端口" spellcheck="false" autocomplete="off">
-      <button id="cp-endpoint-connect" type="button" class="wz-btn">连接 Wi-Fi</button>
-    </details>
     <div class="workspace-actions"><button id="cp-usb" class="wz-btn primary" type="button" disabled>继续选择应用 →</button>
     <button id="cp-wifi" class="wz-btn primary" type="button" hidden>准备无线连接 →</button></div>
   </div>
@@ -142,7 +137,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=221" src="/assets/app.js?v=221"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=222" src="/assets/app.js?v=222"></script>
 <script>
 (function () {
   var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
@@ -813,8 +808,6 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if (usesExisting) connectionMode = 'existing';
     wzEl('cp-connection-modes').hidden = false;
     var existingWifi = modes.indexOf('wifi') >= 0;
-    wzEl('cp-direct-wifi').hidden = !modes.includes('wifi_endpoint');
-    wzEl('cp-endpoint-connect').disabled = !preparationAvailable || preparationBusy || preparePending;
     var wirelessSetup = supportsWifiSetup && kind === 'usb' && connectionMode === 'wifi';
     wzEl('cp-guide').textContent = hasUsb && hasWifi ? '设备已连接USB与Wi-Fi，选择本次采集方式。' : selected && selected.state === 'device'
       ? kind === 'wifi' ? '无线连接可直接使用；需要切换有线时，请插入USB线。'
@@ -876,32 +869,28 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   };
   wzEl('cp-mode-usb').onclick = function() { selectConnectionMode('usb'); };
   wzEl('cp-mode-wifi').onclick = function() { selectConnectionMode('wifi'); };
-  function chooseConnection(wireless, endpoint) {
+  function chooseConnection(wireless) {
     if (preparePending || !preparationAvailable || preparationBusy || !preparationCapabilities) return;
-    if (wireless && !preparationCapabilities.connection_modes.includes(endpoint ? 'wifi_endpoint' : 'wifi_setup')) return;
+    if (wireless && !preparationCapabilities.connection_modes.includes('wifi_setup')) return;
     var device = selectedPreparationDevice();
-    var serial = endpoint || (device && device.serial);
+    var serial = device && device.serial;
     if (!serial) return;
     preparationFastUntil = Date.now() + 6000;
     preparePending = true;
     connectionError = '';
     renderConnectionChoices();
-    document.getElementById('cp-message').textContent = endpoint ? '正在验证无线连接…' : wireless
+    document.getElementById('cp-message').textContent = wireless
       ? '正在准备并验证无线连接，请保留USB线…' : '正在验证手机连接…';
     document.getElementById('cp-usb').disabled = true;
     document.getElementById('cp-wifi').disabled = true;
     fetch('/api/prepare-device?platform=' + encodeURIComponent(currentPlatform) + '&serial=' + encodeURIComponent(serial) + (wireless ? '&wireless=1' : '') +
-      (!endpoint && device && device.identity ? '&identity=' + encodeURIComponent(device.identity) : ''), {method:'POST'})
+      (device && device.identity ? '&identity=' + encodeURIComponent(device.identity) : ''), {method:'POST'})
       .then(function(r) { return r.json(); }).then(function(d) {
         if (!d.ok) connectionError = d.error || '连接准备失败';
       }).catch(function() {
         connectionError = '请求失败，请检查工具是否仍在运行。';
       }).finally(function() { preparePending = false; refreshStatus(); });
   }
-  wzEl('cp-endpoint-connect').onclick = function() {
-    var field = wzEl('cp-endpoint');
-    if (field.value.trim()) chooseConnection(true, field.value.trim()); else field.focus();
-  };
   document.getElementById('cp-usb').onclick = function() { chooseConnection(false); };
   document.getElementById('cp-wifi').onclick = function() { chooseConnection(true); };
   document.getElementById('cp-reset').onclick = function() {

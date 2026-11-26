@@ -118,19 +118,25 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
     result = {'connect_key': connect_key, 'status': 'cancelled', 'layers': [],
               'read_host_monotonic_ns': None,
               'layer': None, 'boundary': None, 'timestamp_pairs': [],
+              'command_durations_ns': {'enumeration': None, 'timestamps': None},
               'timestamp_semantics': 'unverified'}
     if stop_event is not None and stop_event.is_set():
         return result
 
-    def query(method, *args):
-        if deadline_s is None:
-            return method(connect_key, *args, stop_event=stop_event)
-        remaining = deadline_s - time.monotonic()
-        if remaining <= 0:
-            return None
-        return method(connect_key, *args, stop_event=stop_event, timeout_s=min(3, remaining))
+    def query(phase, method, *args):
+        options = {'stop_event': stop_event}
+        if deadline_s is not None:
+            remaining = deadline_s - time.monotonic()
+            if remaining <= 0:
+                return None
+            options['timeout_s'] = min(3, remaining)
+        started_ns = time.monotonic_ns()
+        try:
+            return method(connect_key, *args, **options)
+        finally:
+            result['command_durations_ns'][phase] = time.monotonic_ns() - started_ns
 
-    surfaces = query(client.render_service_surfaces)
+    surfaces = query('enumeration', client.render_service_surfaces)
     if stop_event is not None and stop_event.is_set():
         return result
     if surfaces is None:
@@ -164,8 +170,8 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
                 else 'layer_visibility_unknown'}
     if stop_event is not None and stop_event.is_set():
         return result
-    result.update(layer=layer, boundary=_boundary(previous, connect_key, layer))
-    timing = query(client.render_service_surface_timing, layer_name)
+    result.update(layer=layer, boundary=_boundary(previous, connect_key, layer), buffer_queue_id=queue)
+    timing = query('timestamps', client.render_service_surface_timing, layer_name)
     if stop_event is not None and stop_event.is_set():
         return result
     if timing is None:
@@ -174,6 +180,6 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
         return {**result, 'status': 'timing_query_failed'}
     found, pairs, frame_records = _timestamp_pairs(timing.stdout, layer_name)
     return {**result, 'timestamp_pairs': pairs, 'read_host_monotonic_ns': timing.received_host_monotonic_ns,
-            'frame_records': frame_records, 'buffer_queue_id': queue,
+            'frame_records': frame_records,
             'status': (
         'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing')}
