@@ -12,8 +12,8 @@
 
 | 项 | 值 |
 |---|---|
-| 前端资源版本 | **v220**（`web/index.html` 3 处、`web/report.html` 5 处 `?v=`） |
-| 测试 | Python **910** 条 + JS **610** 断言 |
+| 前端资源版本 | **v221**（`web/index.html` 3 处、`web/report.html` 5 处 `?v=`） |
+| 测试 | Python **910** 条 + JS **616** 断言 |
 | 分发方式 | **zip**（`make_zip.bat` / `tools/make_zip.py` → `share/perfcollect-cn-<版本>-<日期>.zip`）——**不制作安装程序** |
 | 采集环境 | Windows + adb 真机（多款设备；详见 `devices.md`） |
 | 工具链 | `uv`（Python）+ `bun`（JS 测试）+ `adb` |

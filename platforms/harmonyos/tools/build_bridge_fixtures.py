@@ -23,7 +23,8 @@ SCENARIOS = {'online': None, 'unauthorized': 'device_unauthorized',
     'offline': 'device_unavailable', 'tool_missing': 'tool_missing',
     'target_disappeared': 'target_disappeared', 'budget': 'output_budget_exceeded', 'timeout': 'timeout'}
 PREPARATION_BUDGETS = {
-    'preflight': {'param get const.product.model': 10, 'param get const.ohos.fullname': 10, 'cat /proc/meminfo': 2},
+    'preflight': {'param get const.product.model': 10, 'param get const.ohos.fullname': 10,
+                  'cat /proc/meminfo': 2, 'cat /sys/devices/system/cpu/present': 2},
     'apps': {'ps -ef': 20, 'aa dump -l': 20},
 }
 

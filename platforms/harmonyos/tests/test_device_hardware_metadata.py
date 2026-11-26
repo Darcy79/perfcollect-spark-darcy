@@ -7,13 +7,17 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from perfcollectharmony.adapter import HarmonyAdapter
-from perfcollectharmony.device_info import HARDWARE_FIELDS, DeviceInfoCache
+from perfcollectharmony.device_info import CPU_PRESENT_PATH, HARDWARE_FIELDS, DeviceInfoCache, _count_present_cpus
 from perfcollectharmony.hdc import CommandResult, HdcClient
+
+
+CPU_QUERY = f'cat {CPU_PRESENT_PATH}'
 
 
 def hardware(mem='MemTotal: 12000000 kB', cpu='synthetic-chip',
              screen='activeMode: 1260x2720, refreshRate=120'):
-    return {'cat /proc/meminfo': mem, 'param get const.product.soc_model': cpu, 'SP_daemon -screen': screen}
+    return {'cat /proc/meminfo': mem, CPU_QUERY: '0-7\n',
+            'param get const.product.soc_model': cpu, 'SP_daemon -screen': screen}
 
 
 def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transport='USB'):
@@ -44,6 +48,45 @@ def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transp
 
 
 class HardwareMetadataTests(unittest.TestCase):
+    def test_present_cpu_list_is_strict_and_counts_sparse_ids(self):
+        for text, expected in (('0', 1), ('0-7\n', 8), ('0-2,4,7-8\r\n', 6), ('5,9', 2), ('0-8191', 8192)):
+            with self.subTest(text=text):
+                self.assertEqual(expected, _count_present_cpus(text))
+        for text in ('', ' ', '0\n1\n', '0-3\n\n', '1-0', '0,0', '0-3,2-4', '3,2', '0-0', '00',
+                     '0,,3', '0, 2', '0,', '+0', '-1', '０-３', '0-8192', '9999999999', 'present: 0-7'):
+            with self.subTest(text=text):
+                self.assertIsNone(_count_present_cpus(text))
+
+    def test_cpu_count_is_cached_on_selected_usb_and_tcp(self):
+        for transport in ('USB', 'TCP'):
+            with self.subTest(transport=transport):
+                adapter, calls = adapter_for(transport=transport)
+                opts = dict(include_metadata=True, metadata_cache=DeviceInfoCache(), connection_scope='one')
+                first = adapter.preflight('PHONE', **opts)
+                second = adapter.preflight('PHONE', **opts)
+                count = first['target']['metadata']['cpu_count']
+                self.assertEqual((8, CPU_PRESENT_PATH, 'logical_cpus', 'device', None),
+                                 tuple(count[key] for key in ('value', 'source', 'unit', 'scope', 'reason')))
+                self.assertEqual(count, second['target']['metadata']['cpu_count'])
+                self.assertEqual('hit', second['target']['metadata']['cache']['status'])
+                self.assertEqual([(('synthetic-never-execute', '-t', 'PHONE', 'shell', CPU_QUERY), 2)],
+                                 [(argv, timeout) for argv, timeout in calls if argv[-1] == CPU_QUERY])
+
+    def test_bad_present_cpu_receipt_preserves_other_hardware(self):
+        good = CommandResult(('fixture',), 0, '0-7\n', '')
+        for response, reason in (
+                ('', 'field_missing_invalid_or_ambiguous'),
+                (replace(good, timed_out=True), 'timeout'),
+                (replace(good, output_limited=True), 'output_budget_exceeded'),
+                (replace(good, output_complete=False), 'incomplete_transport'),
+                (replace(good, returncode=1, stderr='Permission denied'), 'permission_denied')):
+            with self.subTest(reason=reason):
+                adapter, _ = adapter_for({**hardware(), CPU_QUERY: response})
+                metadata = adapter.preflight('PHONE', include_metadata=True)['target']['metadata']
+                self.assertIsNone(metadata['cpu_count']['value'])
+                self.assertEqual(reason, metadata['cpu_count']['reason'])
+                self.assertEqual(12288000000, metadata['ram_total_bytes']['value'])
+
     def test_basic_metadata_at_most_two_workers_keeps_independent_failure_and_fallback(self):
         paired = threading.Barrier(2)
         lock = threading.Lock()
@@ -67,7 +110,7 @@ class HardwareMetadataTests(unittest.TestCase):
                     paired.wait(timeout=2)
                 if command == system:
                     return CommandResult(argv, -1, 'partial-system', '', timed_out=True, output_complete=False)
-                text = {model: 'synthetic-model', memory: 'MemTotal: 50 kB',
+                text = {model: 'synthetic-model', memory: 'MemTotal: 50 kB', CPU_QUERY: '0-3',
                         deviceinfo: 'deviceTypeName: Synthetic SoC\nactiveMode: 10x20'}[command]
                 return CommandResult(argv, 0, text, '')
             finally:
@@ -76,10 +119,10 @@ class HardwareMetadataTests(unittest.TestCase):
 
         results = HdcClient('unused', runner=runner).device_metadata('DEVICE')
         self.assertEqual(2, peak)
-        self.assertCountEqual([model, system, memory], [command for command, _ in calls[:3]])
+        self.assertCountEqual([model, system, memory, CPU_QUERY], [command for command, _ in calls[:4]])
         self.assertEqual((deviceinfo, 3), calls[-1])
-        maximum = {model: 10, system: 10, memory: 2}
-        self.assertTrue(all(0 < timeout <= maximum[command] for command, timeout in calls[:3]))
+        maximum = {model: 10, system: 10, memory: 2, CPU_QUERY: 2}
+        self.assertTrue(all(0 < timeout <= maximum[command] for command, timeout in calls[:4]))
         self.assertEqual('synthetic-model', results['model'].stdout)
         self.assertEqual('MemTotal: 50 kB', results['ram_total_bytes'].stdout)
         self.assertTrue(results['os'].timed_out)
@@ -100,7 +143,7 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertEqual('usb', info['transport']['value'])
         self.assertEqual('const.product.soc_model', info['cpu_hardware']['source'])
         self.assertEqual(hardware()['SP_daemon -screen'], result['evidence']['metadata.screen_resolution']['stdout'])
-        self.assertEqual(8, len(calls))
+        self.assertEqual(9, len(calls))
         for query, budget in (('cat /proc/meminfo', 2), ('param get const.product.soc_model', 2),
                               ('SP_daemon -deviceinfo', 3), ('SP_daemon -screen', 3)):
             self.assertEqual([budget], [timeout for argv, timeout in calls if argv[-1] == query])
@@ -148,7 +191,7 @@ class HardwareMetadataTests(unittest.TestCase):
                 result = adapter.preflight('PHONE', include_metadata=True)
                 self.assertEqual('ready', result['status'])
                 self.assertNotIn('network_state', result['target']['metadata'])
-                self.assertEqual(8, len(calls))
+                self.assertEqual(9, len(calls))
 
     def test_non_usb_and_lightweight_preflight_skip_route_query(self):
         for transport, include_metadata in (('TCP', True), ('UART', True), ('Wi-Fi', True), ('USB', False)):
@@ -176,7 +219,7 @@ class HardwareMetadataTests(unittest.TestCase):
                           'activeMode: 1x2\nactiveMode: 2x1')]
         for raw in cases:
             with self.subTest(raw=raw):
-                adapter, _ = adapter_for(raw)
+                adapter, _ = adapter_for({**raw, CPU_QUERY: ''})
                 info = adapter.preflight('PHONE', include_metadata=True)['target']['metadata']
                 for name in HARDWARE_FIELDS:
                     self.assertIsNone(info[name]['value'])
@@ -205,7 +248,7 @@ class HardwareMetadataTests(unittest.TestCase):
                 self.assertEqual('ready', result['status'])
                 for name in HARDWARE_FIELDS:
                     self.assertIsNone(result['target']['metadata'][name]['value'])
-                self.assertEqual(8, len(calls))
+                self.assertEqual(9, len(calls))
         adapter, _ = adapter_for(exception=OSError('synthetic startup failure'))
         self.assertEqual('ready', adapter.preflight('PHONE', include_metadata=True)['status'])
 
@@ -222,7 +265,7 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertEqual('1040×1800', metadata['screen_resolution']['value'])
         self.assertEqual('permission_denied', metadata['ram_total_bytes']['reason'])
         self.assertNotIn('PRIVATE-', repr(result))
-        self.assertEqual(6, len(calls))
+        self.assertEqual(7, len(calls))
         self.assertNotIn('metadata.hardware', result['evidence'])
 
     def test_cancel_during_model_query_skips_hardware(self):
@@ -242,7 +285,7 @@ class HardwareMetadataTests(unittest.TestCase):
         opts = dict(include_metadata=True, metadata_cache=DeviceInfoCache(), connection_scope='one')
         first = adapter.preflight('PHONE', **opts)
         second = adapter.preflight('PHONE', **opts)
-        self.assertEqual(10, len(calls))
+        self.assertEqual(11, len(calls))
         self.assertEqual(2, sum(argv[-1] == 'hidumper -s NetsysNative' for argv, _ in calls))
         self.assertEqual('hit', second['target']['metadata']['cache']['status'])
         for name in HARDWARE_FIELDS:

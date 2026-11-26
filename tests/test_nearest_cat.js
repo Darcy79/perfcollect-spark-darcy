@@ -173,6 +173,16 @@ if (typeof deviceInfoLines !== 'function') {
   process.exit(1);
 }
 {
+  for (const [model, code, expected] of [
+    ['iPhone17,3','t8140','A18'], ['iPhone17,1','t8140','A18 Pro'],
+    ['iPhone18,3','t8150','A19'], ['iPhone18,1','t8150','A19 Pro'],
+    ['iPhone99,99','t9999','t9999（硬件代号）']
+  ]) {
+    const rows = deviceInfoLines({model, cpu_hardware:code, metadata:{platform:'ios'}});
+    eq(rows.find(row => row.label === '芯片').value, expected, model + ' 芯片');
+  }
+  eq(deviceInfoLines({model:'SGT-AL10',cpu_hardware:'Kirin9030Pro',cpu_count:12})
+    .find(row => row.label === '芯片').value, 'Kirin9030Pro · 12 核', '鸿蒙逻辑核数');
   const lines = deviceInfoLines({ model: 'Phone', connection: { label: '无线ADB', network_note: '网络含ADB通信' } }, 8);
   eq(lines.length, 3, 'deviceInfoLines：无线连接与流量口径');
   eq(lines[1].value, '无线ADB', 'deviceInfoLines：保留采集时连接方式');

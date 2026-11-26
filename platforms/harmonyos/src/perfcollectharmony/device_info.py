@@ -17,13 +17,34 @@ def field(value, source, reason=None):
     return {'value': value, 'source': source, 'reason': reason}
 
 
-HARDWARE_FIELDS = ('ram_total_bytes', 'cpu_hardware', 'screen_resolution')
+HARDWARE_FIELDS = ('ram_total_bytes', 'cpu_hardware', 'screen_resolution', 'cpu_count')
+CPU_PRESENT_PATH = '/sys/devices/system/cpu/present'
+_MAX_CPU_ID = 8191
+_CPU_RANGE = re.compile(r'(0|[1-9][0-9]{0,3})(?:-(0|[1-9][0-9]{0,3}))?')
 OPTIONAL_METADATA_FIELDS = ('model', 'os') + HARDWARE_FIELDS
 HARDWARE_SOURCES = {
     'ram_total_bytes': '/proc/meminfo:MemTotal',
     'cpu_hardware': 'const.product.soc_model',
     'screen_resolution': 'SP_daemon -screen:activeMode',
+    'cpu_count': CPU_PRESENT_PATH,
 }
+
+
+def _count_present_cpus(text):
+    """Count the ordered, disjoint CPU IDs in one sysfs cpulist line."""
+    line = text[:-2] if text.endswith('\r\n') else text.removesuffix('\n')
+    previous_end = -1
+    count = 0
+    for entry in line.split(','):
+        match = _CPU_RANGE.fullmatch(entry)
+        if match is None:
+            return None
+        start, end = int(match[1]), int(match[2] or match[1])
+        if not previous_end < start <= end <= _MAX_CPU_ID or (match[2] is not None and start == end):
+            return None
+        count += end - start + 1
+        previous_end = end
+    return count
 
 
 def deviceinfo_fields(response):
@@ -53,6 +74,8 @@ def _hardware_value(name, response):
             rows = re.findall(r'^MemTotal:[ \t]*([0-9]{1,18})[ \t]+kB[ \t]*\r?$', text, re.M)
             if len(rows) == 1 and int(rows[0]) > 0:
                 value = int(rows[0]) * 1024
+        elif name == 'cpu_count':
+            value = _count_present_cpus(text)
         elif name == 'cpu_hardware':
             candidate = text.strip()
             if (re.fullmatch(r'[\w][\w .+()/\-]{0,127}', candidate) and any(c.isalpha() for c in candidate)
@@ -74,6 +97,8 @@ def _hardware_value(name, response):
                       semantics='kernel-reported total usable RAM; excludes reserved memory; not marketed capacity')
     if name == 'screen_resolution':
         result.update(unit='px', scope='current_active_screen_mode')
+    if name == 'cpu_count':
+        result.update(unit='logical_cpus', scope='device', semantics='kernel-reported present logical CPUs')
     return result
 
 

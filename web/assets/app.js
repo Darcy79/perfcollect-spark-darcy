@@ -866,6 +866,49 @@
       return typeof value === 'string' && value.trim() && !privateIds.includes(value);
     }) || '';
   }
+  // Exact ProductType catalog from https://api.appledb.dev/device/main.json (2026-11-25).
+  // Standard and Pro models can report the same HardwarePlatform.
+  var appleChipByModel = new Map();
+  [
+    ['A10', 'iPad7,11 iPad7,12 iPad7,5 iPad7,6 iPhone9,1 iPhone9,2 iPhone9,3 iPhone9,4 iPod9,1'],
+    ['A10X', 'iPad7,1 iPad7,2 iPad7,3 iPad7,4'],
+    ['A11', 'iPhone10,1 iPhone10,2 iPhone10,3 iPhone10,4 iPhone10,5 iPhone10,6'],
+    ['A12', 'iPad11,1 iPad11,2 iPad11,3 iPad11,4 iPad11,6 iPad11,7 iPhone11,2 iPhone11,4 iPhone11,6 iPhone11,8'],
+    ['A12X', 'iPad8,1 iPad8,2 iPad8,3 iPad8,4 iPad8,5 iPad8,6 iPad8,7 iPad8,8'],
+    ['A12Z', 'iPad8,10 iPad8,11 iPad8,12 iPad8,9'],
+    ['A13', 'iPad12,1 iPad12,2 iPhone12,1 iPhone12,3 iPhone12,5 iPhone12,8'],
+    ['A14', 'iPad13,1 iPad13,18 iPad13,19 iPad13,2 iPad13,20 iPad13,21 iPhone13,1 iPhone13,2 iPhone13,3 iPhone13,4'],
+    ['A15', 'iPad14,1 iPad14,2 iPhone14,2 iPhone14,3 iPhone14,4 iPhone14,5 iPhone14,6 iPhone14,7 iPhone14,8'],
+    ['A16', 'iPad15,7 iPad15,8 iPhone15,2 iPhone15,3 iPhone15,4 iPhone15,5'],
+    ['A17 Pro', 'iPad16,1 iPad16,2 iPhone16,1 iPhone16,2'],
+    ['A18', 'iPhone17,3 iPhone17,4 iPhone17,5'],
+    ['A18 Pro', 'iPhone17,1 iPhone17,2'],
+    ['A19', 'iPhone18,3 iPhone18,5'],
+    ['A19 Pro', 'iPhone18,1 iPhone18,2 iPhone18,4'],
+    ['A20 Pro', 'iPad19,1 iPad19,2 iPhone19,2 iPhone19,3 iPhone19,4 iPhone19,7'],
+    ['A4', 'iPad1,1 iPhone3,1 iPhone3,2 iPhone3,3 iPod4,1'],
+    ['A5', 'iPad2,1 iPad2,2 iPad2,3 iPad2,4 iPad2,5 iPad2,6 iPad2,7 iPhone4,1 iPod5,1'],
+    ['A5X', 'iPad3,1 iPad3,2 iPad3,3'],
+    ['A6', 'iPhone5,1 iPhone5,2 iPhone5,3 iPhone5,4'],
+    ['A6X', 'iPad3,4 iPad3,5 iPad3,6'],
+    ['A7', 'iPad4,1 iPad4,2 iPad4,3 iPad4,4 iPad4,5 iPad4,6 iPad4,7 iPad4,8 iPad4,9 iPhone6,1 iPhone6,2'],
+    ['A8', 'iPad5,1 iPad5,2 iPhone7,1 iPhone7,2 iPod7,1'],
+    ['A8X', 'iPad5,3 iPad5,4 iPad5,5 iPad5,6'],
+    ['A9', 'iPad6,1 iPad6,11 iPad6,12 iPad6,2 iPhone8,1 iPhone8,2 iPhone8,4'],
+    ['A9X', 'iPad6,3 iPad6,4 iPad6,7 iPad6,8'],
+    ['M1', 'iPad13,10 iPad13,11 iPad13,16 iPad13,17 iPad13,4 iPad13,5 iPad13,6 iPad13,7 iPad13,8 iPad13,9'],
+    ['M2', 'iPad14,10 iPad14,11 iPad14,3 iPad14,4 iPad14,5 iPad14,6 iPad14,8 iPad14,9'],
+    ['M3', 'iPad15,3 iPad15,4 iPad15,5 iPad15,6'],
+    ['M4', 'iPad16,10 iPad16,11 iPad16,3 iPad16,4 iPad16,5 iPad16,6 iPad16,8 iPad16,9'],
+    ['M5', 'iPad17,1 iPad17,2 iPad17,3 iPad17,4'],
+    ['Samsung S5L8720', 'iPod2,1'],
+    ['Samsung S5L8900', 'iPhone1,1 iPhone1,2 iPod1,1'],
+    ['Samsung S5L8920', 'iPhone2,1'],
+    ['Samsung S5L8922', 'iPod3,1'],
+  ].forEach(function (entry) {
+    entry[1].split(' ').forEach(function (id) { appleChipByModel.set(id, entry[0]); });
+  });
+
   function deviceInfoLines(device, cores) {
     if (!device || typeof device !== 'object') return [];
     var lines = [];
@@ -884,13 +927,12 @@
     }
     // ② 芯片行（硬件型号 / 主频先组，核数仅在有芯片信息时追加）
     var chip = [];
-    if (device.cpu_hardware) {
-      var hardware = device.cpu_hardware;
-      if (device.metadata && device.metadata.platform === 'ios') {
-        hardware = /^t8140$/i.test(hardware) ? 'A18 Pro' : hardware + '（硬件代号）';
-      }
-      chip.push(hardware);
-    }
+    var hardware = device.cpu_hardware;
+    var appleChip = appleChipByModel.get(device.model);
+    if (appleChip) hardware = appleChip;
+    else if (hardware && device.metadata && device.metadata.platform === 'ios')
+      hardware += '（硬件代号）';
+    if (hardware) chip.push(hardware);
     if (device.cpu_max_freq_mhz) chip.push(device.cpu_max_freq_mhz + 'MHz');
     var cpuCount = Number.isInteger(cores) && cores > 0 ? cores : device.cpu_count;
     if (chip.length && Number.isInteger(cpuCount) && cpuCount > 0 && cpuCount <= 4096) chip.push(cpuCount + ' 核');

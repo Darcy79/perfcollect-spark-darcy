@@ -71,6 +71,8 @@ class FakeTransport:
             if name == 'stop_during_metadata' and self.phase == 'collect':
                 self.observation.request_stop(self.stop)
             return result('synthetic-model' if command.endswith('model') else 'synthetic-os')
+        if command == 'cat /sys/devices/system/cpu/present':
+            return result('0-7\n')
         if command in ('cat /proc/meminfo', 'SP_daemon -deviceinfo', 'SP_daemon -screen'):
             return result()
         if command == 'hidumper -s NetsysNative':

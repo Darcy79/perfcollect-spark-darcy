@@ -24,7 +24,7 @@ class ReliabilityContractTests(unittest.TestCase):
         self.assertEqual('com.example.app', data['apps']['apps'][0]['package'])
         self.assertFalse(data['apps']['apps'][0]['label_metadata']['device_language_verified'])
         self.assertEqual((20, 'complete'), (data['expected']['sample_count'], data['expected']['terminal_status']))
-        for phase, count in (('discover', 1), ('preflight', 8), ('apps', 4), ('collect', 11)):
+        for phase, count in (('discover', 1), ('preflight', 9), ('apps', 4), ('collect', 11)):
             self.assertEqual(count, sum(c['phase'] == phase for c in data['commands']), phase)
         self.assertEqual([('preflight', 2)], [(c['phase'], c['timeout_s']) for c in data['commands']
                                               if c['argv'][-1] == 'hidumper -s NetsysNative'])

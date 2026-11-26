@@ -314,7 +314,7 @@ class HarmonyBackend:
             'model': (metadata.get('model') or {}).get('value'),
             **nominal_ram('harmonyos', (metadata.get('model') or {}).get('value')),
             'system_version': (metadata.get('os') or {}).get('value'),
-            **{k:(metadata.get(k) or {}).get('value') for k in ('cpu_hardware','screen_resolution','ram_total_bytes')},
+            **{k:(metadata.get(k) or {}).get('value') for k in ('cpu_hardware','cpu_count','screen_resolution','ram_total_bytes')},
             'connection':{'label': 'Wi-Fi' if transport == 'tcp' else transport or 'HDC',
                           'transport': 'wifi' if transport == 'tcp' else transport},
             'metadata': deepcopy(metadata),

@@ -817,7 +817,7 @@ class HdcClient:
 
     def device_metadata(self, connect_key, stop_event=None):
         """Read bounded metadata and keep only approved fields from deviceinfo."""
-        from .device_info import deviceinfo_fields
+        from .device_info import CPU_PRESENT_PATH, deviceinfo_fields
 
         stop = stop_event if stop_event is not None else threading.Event()
         def read_basic(key, command, *, timeout_s):
@@ -827,6 +827,7 @@ class HdcClient:
             ('model', 'param get const.product.model', 10),
             ('os', 'param get const.ohos.fullname', 10),
             ('ram_total_bytes', 'cat /proc/meminfo', 2),
+            ('cpu_count', f'cat {CPU_PRESENT_PATH}', 2),
         ), budget_s=12, stop_event=stop, read=read_basic)
         if stop.is_set():
             return responses
