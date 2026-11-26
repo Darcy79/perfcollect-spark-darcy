@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 from pathlib import Path
+from unittest import SkipTest
 
 from perfcollectios import native_activity_decoder as native, activity_frame_probe as probe
 from test_app_sync_startup import DynamicDvt
@@ -12,6 +13,9 @@ from test_native_activity_realtime import encode_native,notice
 
 def templates():
     source=Path(__file__).resolve().parents[3].joinpath('docs-local/ios-activity-progress-retest-real-20261030/evidence')
+    # 这份证据只在维护者本机存在（docs-local 不入库）；CI 与干净检出应跳过而不是报错。
+    if not (source/'payloads.bin').is_file():
+        raise SkipTest('local-device-fixture: ios-activity-progress-retest-real-20261030')
     rows=[]
     with native.Decoder(3040,on_row=lambda r:rows.append(copy.deepcopy(r))) as decoder,(source/'payloads.bin').open('rb') as stream:
         for line in (source/'payloads.jsonl').read_bytes().splitlines():
