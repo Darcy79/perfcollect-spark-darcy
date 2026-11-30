@@ -16,6 +16,7 @@ import threading
 import time
 
 from .temperature_source import TemperatureSource
+from .transport import TransportError
 
 
 DIRECTORY = 'temperature'
@@ -31,10 +32,15 @@ POINTS_LIMIT = 16 * 1024 * 1024
 COMMITS_LIMIT = 1024 * 1024
 RECORD_LIMIT = 128 * 1024 + 1
 CONNECT_TIMEOUT_S = 4
+RSD_CONNECT_TIMEOUT_S = 20
+RSD_ROUTE = 'windows_remote_pairing_rsd'
+RSD_DIAGNOSTICS_SERVICE = 'com.apple.mobile.diagnostics_relay.shim.remote'
 STAGE_TIMEOUT_S = 3
 CLOSE_TIMEOUT_S = 2
-# Enter (3 s) + cancelled stage settlement (2 s) + Diagnostics close (2 s)
-# and its settlement (2 s) + Lockdown close (2 s), plus reporting margin.
+RSD_CLOSE_TIMEOUT_S = 4
+# Grace covers Diagnostics entry (3 s), stage settlement (2 s), normal
+# Diagnostics close (2 s) and RSD owner close (4 s), with sealing margin.
+# Unsettled cleanup is still a failure and may reach the forced reap path.
 STOP_GRACE_S = 12
 REAP_GRACE_S = 1
 RECOVERY_ALLOWANCE_S = 2
@@ -296,7 +302,7 @@ def _publish_report(output, report, prefix, *, recovery=False):
     tmp.replace(output / REPORT_FILE)
 
 
-def _recover_exited_child(output, exit_code, code, *, interval_s=None):
+def _recover_exited_child(output, exit_code, code, *, interval_s=None, transport_kind='usb'):
     """Publish a failed seal for an owned child that the supervisor has reaped."""
     if type(exit_code) is not int:
         return 'exit_unconfirmed'
@@ -325,7 +331,8 @@ def _recover_exited_child(output, exit_code, code, *, interval_s=None):
               'interval_s': interval_s, 'scope': 'device', 'file_limit_bytes': FILE_LIMIT,
               'points_file_limit_bytes': POINTS_LIMIT if interval_s == 2 else FILE_LIMIT,
               'point_limit': FAST_MAX_POINTS if interval_s == 2 else MAX_POINTS,
-              'remote_cleanup': 'unknown', 'availability_counts': counts}
+              'remote_cleanup': 'unknown', 'availability_counts': counts,
+              **_route_descriptor(transport_kind)}
     _publish_report(output, report, prefix, recovery=True)
     child_temporary = output / (REPORT_FILE + '.tmp')
     try:
@@ -340,8 +347,119 @@ def _recover_exited_child(output, exit_code, code, *, interval_s=None):
     return 'failed_seal_recovered'
 
 
-async def capture(output, serial, stop, *, connect=None, factory=None, interval_s=None):
-    """Own a fresh paired USB Lockdown connection; write only selected decoded evidence."""
+def _route_descriptor(transport_kind):
+    if transport_kind == 'remote_pairing':
+        return {'transport_kind': transport_kind, 'route': RSD_ROUTE,
+                'service': RSD_DIAGNOSTICS_SERVICE, 'method': 'get_battery'}
+    return {}
+
+
+def _endpoint(serial, transport_kind, endpoint):
+    if transport_kind == 'remote_pairing':
+        from .remote_pairing import validate_endpoint
+        return validate_endpoint(serial, endpoint)
+    if transport_kind != 'usb' or endpoint is not None:
+        raise TransportError('protocol_error', 'Temperature requires one explicit USB or RemotePairing route')
+    return None
+
+
+class _TemperatureProvider:
+    """Own one paired transport and reuse the RSD guard/budget across rebuilds."""
+
+    def __init__(self, serial, endpoint, stop, connect):
+        self.serial = serial
+        self.endpoint = endpoint
+        self.stop = stop
+        self.connect = connect
+        self.parent = None
+        self.resources = []
+        self.unsettled = []
+        self.close_status = None
+        self._rsd_sdk = self._rsd_owner = None
+
+    def remote_pairing_owner(self, serial, endpoint):
+        if self._rsd_owner is None:
+            self._rsd_owner = self._rsd_sdk.remote_pairing_owner(serial, endpoint)
+        return self._rsd_owner
+
+    async def open(self, remaining_s=RSD_CONNECT_TIMEOUT_S):
+        from .frame_trace_source import _StopRequested, bounded
+
+        if self.stop.is_set():
+            return None
+        if self.unsettled:
+            raise TransportError('cleanup_failed', 'Temperature provider open is still unsettled')
+        try:
+            if self.endpoint is not None:
+                return await self._open_rsd(remaining_s)
+            if self.connect is None:
+                from pymobiledevice3.lockdown import create_using_usbmux
+                self.connect = create_using_usbmux
+            self.parent = await bounded(self.connect(serial=self.serial, connection_type='USB',
+                autopair=False, pair_timeout=0), min(CONNECT_TIMEOUT_S, remaining_s),
+                stage='temperature_usb_open', unsettled=self.unsettled, stop_event=self.stop)
+            usb_device = getattr(getattr(self.parent, 'service', None), 'mux_device', None)
+            if (self.parent.paired is not True or self.parent.udid != self.serial or
+                    getattr(usb_device, 'connection_type', None) != 'USB'):
+                raise TransportError('existing_pairing_required', 'Temperature requires the exact trusted USB device')
+            return self.parent
+        except _StopRequested:
+            return None
+
+    async def _open_rsd(self, remaining_s):
+        from pymobiledevice3.services.diagnostics import DiagnosticsService
+        from .frame_trace_source import bounded
+        from .remote_pairing import RemotePairingPreparationSDK, open_remote_pairing_rsd
+
+        if self._rsd_sdk is None:
+            self._rsd_sdk = RemotePairingPreparationSDK(identity_only=False)
+
+        async def call(coro, stage):
+            return await bounded(self._rsd_sdk.budget.guard(coro), min(RSD_CONNECT_TIMEOUT_S, remaining_s),
+                                 stage=stage, unsettled=self.unsettled, stop_event=self.stop)
+
+        provider, _, services, _ = await open_remote_pairing_rsd(
+            self, serial=self.serial, endpoint=self.endpoint, call=call,
+            resources=self.resources, set_stage=lambda _: None)
+        if DiagnosticsService.RSD_SERVICE_NAME != RSD_DIAGNOSTICS_SERVICE:
+            raise TransportError('unsupported_version', 'SDK RSD Diagnostics service contract changed')
+        if not isinstance(services.get(RSD_DIAGNOSTICS_SERVICE), dict):
+            raise TransportError('service_unavailable', 'Verified RSD did not advertise the Diagnostics relay')
+        return provider
+
+    async def rebuild(self, remaining_s):
+        started = time.monotonic()
+        await self.close()
+        remaining_s -= time.monotonic() - started
+        if remaining_s <= 0 and not self.stop.is_set():
+            raise TransportError('timeout', 'Temperature provider rebuild exceeded total duration')
+        return await self.open(remaining_s)
+
+    async def close(self):
+        from .timeouts import bounded_cleanup
+
+        parent, self.parent = self.parent, None
+        resources, self.resources = self.resources, []
+        field = 'rsd_cleanup' if self.endpoint is not None else 'lockdown_cleanup'
+        if self.unsettled:
+            self.close_status = (field, 'unsettled_open')
+            raise TransportError('cleanup_failed', 'Temperature provider open is still unsettled')
+        if not resources and parent is None:
+            return
+        try:
+            for _, close in reversed(resources):
+                await bounded_cleanup(close, RSD_CLOSE_TIMEOUT_S)
+            if parent is not None:
+                await bounded_cleanup(parent.close, CLOSE_TIMEOUT_S)
+        except Exception as exc:
+            self.close_status = (field, type(exc).__name__)
+            raise TransportError('cleanup_failed', 'Temperature provider close failed') from exc
+        self.close_status = (field, 'local_call_returned')
+
+
+async def capture(output, serial, stop, *, connect=None, factory=None, interval_s=None,
+                  transport_kind='usb', endpoint=None):
+    """Keep one exact paired provider in the child for all battery reads."""
     output = Path(output)
     interval_s = INTERVAL_S if interval_s is None else validate_interval(interval_s)
     max_points = FAST_MAX_POINTS if interval_s == 2 else MAX_POINTS
@@ -351,21 +469,16 @@ async def capture(output, serial, stop, *, connect=None, factory=None, interval_
     report = {'format': 'perfcollectios-temperature-sidecar-v1', 'status': 'complete',
               'interval_s': interval_s, 'scope': 'device', 'file_limit_bytes': FILE_LIMIT,
               'points_file_limit_bytes': points_limit, 'point_limit': max_points,
-              'availability_counts': {}, 'remote_cleanup': 'unknown'}
+              'availability_counts': {}, 'remote_cleanup': 'unknown',
+              **_route_descriptor(transport_kind)}
     counts = report['availability_counts']
-    parent = source = None
+    provider = source = None
     try:
-        if not stop.is_set():
-            if connect is None:
-                from pymobiledevice3.lockdown import create_using_usbmux
-                connect = create_using_usbmux
-            async with asyncio.timeout(CONNECT_TIMEOUT_S):
-                parent = await connect(serial=serial, connection_type='USB', autopair=False, pair_timeout=0)
-            usb_device = getattr(getattr(parent, 'service', None), 'mux_device', None)
-            if (parent.paired is not True or parent.udid != serial or
-                    getattr(usb_device, 'connection_type', None) != 'USB'):
-                report.update(status='failed', code='existing_pairing_required')
-        if parent is not None and report['status'] == 'complete' and not stop.is_set():
+        selected = _endpoint(serial, transport_kind, endpoint)
+        selected = {'host': selected[0], 'port': selected[1]} if selected is not None else None
+        provider = _TemperatureProvider(serial, selected, stop, connect)
+        parent = await provider.open()
+        if parent is not None and not stop.is_set():
             with (output / NATIVE_FILE).open('xb') as raw, (output / POINTS_FILE).open('xb') as points, \
                     (output / COMMITS_FILE).open('xb') as commits:
                 def emit(value):
@@ -390,11 +503,15 @@ async def capture(output, serial, stop, *, connect=None, factory=None, interval_
                     provenance='synthetic' if factory is not None else 'device_capture',
                     interval_s=interval_s, max_points=max_points, max_duration_s=13 * 3600,
                     max_evidence_bytes=FILE_LIMIT, stage_timeout_s=STAGE_TIMEOUT_S, stop_timeout_s=CLOSE_TIMEOUT_S,
-                    use_iopm_temperature_contract=True)
+                    use_iopm_temperature_contract=True, reconnect_provider=provider.rebuild)
                 async with source:
                     await source.run(emit, stop)
     except Exception as exc:
-        report.update(status='failed', error_type=type(exc).__name__, code=getattr(exc, 'code', None))
+        code = getattr(exc, 'code', None)
+        if code is None and transport_kind == 'remote_pairing':
+            from .pmd_api import classify_error
+            code = classify_error(exc)
+        report.update(status='failed', error_type=type(exc).__name__, code=code)
     finally:
         if source is not None and source.last_summary is not None:
             summary = source.last_summary
@@ -402,42 +519,56 @@ async def capture(output, serial, stop, *, connect=None, factory=None, interval_
                                   ('status', 'termination_trigger', 'responses', 'points', 'displayable_points')}
             report['diagnostics_cleanup'] = [{k: item[k] for k in ('action', 'status')}
                                               for item in summary['cleanup']]
-        if parent is not None:
+            if 'recovery' in summary:
+                report['sampling']['recovery'] = summary['recovery']
+        if provider is not None:
             try:
-                async with asyncio.timeout(CLOSE_TIMEOUT_S):
-                    await parent.close()
-                report['lockdown_cleanup'] = 'local_call_returned'
-            except Exception as exc:
-                report['lockdown_cleanup'] = type(exc).__name__
+                await provider.close()
+            except TransportError:
                 if report['status'] != 'failed':
                     report.update(status='failed', code='cleanup_failed')
+            if provider.close_status is not None:
+                field, status = provider.close_status
+                report[field] = status
         if report['status'] == 'complete' and stop.is_set():
             report['status'] = 'stopped'
         _publish_report(output, report, prefix)
     return 1 if report['status'] == 'failed' else 0
 
 
-def descriptor(status, *, interval_s=None):
+def descriptor(status, *, interval_s=None, transport_kind='usb'):
     return {'status': status, 'scope': 'device', 'interval_s': INTERVAL_S if interval_s is None else interval_s,
             'relative_to': 'continuous_parent', 'directory': DIRECTORY,
             'points_file': POINTS_FILE, 'evidence_file': NATIVE_FILE, 'commits_file': COMMITS_FILE,
-            'report_file': REPORT_FILE}
+            'report_file': REPORT_FILE, **_route_descriptor(transport_kind)}
 
 
-async def supervise(output, serial, stop, *, spawn=None, interval_s=None):
+async def supervise(output, serial, stop, *, spawn=None, interval_s=None,
+                    transport_kind='usb', endpoint=None):
     """Signal normal stop with stdin EOF and forcibly reap only after a bounded grace."""
     interval_s = INTERVAL_S if interval_s is None else validate_interval(interval_s)
+    def describe(status):
+        return descriptor(status, interval_s=interval_s, transport_kind=transport_kind)
+
     if stop.is_set():
-        return descriptor('stopped_before_start', interval_s=interval_s)
+        return describe('stopped_before_start')
+    try:
+        selected_endpoint = _endpoint(serial, transport_kind, endpoint)
+    except TransportError as exc:
+        return {**describe('start_failed'), 'error_type': type(exc).__name__, 'code': exc.code}
+    route_args = []
+    if selected_endpoint is not None:
+        host, port = selected_endpoint
+        route_args = ['--transport', 'remote_pairing', '--host', host, '--port', str(port)]
     output = Path(output)
     try:
         output.lstat()
     except FileNotFoundError:
         pass
     except OSError as exc:
-        return {**descriptor('start_failed', interval_s=interval_s), 'error_type': type(exc).__name__}
+        return {**describe('start_failed'), 'error_type': type(exc).__name__}
     else:
-        return {**descriptor('start_failed', interval_s=interval_s), 'error_type': 'FileExistsError'}
+        return {**describe('start_failed'), 'error_type': 'FileExistsError'}
     env = dict(os.environ)
     paths = [str(Path(__file__).resolve().parents[1])]
     executable = sys.executable
@@ -462,11 +593,12 @@ async def supervise(output, serial, stop, *, spawn=None, interval_s=None):
     try:
         async with asyncio.timeout(CONNECT_TIMEOUT_S):
             process = await spawn(executable, '-B', *child_command, '--device', serial,
-                '--output', str(output), '--interval-s', str(interval_s), env=env, stdin=asyncio.subprocess.PIPE,
+                '--output', str(output), '--interval-s', str(interval_s), *route_args,
+                env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except Exception as exc:
-        return {**descriptor('start_failed', interval_s=interval_s), 'error_type': type(exc).__name__}
+        return {**describe('start_failed'), 'error_type': type(exc).__name__}
     finished = asyncio.create_task(process.wait())
     stopping = asyncio.create_task(stop.wait())
     status = 'finished'
@@ -500,7 +632,8 @@ async def supervise(output, serial, stop, *, spawn=None, interval_s=None):
                 status = 'child_failed'
             code = 'child_exited_without_seal' if status == 'finished' else status
             try:
-                seal = _recover_exited_child(output, process.returncode, code, interval_s=interval_s)
+                seal = _recover_exited_child(output, process.returncode, code,
+                                             interval_s=interval_s, transport_kind=transport_kind)
             except Exception as exc:
                 seal = 'recovery_failed'
                 if status == 'finished':
@@ -513,13 +646,13 @@ async def supervise(output, serial, stop, *, spawn=None, interval_s=None):
         else:
             recovery_error = None
     exit_code = process.returncode
-    result = {**descriptor(status, interval_s=interval_s), 'exit_code': exit_code, 'terminal_seal': seal}
+    result = {**describe(status), 'exit_code': exit_code, 'terminal_seal': seal}
     if recovery_error is not None:
         result['recovery_error_type'] = recovery_error
     return result
 
 
-async def _child(output, serial, interval_s):
+async def _child(output, serial, interval_s, transport_kind, endpoint):
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
 
@@ -531,16 +664,21 @@ async def _child(output, serial, interval_s):
                 loop.call_soon_threadsafe(stop.set)
 
     threading.Thread(target=watch_parent, daemon=True, name='temperature-parent-watch').start()
-    return await capture(output, serial, stop, interval_s=interval_s)
+    return await capture(output, serial, stop, interval_s=interval_s,
+                         transport_kind=transport_kind, endpoint=endpoint)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--device', required=True, help='Explicit paired USB serial')
+    parser.add_argument('--device', required=True, help='Explicit paired device UDID')
+    parser.add_argument('--transport', choices=('usb', 'remote_pairing'), default='usb')
+    parser.add_argument('--host')
+    parser.add_argument('--port', type=int)
     parser.add_argument('--output', required=True, type=Path, help='Fresh sidecar directory')
     parser.add_argument('--interval-s', type=int, choices=(2, 10), default=INTERVAL_S)
     args = parser.parse_args(argv)
-    return asyncio.run(_child(args.output, args.device, args.interval_s))
+    endpoint = None if args.host is None and args.port is None else {'host': args.host, 'port': args.port}
+    return asyncio.run(_child(args.output, args.device, args.interval_s, args.transport, endpoint))
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
-"""Bounded endpoint discovery for existing iOS RemotePairing records."""
+"""Bounded endpoint discovery and explicit USB RemotePairing preparation."""
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 import ipaddress
 from itertools import islice
 import plistlib
@@ -16,10 +16,14 @@ SERVICE = "_remotepairing._tcp.local."
 PAIR_FILENAME = re.compile(r"remote_([A-Za-z0-9-]{1,128})\.plist")
 BONJOUR_WINDOW_S = 4
 USB_WINDOW_S = 24
+USB_PAIRING_WINDOW_S = 16
 PCAP_MAX_BYTES = 16 << 20
 PCAP_MAX_PACKETS = 8192
 PCAP_MAX_FRAME = 64 << 10
 MAX_CANDIDATES = 4
+PCAPD_DIRECTION_OFFSET = 12
+PCAPD_OUTBOUND = 1  # Observed in the iOS pcapd v2 header.
+ENDPOINT_VERIFY_S = 4
 
 
 def _paired_records(folder, serial=None):
@@ -153,6 +157,8 @@ async def _read_packet(connection, remaining):
     if remaining < 4:
         return None, 0
     prefix = await connection.recvall(4)
+    if not prefix:
+        return None, 0
     if len(prefix) != 4:
         raise EOFError("Short pcapd frame length")
     size = int.from_bytes(prefix, "big")
@@ -164,12 +170,39 @@ async def _read_packet(connection, remaining):
     return plistlib.loads(body), size + 4
 
 
-def _usb_srv_rows(raw, serial, model, parse_dns):
+def _usb_en_frame(raw):
     try:
         pcapd_sample.packet_fields(raw)
-        if not re.fullmatch(rb"en[0-9]*", raw[25:41].partition(b"\x00")[0]):
-            return
-        observation = _mdns_response(raw[int.from_bytes(raw[:4], "big"):])
+    except ValueError:
+        return None
+    if not re.fullmatch(rb"en[0-9]*", raw[25:41].partition(b"\x00")[0]):
+        return None
+    frame = raw[int.from_bytes(raw[:4], "big"):]
+    if not any(raw[17:21]) and frame[12:14] not in (b"\x08\x00", b"\x86\xdd") and frame:
+        # With frame_pre_length == 0, pcapd may supply only the IP packet.
+        version = frame[0] >> 4
+        if version in (4, 6):
+            return bytes(12) + (b"\x08\x00" if version == 4 else b"\x86\xdd") + frame
+    return frame
+
+
+def _outbound_ipv4(raw, frame):
+    if (raw[PCAPD_DIRECTION_OFFSET] != PCAPD_OUTBOUND or frame[12:14] != b"\x08\x00"
+            or len(frame) < 34 or frame[14] >> 4 != 4):
+        return None
+    header_len = (frame[14] & 15) * 4
+    total = int.from_bytes(frame[16:18], "big")
+    if not 20 <= header_len <= total <= len(frame) - 14:
+        return None
+    source = ipaddress.IPv4Address(frame[26:30])
+    if source.is_reserved or source.packed[0] == 0:
+        return None
+    return _address(source, routed=True)
+
+
+def _usb_srv_records(frame, serial, parse_dns):
+    try:
+        observation = _mdns_response(frame)
         if observation is None:
             return
         source, dns = observation
@@ -179,8 +212,9 @@ def _usb_srv_rows(raw, serial, model, parse_dns):
     for record in records:
         if (record.get("type") == 33 and record.get("class") == 1 and record.get("ttl", 0) > 0
                 and _is_instance(record.get("name"))):
-            target = record.get("target")
-            if not isinstance(target, str):
+            try:
+                target, port = validate_endpoint(serial, {"host": record.get("target"), "port": record.get("port")})
+            except TransportError:
                 continue
             advertised = [ip for address_record in records
                           if address_record.get("type") in (1, 28) and address_record.get("class") == 1
@@ -188,10 +222,7 @@ def _usb_srv_rows(raw, serial, model, parse_dns):
                           and str(address_record.get("name", "")).lower() == target.lower()
                           and (ip := _address(address_record.get("address"), routed=True)) is not None]
             hosts = sorted(dict.fromkeys([ip for ip in [source, *advertised] if ip]), key=lambda ip: ":" in ip)
-            for host in hosts:
-                row = _endpoint(serial, host, record.get("port"), target, model, "usb_observed_srv")
-                if row is not None:
-                    yield row
+            yield port, target, hosts
 
 
 async def _close(action):
@@ -205,7 +236,7 @@ async def _close(action):
 async def _verify_observed_endpoint(row, service_type):
     service = service_type(row["udid"], row["host"], row["port"])
     try:
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(ENDPOINT_VERIFY_S):
             _ = service.pair_record
             await service.connect(autopair=False)
         handshake = service.handshake_info
@@ -220,14 +251,32 @@ async def _verify_observed_endpoint(row, service_type):
         await _close(service.close)
 
 
-async def _observe_connection(connection, serial, model, parse_dns, verify):
+async def _observe_connection(connection, serial, model, parse_dns, verify, candidate_port=None):
     attempted = set()
+    advertised = {}
+    outbound_srv = {}
+    local_ips = set()
     remaining = PCAP_MAX_BYTES
     deadline = asyncio.get_running_loop().time() + USB_WINDOW_S
+    # Leave time to authenticate the caller's port if no SRV arrives.
+    capture_deadline = deadline - min(ENDPOINT_VERIFY_S, USB_WINDOW_S / 4) if candidate_port else deadline
+
+    async def try_rows(rows, limit):
+        for row in rows:
+            address = row["host"], row["port"]
+            if address in attempted:
+                continue
+            if len(attempted) >= limit:
+                break
+            attempted.add(address)
+            if await verify(row):
+                return {"endpoints": [row], "outcome": "matched"}
+        return None
+
     try:
-        async with asyncio.timeout_at(deadline):
+        async with asyncio.timeout_at(capture_deadline):
             for _ in range(PCAP_MAX_PACKETS):
-                if asyncio.get_running_loop().time() >= deadline:
+                if asyncio.get_running_loop().time() >= capture_deadline:
                     break
                 try:
                     raw, used = await _read_packet(connection, remaining)
@@ -236,29 +285,135 @@ async def _observe_connection(connection, serial, model, parse_dns, verify):
                 if not used:
                     break
                 remaining -= used
-                for row in _usb_srv_rows(raw, serial, model, parse_dns):
-                    address = row["host"], row["port"]
-                    if address in attempted:
-                        continue
-                    attempted.add(address)
-                    if await verify(row):
-                        return {"endpoints": [row], "outcome": "matched"}
-                    if len(attempted) >= MAX_CANDIDATES:
-                        return {"endpoints": [], "outcome": "identity_unconfirmed"}
+                frame = _usb_en_frame(raw)
+                if frame is None:
+                    continue
+                outbound = _outbound_ipv4(raw, frame)
+                if outbound is not None and len(local_ips) < 2:
+                    local_ips.add(outbound)
+                for port, target, hosts in _usb_srv_records(frame, serial, parse_dns):
+                    if raw[PCAPD_DIRECTION_OFFSET] == PCAPD_OUTBOUND and len(outbound_srv) < MAX_CANDIDATES:
+                        outbound_srv.setdefault(port, target)
+                    for host in hosts:
+                        if len(advertised) < MAX_CANDIDATES:
+                            advertised.setdefault((host, port), {
+                                "udid": serial, "host": host, "port": port, "srv_host": target,
+                                "model": model, "source": "usb_observed_srv"})
+                preferred = _local_candidates(local_ips, outbound_srv, advertised, serial, model)
+                if not preferred and not advertised:
+                    continue
+                matched = await try_rows(preferred, MAX_CANDIDATES)
+                if matched:
+                    return matched
+                limit = MAX_CANDIDATES if preferred else MAX_CANDIDATES - 1
+                matched = await try_rows(advertised.values(), limit)
+                if matched:
+                    return matched
     except TimeoutError:
         pass
-    return {"endpoints": [], "outcome": "identity_unconfirmed" if attempted else "not_observed"}
+
+    candidates = _local_candidates(local_ips, outbound_srv, advertised, serial, model, candidate_port)
+    try:
+        async with asyncio.timeout_at(deadline):
+            if asyncio.get_running_loop().time() < deadline:
+                matched = await try_rows(candidates or advertised.values(), MAX_CANDIDATES)
+                if matched:
+                    return matched
+    except TimeoutError:
+        pass
+    result = {"endpoints": [], "outcome": "identity_unconfirmed"
+              if advertised or outbound_srv or candidates else "not_observed"}
+    if candidates:
+        result["unverified_candidates"] = candidates
+    return result
 
 
-async def observe_selected_usb(sdk, serial):
+def _local_candidates(local_ips, outbound_srv, advertised, serial, model, candidate_port=None):
+    if len(local_ips) != 1:
+        return []
+    host = next(iter(local_ips))
+    ports = dict(outbound_srv)
+    for row in advertised.values():
+        if row["host"] == host and len(ports) < MAX_CANDIDATES:
+            ports.setdefault(row["port"], row["srv_host"])
+    if not ports and candidate_port is not None:
+        ports[candidate_port] = None
+    return [{"udid": serial, "host": host, "port": port, "srv_host": target, "model": model,
+             "source": "usb_outbound_ipv4_srv" if target else "usb_outbound_ipv4_candidate_port"}
+            for port, target in ports.items()]
+
+
+@asynccontextmanager
+async def _owned_connection(close):
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            await _close(close)
+        except TransportError as cleanup:
+            exc.add_note(str(cleanup))
+            if isinstance(exc, asyncio.CancelledError):
+                exc.cleanup_evidence = {"local_cleanup": "failed"}
+        raise
+    else:
+        await _close(close)
+
+
+async def _prepare_pair_record(tunnels, client, folder, serial):
+    from pymobiledevice3.exceptions import RemotePairingCompletedError
+
+    record_path = folder / f"remote_{serial}.plist"
+    try:
+        record_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return _paired_records(folder, serial)
+
+    deadline = asyncio.get_running_loop().time() + USB_PAIRING_WINDOW_S
+    try:
+        async with asyncio.timeout_at(deadline):
+            service = await tunnels.RemotePairingLockdownService.create(client)
+        async with _owned_connection(service.close):
+            # Another caller may have finished while the service was opening.
+            try:
+                record_path.lstat()
+            except FileNotFoundError:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await service.connect(autopair=True)
+                except RemotePairingCompletedError:
+                    # The SDK persists the record and closes the first session on success.
+                    pass
+    except TimeoutError as exc:
+        raise TransportError("timeout", "USB RemotePairing preparation deadline elapsed",
+                             evidence={"phase": "usb_remote_pairing",
+                                       "phase_timeout_s": USB_PAIRING_WINDOW_S}) from exc
+
+    records = _paired_records(folder, serial)
+    if serial not in records:
+        raise TransportError("unauthorized", "USB RemotePairing produced no usable record for the selected device")
+    return records
+
+
+async def observe_selected_usb(sdk, serial, *, candidate_port=None):
+    return await _observe_selected_usb(sdk, serial, prepare_pairing=False, candidate_port=candidate_port)
+
+
+async def prepare_selected_usb(sdk, serial, *, candidate_port=None):
+    return await _observe_selected_usb(sdk, serial, prepare_pairing=True, candidate_port=candidate_port)
+
+
+async def _observe_selected_usb(sdk, serial, *, prepare_pairing, candidate_port):
     from pymobiledevice3.bonjour import parse_mdns_message
     from .remote_pairing import _existing_service_type
     from .rsd_route import load_rsd_bindings
 
     if not isinstance(serial, str) or re.fullmatch(r"[A-Za-z0-9-]{1,128}", serial) is None:
         raise TransportError("protocol_error", "USB SRV observation requires an explicitly selected UDID")
-    records = _paired_records(_pairing_folder(), serial)
-    if serial not in records:
+    folder = _pairing_folder()
+    records = _paired_records(folder, serial)
+    if serial not in records and not prepare_pairing:
         return {"endpoints": [], "outcome": "no_matching_pair_records"}
     factory = pcapd_sample.preflight()
     _, tunnels, _, _, _ = load_rsd_bindings()
@@ -266,15 +421,20 @@ async def observe_selected_usb(sdk, serial):
     async with AsyncExitStack() as resources:
         async with asyncio.timeout(8):
             client = await sdk.connect(serial=serial, connection_type="USB", autopair=False, pair_timeout=0)
-        resources.push_async_callback(_close, client.close)
+        await resources.enter_async_context(_owned_connection(client.close))
         validate_selected_lockdown(client, serial, "USB")
         mux = client.service.mux_device
         if getattr(mux, "serial", None) != serial:
             raise TransportError("device_unavailable", "Observed USB mux serial differs from selected UDID")
+        if serial not in records:
+            records = await _prepare_pair_record(tunnels, client, folder, serial)
+            if serial not in records:
+                return {"endpoints": [], "outcome": "no_matching_pair_records"}
         model = _model(client.all_values.get("ProductType")) or records[serial][1]
         pcap = factory(client)
         resources.push_async_callback(_close, pcap.close)
         async with asyncio.timeout(3):
             await pcap.connect()
         return await _observe_connection(pcap.service, serial, model, parse_mdns_message,
-                                         lambda row: _verify_observed_endpoint(row, service_type))
+                                         lambda row: _verify_observed_endpoint(row, service_type),
+                                         candidate_port=candidate_port)

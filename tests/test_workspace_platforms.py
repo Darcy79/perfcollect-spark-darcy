@@ -9,6 +9,43 @@ from workspace_platforms import WorkspacePlatform, PreparationCapabilities
 
 
 class WorkspacePlatformTests(unittest.TestCase):
+    def test_usb_attachment_refreshes_ios_once_and_discards_detached_result(self):
+        from threading import Event
+        from unittest.mock import patch
+        import ios_wireless_workspace as wireless
+        workspace = wireless.IOSWirelessWorkspace()
+        row = {'serial': 'phone', 'transport': 'usb', 'state': 'device'}
+        release = Event()
+        endpoint = {'host': '192.0.2.10', 'port': 50000}
+        def observe(serial):
+            self.assertTrue(release.wait(2))
+            return {serial: endpoint}
+        with patch.object(wireless, 'wireless_python', return_value=Mock(is_file=lambda: True)), \
+             patch.object(wireless, 'discover_routes', side_effect=observe) as discover, \
+             patch.object(wireless, 'remember_endpoint') as remember:
+            workspace.observe_usb([row])
+            first = workspace.usb_observations['phone']
+            workspace.observe_usb([row])
+            self.assertIs(workspace.usb_observations['phone'], first)
+            workspace.observe_usb([])
+            release.set()
+            first.result(timeout=2)
+            remember.assert_not_called()
+            workspace.observe_usb([row])
+            workspace.usb_observations['phone'].result(timeout=2)
+            remember.assert_called_once_with('phone', endpoint)
+            self.assertEqual(discover.call_count, 2)
+
+    def test_harmony_usb_setup_prepares_verified_wireless_target(self):
+        from builtin_platforms import BuiltinBackends, builtin_platforms
+        backend = Mock()
+        registry = builtin_platforms(BuiltinBackends(harmony_factory=lambda: backend))
+        backend.prepare_usb_wireless.return_value = '192.0.2.2:50000'
+        registry['harmonyos'].prepare('USB', True, 'identity')
+        backend.prepare_usb_wireless.assert_called_once_with('USB', 'identity')
+        backend.prepare.assert_called_once_with('192.0.2.2:50000', expected_identity='identity')
+        backend.connect_endpoint.assert_not_called()
+
     def test_ios_scans_both_transports_and_returns_usb_while_wifi_is_pending(self):
         from threading import Event
         from unittest.mock import patch
@@ -123,7 +160,7 @@ class WorkspacePlatformTests(unittest.TestCase):
         prep = Preparation(Mock())
         snapshot = prep.snapshot()
         self.assertEqual(snapshot['capabilities']['connection_modes'], ['usb', 'wifi_setup'])
-        self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['usb', 'wifi', 'wifi_endpoint'])
+        self.assertEqual(snapshot['platforms']['harmonyos']['connection_modes'], ['usb', 'wifi', 'wifi_setup', 'wifi_endpoint'])
         self.assertEqual(snapshot['platforms']['ios']['connection_modes'], ['usb', 'wifi', 'wifi_setup'])
         self.assertIsNone(prep.backends.ios)
         self.assertIsNone(prep.backends.android_instance)

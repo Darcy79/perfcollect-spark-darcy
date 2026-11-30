@@ -1,7 +1,8 @@
-"""One read-only operation per child process. Not launched by import/describe.
+"""One operation per child process. Not launched by import/describe.
 
 Input/output are bounded JSON, never a shell command; SDK stdout is redirected to stderr.
-Uses existing pairing only. A selected route may open a worker-owned userspace tunnel.
+Only explicit USB RemotePairing preparation may create a pairing record.
+A selected route may open a worker-owned userspace tunnel.
 No DDI mount, developer-mode change, application launch or external tunnel adoption.
 """
 import asyncio
@@ -21,6 +22,7 @@ REMOTE_PAIRING = "RemotePairing"
 SELFTESTS = ("sdk_selftest", "remote_pairing_selftest")
 DISCOVER_PAIRED = "discover_remote_pairing"
 OBSERVE_SELECTED_USB = "observe_remote_pairing_usb"
+PREPARE_SELECTED_USB = "prepare_remote_pairing_usb"
 
 
 def _validate_route(request):
@@ -28,13 +30,18 @@ def _validate_route(request):
     if "remote_pairing_endpoint" in request and not remote:
         raise TransportError("protocol_error", "RemotePairing endpoint requires explicit RemotePairing selection")
     operation = request.get("operation")
-    if operation in (DISCOVER_PAIRED, OBSERVE_SELECTED_USB):
+    usb_discovery = operation in (OBSERVE_SELECTED_USB, PREPARE_SELECTED_USB)
+    if "candidate_port" in request:
+        port = request["candidate_port"]
+        if not usb_discovery or type(port) is not int or not 1 <= port <= 65535:
+            raise TransportError("protocol_error", "Candidate port requires a selected USB wireless operation and valid TCP port")
+    if operation == DISCOVER_PAIRED or usb_discovery:
         if "remote_pairing_endpoint" in request or request.get("app_id") is not None:
             raise TransportError("protocol_error", "Endpoint discovery accepts no app or endpoint")
         if operation == DISCOVER_PAIRED and (not remote or request.get("device_id") is not None):
             raise TransportError("protocol_error", "Bonjour discovery requires RemotePairing and no device target")
-        if operation == OBSERVE_SELECTED_USB and request.get("connection_type", "USB") != "USB":
-            raise TransportError("protocol_error", "USB SRV observation must use the explicitly selected USB route")
+        if usb_discovery and request.get("connection_type", "USB") != "USB":
+            raise TransportError("protocol_error", "Operation requires the explicitly selected USB route")
         return
     if remote and operation not in ("prepare_device", "prepare_workspace", "apps", "remote_pairing_selftest"):
         raise TransportError("protocol_error", "Operation is unavailable for explicit RemotePairing endpoints")
@@ -50,7 +57,12 @@ async def dispatch(request, sdk):
         data = await discover_bonjour()
     elif operation == OBSERVE_SELECTED_USB:
         from .remote_pairing_discovery import observe_selected_usb
-        data = await observe_selected_usb(sdk, request.get("device_id"))
+        data = await observe_selected_usb(sdk, request.get("device_id"), candidate_port=request.get("candidate_port"))
+    elif operation == PREPARE_SELECTED_USB:
+        from .remote_pairing_discovery import prepare_selected_usb
+        if request.get("cancel_path"):
+            Path(request["cancel_path"] + ".phase").write_text("usb", encoding="ascii")
+        data = await prepare_selected_usb(sdk, request.get("device_id"), candidate_port=request.get("candidate_port"))
     elif request.get("connection_type") == REMOTE_PAIRING:
         from .remote_pairing import prepare_remote_pairing
         if operation not in ("prepare_device", "prepare_workspace", "apps") or request.get("app_id") is not None:

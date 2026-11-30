@@ -911,7 +911,7 @@ const actionChecks = [];
   const connectionCode = source.slice(source.indexOf('  function selectedPreparationDevice('), source.indexOf("  wzEl('cp-mode-usb').onclick"));
   const connect = new Function('document', 'device', 'mode', 'pending', 'platform', 'caps', `
     var currentPlatform = platform || 'android';
-    var preparationCapabilities = caps === undefined ? {connection_modes: currentPlatform === 'harmonyos' ? ['usb','wifi'] : ['usb','wifi_setup']} : caps;
+    var preparationCapabilities = caps === undefined ? {connection_modes: currentPlatform === 'harmonyos' ? ['usb','wifi','wifi_setup','wifi_endpoint'] : currentPlatform === 'ios' ? ['usb','wifi','wifi_setup'] : ['usb','wifi_setup']} : caps;
     var preparationPrompt = currentPlatform === 'harmonyos' ? '允许HDC调试' : '允许USB调试';
     var preparationDevices = device ? [device] : [], connectionMode = mode;
     var preparationAvailable = true, preparationBusy = false, preparePending = pending;
@@ -957,7 +957,9 @@ const actionChecks = [];
   eq(connection(null,'',false,'harmonyos')['cp-usb'].disabled, true, 'Harmony无在线设备不能继续');
   eq(nodes['cp-mode-usb'].disabled, true, '未知HDC连接不冒充USB');
   eq(connection('usb','usb',false,'harmonyos')['cp-mode-usb'].disabled, false, 'HDC明确USB时可选有线卡片');
-  eq(connection('usb','usb',false,'harmonyos')['cp-wifi-state'].textContent, '未检测到无线连接', '鸿蒙有线连接不冒充无线');
+  eq(connection('usb','usb',false,'harmonyos')['cp-wifi-state'].textContent, '需准备连接', '鸿蒙有线设备可显式准备无线');
+  eq(connection('usb','wifi',false,'harmonyos')['cp-wifi'].hidden, false, '鸿蒙 USB 可直接准备 Wi-Fi');
+  eq(connection('usb','wifi',false,'ios')['cp-wifi-state'].textContent, '需准备连接', 'iOS USB 显示无线准备状态');
   eq(connection('usb','usb',false,'ios',{connection_modes:['usb']})['cp-connection-modes'].hidden, false, 'iOS同样保留两张连接卡片');
 
   eq(connection('wifi','wifi',false,'harmonyos')['cp-mode-wifi'].disabled,false,'鸿蒙已连通的无线可选');
@@ -1144,7 +1146,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     nodes.push(e);return e;
   }
   globalThis.document={createElement:element};
-  globalThis.echarts={disconnect(){}};
+  globalThis.echarts={disconnect(){},registerPostUpdate(){}};
   api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},dispatchAction(){},resize(){},dispose(){},getZr(){return {on(){}};},on(){}};charts.push(c);return c;};
   api.initSortable=()=>{};api.enableLink=()=>{};
   const root=element('main');
@@ -1587,6 +1589,22 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(window.PerfCharts.eventDelta(12,12),0,'重复状态不高亮或重复累计');
   eq(window.PerfCharts.eventDelta(12,13),1,'新增卡顿触发一次高亮');
   eq(window.PerfCharts.eventDelta(12,0),0,'重置不当作新卡顿');
+}
+{
+  const summarize=window.PerfCharts.rangeStatsLine;
+  eq(summarize('Jank',[null,0,2,1],'次','sum'),'Jank　合计 3 次','区间事件累计忽略缺测');
+  eq(summarize('Jank',[null],'次','sum'),'Jank　—','全缺区间不计作零');
+  eq(summarize('FPS',[30,60],'fps','weighted_mean',[3,1]),'FPS　时长加权平均 37.5 fps　最高 60 fps　最低 30 fps','区间 FPS 遵循时长权重');
+  eq(summarize('FPS',[0,60],'fps'),'FPS　平均 30 fps　最高 60 fps　最低 0 fps','合法零帧参与观测极值');
+  eq(summarize('FPS',[30,60],'fps','weighted_mean',[1,null]),'FPS　时长加权平均 —　最高 60 fps　最低 30 fps','缺权重保留有效极值');
+}
+{
+  const network = window.PerfCharts.metricOption({series:[
+    {name:'上行',rateDirection:'上行',color:'#f62',data:[0,3]},
+    {name:'下行',rateDirection:'下行',color:'#4cd',data:[0,7000]}]});
+  eq(JSON.stringify(network.yAxis.map(a=>[a.name,a.position,a.axisLabel.color])),JSON.stringify([['下行 KB/s','left','#4cd'],['上行 KB/s','right','#f62']]),'网络双轴颜色及方向固定');
+  eq(JSON.stringify(network.grid), JSON.stringify(window.PerfCharts.metricOption({series:[]}).grid), '网络双轴与单轴图共用绘图区');
+  eq(network.series.map(s=>s.yAxisIndex).join(','),'1,0','按方向绑定左右轴，不依赖图例顺序');
 }
 Promise.all(actionChecks).then(() => {
   if (failures.length) {

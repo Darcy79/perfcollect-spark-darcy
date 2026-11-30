@@ -1,18 +1,41 @@
 """Desktop routing for previously paired iPhones with a known service address."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
+from functools import lru_cache
 
 from platform_paths import platform_root, use_backend_source
 
 
+@lru_cache(maxsize=4)
+def _lock_digest(path, mtime_ns, size):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def wireless_python():
-    return Path(os.environ.get('PERFCOLLECT_IOS_WIRELESS_PYTHON') or
-                platform_root('ios') / '.venv-ios-wireless/Scripts/python.exe')
+    configured = os.environ.get('PERFCOLLECT_IOS_WIRELESS_PYTHON')
+    if configured:
+        return Path(configured)
+    source = platform_root('ios')
+    runtime = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'PerfCollect/runtimes/ios-wireless-py314'
+    python = runtime / 'Scripts/python.exe'
+    if python.is_file():
+        lock = source / 'deployment/requirements-windows-ios-py314.lock'
+        try:
+            stamp = lock.stat()
+            if (runtime / 'ready.sha256').read_text(encoding='ascii').strip() == _lock_digest(
+                    lock, stamp.st_mtime_ns, stamp.st_size):
+                return python
+        except (OSError, UnicodeError):
+            pass
+    return source / '.venv-ios-wireless/Scripts/python.exe'
 
 
 def endpoint_file():
@@ -27,7 +50,15 @@ def known_endpoints():
     return data if isinstance(data, dict) else {}
 
 
+_cache_lock = threading.Lock()
+
+
 def remember_endpoint(serial, endpoint):
+    with _cache_lock:
+        _write_endpoint(serial, endpoint)
+
+
+def _write_endpoint(serial, endpoint):
     path = endpoint_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     records = known_endpoints()
@@ -42,14 +73,46 @@ def remember_endpoint(serial, endpoint):
         Path(f.name).unlink(missing_ok=True)
 
 
-def discover_routes(serial=None):
+def discover_routes(serial=None, *, pair=False):
     use_backend_source(platform_root('ios'), 'perfcollectios')
     from perfcollectios.pmd_transport import BoundedWorkerRunner
-    runner = BoundedWorkerRunner(command=(str(wireless_python()), '-m', 'perfcollectios.pmd_worker'),
+    python = (os.environ.get('PERFCOLLECT_IOS_PYTHON') or sys.executable) if serial else wireless_python()
+    options = {}
+    if serial:
+        previous = known_endpoints().get(serial)
+        port = previous.get('port') if isinstance(previous, dict) else None
+        options['candidate_port'] = port if type(port) is int and 0 < port <= 65535 else 49152
+    runner = BoundedWorkerRunner(command=(str(python), '-m', 'perfcollectios.pmd_worker'),
+                                 request_options=options,
                                  connection_type='USB' if serial else 'RemotePairing')
-    reply = runner.run('observe_remote_pairing_usb' if serial else 'discover_remote_pairing',
-                       serial, None, threading.Event(), 38 if serial else 12)
-    return {r['udid']: {'host': r['host'], 'port': r['port']} for r in reply['data']['endpoints']}
+    operation = 'discover_remote_pairing'
+    if serial:
+        operation = 'prepare_remote_pairing_usb' if pair else 'observe_remote_pairing_usb'
+    reply = runner.run(operation, serial, None, threading.Event(), 60 if pair else 38 if serial else 12)
+    data = reply['data']
+    routes = {r['udid']: {'host': r['host'], 'port': r['port']} for r in data['endpoints']}
+    if serial and serial not in routes:
+        for row in data.get('unverified_candidates', []):
+            if row.get('udid') != serial:
+                continue
+            endpoint = {'host': row['host'], 'port': row['port']}
+            if verified_device(serial, endpoint):
+                routes[serial] = endpoint
+                break
+    return routes
+
+
+def verified_device(serial, endpoint):
+    from perfcollectios.transport import TransportError
+    try:
+        backend = remote_backend(serial, endpoint)
+        result = backend.adapter.transport.revalidate_connection(serial, threading.Event(), 12)
+    except (OSError, ValueError, TransportError):
+        return None
+    device = result.get('device') or {}
+    if result.get('ok') and result.get('paired') and device.get('device_id') == serial:
+        return device
+    return None
 
 
 def remote_backend(serial, endpoint):
@@ -77,6 +140,31 @@ class IOSWirelessWorkspace:
         self.pending = None
         self.last_rows = []
         self.last_probe = 0
+        self.usb_lock = threading.Lock()
+        self.usb_observations = {}
+
+    def observe_usb(self, rows):
+        attached = {row['serial'] for row in rows if row.get('state') == 'device'
+                    and row.get('transport') == 'usb' and row.get('serial')}
+        if attached and not wireless_python().is_file():
+            attached.clear()
+        with self.usb_lock:
+            for serial in self.usb_observations.keys() - attached:
+                del self.usb_observations[serial]
+            for serial in attached - self.usb_observations.keys():
+                future = self.usb_observations[serial] = Future()
+                threading.Thread(target=self._observe_attachment, args=(serial, future),
+                                 daemon=True, name='ios-usb-wireless-address').start()
+
+    def _observe_attachment(self, serial, future):
+        try:
+            endpoint = discover_routes(serial).get(serial)
+            with self.usb_lock:
+                if endpoint and self.usb_observations.get(serial) is future:
+                    remember_endpoint(serial, endpoint)
+            future.set_result(endpoint)
+        except Exception as exc:
+            future.set_exception(exc)
 
     def _refresh_routes(self):
         from perfcollectios.transport import TransportError
@@ -88,8 +176,6 @@ class IOSWirelessWorkspace:
             self.discovery_lock.release()
 
     def start_probe(self):
-        from concurrent.futures import Future
-
         with self.probe_lock:
             if self.pending is not None and not self.pending.done():
                 return self.pending
@@ -119,25 +205,29 @@ class IOSWirelessWorkspace:
                 threading.Thread(target=self._refresh_routes, daemon=True, name='ios-wireless-discovery').start()
             else:
                 self._refresh_routes()
-        candidates = {**known, **self.discovered}
-        for serial, endpoint in candidates.items():
-            if not isinstance(endpoint, dict):
+        # A stale Bonjour result must not shadow an address just refreshed over USB.
+        found = set()
+        attempted = set()
+        for serial, endpoint in (*known.items(), *self.discovered.items()):
+            if serial in found or not isinstance(endpoint, dict):
                 continue
             try:
                 key = (serial, endpoint['host'], endpoint['port'])
+                if key in attempted:
+                    continue
+                attempted.add(key)
                 with socket.create_connection(key[1:], timeout=0.6):
                     pass
                 verified_at, device = self.checked.get(key, (0, None))
                 if device is None or time.monotonic() - verified_at > 30:
-                    backend = remote_backend(serial, endpoint)
-                    result = backend.adapter.transport.revalidate_connection(serial, threading.Event(), 12)
-                    device = result.get('device') if result.get('ok') and result.get('paired') else None
-                    if device and device.get('device_id') == serial:
+                    device = verified_device(serial, endpoint)
+                    if device:
                         self.checked[key] = (time.monotonic(), device)
                     else:
                         self.checked.pop(key, None)
                 if device and device.get('device_id') == serial:
                     remember_endpoint(serial, endpoint)
+                    found.add(serial)
                     rows.append(dict(serial=self.prefix + serial, identity=serial, state='device',
                                      transport='wifi', model=device.get('model'),
                                      market_name=_market_name(device.get('model'))))
@@ -151,8 +241,21 @@ class IOSWirelessWorkspace:
         if identity and serial != identity:
             raise ValueError('iPhone 设备身份已变化，请重新选择。')
         if not wireless_python().is_file():
-            raise ValueError('尚未安装 iOS 无线采集运行环境。')
-        endpoint = discover_routes(serial).get(serial)
+            raise ValueError('请先按使用教程运行 prepare-ios-wireless.ps1 准备 iOS 无线环境。')
+        cached = known_endpoints().get(serial)
+        endpoint = cached if cached and verified_device(serial, cached) else None
+        if endpoint is None:
+            with self.usb_lock:
+                observation = self.usb_observations.get(serial)
+            if observation:
+                try:
+                    observed = observation.result()
+                except (OSError, ValueError, RuntimeError):
+                    observed = None
+                if observed and observed != cached and verified_device(serial, observed):
+                    endpoint = observed
+        if not endpoint:
+            endpoint = discover_routes(serial, pair=True).get(serial)
         if not endpoint:
             raise ValueError('未发现这台已配对 iPhone 的无线开发服务，请保持解锁并检查 Wi-Fi。')
         backend = remote_backend(serial, endpoint)

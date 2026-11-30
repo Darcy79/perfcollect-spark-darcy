@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=223">
+<link rel="stylesheet" href="/assets/style.css?v=228">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -138,7 +138,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=223" src="/assets/app.js?v=223"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=228" src="/assets/app.js?v=228"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -848,7 +848,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     wzEl('cp-mode-usb').setAttribute('aria-pressed', String(usesExisting ? hasUsb : connectionMode === 'usb'));
     wzEl('cp-mode-wifi').setAttribute('aria-pressed', String(connectionMode === 'wifi'));
     wzEl('cp-usb-state').textContent = !selected ? '请先选择设备' : hasUsb ? '连接可用' : '请插入USB线';
-    wzEl('cp-wifi-state').textContent = !supportsWifiSetup && !existingWifi ? '暂不支持' : !selected ? '请先选择设备' : hasWifi ? '连接可用' : existingWifi ? '未检测到无线连接' : hasUsb ? '需准备连接' : '需USB引导';
+    wzEl('cp-wifi-state').textContent = !supportsWifiSetup && !existingWifi ? '暂不支持' : !selected ? '请先选择设备' : hasWifi ? '连接可用' : supportsWifiSetup && hasUsb ? '需准备连接' : existingWifi ? '未检测到无线连接' : hasUsb ? '需准备连接' : '需USB引导';
     wzEl('cp-usb').hidden = wirelessSetup;
     wzEl('cp-usb').disabled = blocked;
     wzEl('cp-usb').textContent = preparePending || preparationBusy ? '正在验证连接…' : '继续选择应用 →';
@@ -870,7 +870,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       wzEl('cp-usb-state').textContent = !selected ? '请先选择设备' : hasUsb ? '连接可用' : '未检测到USB连接';
       wzEl('cp-device-hint').hidden = true;
     }
-    if (existingWifi && selected && !hasWifi) {
+    if (existingWifi && selected && !hasWifi && !(supportsWifiSetup && hasUsb)) {
       wzEl('cp-guide').textContent = '使用当前已授权连接，点击「继续选择应用」。';
       wzEl('cp-device-hint').hidden = true;
     }

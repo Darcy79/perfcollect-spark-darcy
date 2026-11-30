@@ -284,6 +284,14 @@ class HarmonyBackend:
         result = self.client.shell(serial, 'param get const.product.model', timeout_s=2)
         return result.stdout.strip() if result.ok else None
 
+    def prepare_usb_wireless(self, serial, identity):
+        from perfcollectharmony.wireless import prepare_usb_wireless
+        result = prepare_usb_wireless(self.client, serial, identity)
+        if result['status'] != 'ready' or not result['identity_verified']:
+            raise RuntimeError('USB 转无线未通过验证（' + result['reason'] +
+                               '）。请保留 USB 连接，检查手机无线调试和网络。')
+        return result['connect_key']
+
     def connect_endpoint(self, serial):
         from perfcollectharmony.wireless import TcpEndpoint, ExistingTcpConfig, TcpConnector
         try:

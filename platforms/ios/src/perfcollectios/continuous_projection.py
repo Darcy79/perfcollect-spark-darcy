@@ -1,7 +1,9 @@
 """Per-source semantics over fsynced segmented native evidence."""
+from collections import deque
 import hashlib
 import json
 import math
+import threading
 import time
 from .continuous_codec import decode,encode,packed,validate_native
 from .continuous_native import ContinuousDecoder
@@ -24,10 +26,15 @@ def gauge(value,unit,source,*,scope='process',statistic='gauge',reason=None):
 
 
 class Binding:
-    def __init__(self,target):
+    def __init__(self,target,*,network_recheck_s=0):
         self.target=dict(target);self.native_instance=None;self.identity_gate=None;self.sysmon_observed=False;self.last_process_observed=None;self.sysmon_missing_since=None
-        self.process_missing_generation=0
         self.first_sysmon_confirmed_host_perf_ns=None
+        self.network_recheck_ns=int(network_recheck_s*1e9)
+        self._network_condition=threading.Condition()
+        self._network_stopping=False
+        self._network_epoch=0
+        self._network_rechecks=deque(maxlen=8)
+        self._network_history_floor=None
     def update(self,decoded,source,seq):
         if type(decoded.get('pid')) is not int or decoded['pid']!=self.target['process_id']:raise ValueError('Sysmon PID changed')
         instance={k:decoded[k] for k in ('uniqueID','startAbsTime') if type(decoded.get(k)) is int and decoded[k]>=0}
@@ -42,6 +49,54 @@ class Binding:
         if self.first_sysmon_confirmed_host_perf_ns is None:
             self.first_sysmon_confirmed_host_perf_ns=time.perf_counter_ns()
         self.sysmon_observed=True
+
+    def note_sysmon_missing(self,observed):
+        with self._network_condition:
+            self.sysmon_missing_since=observed
+
+    def note_sysmon_seen(self,observed,source,seq):
+        gap=self.sysmon_missing_since
+        proof=None
+        if gap is not None and self.network_recheck_ns and (self.native_instance or {}).get('startAbsTime',0)>0:
+            proof=source.append_derived('target-liveness.jsonl',{
+                'kind':'network_identity_reconfirmed','pid':self.target['process_id'],
+                'native_instance':self.native_instance,'process_instance':self.target.get('process_instance'),
+                'missing_since_host_perf_ns':gap,'observed_host_perf_ns':observed},seq)
+        with self._network_condition:
+            if gap is not None:
+                if proof is None:self._network_epoch+=1
+                if len(self._network_rechecks)==self._network_rechecks.maxlen:
+                    self._network_history_floor=self._network_rechecks[0][1]
+                self._network_rechecks.append((gap,observed,proof,self._network_epoch))
+            self.sysmon_missing_since=None
+            self.last_process_observed=observed
+            if gap is not None:self._network_condition.notify_all()
+
+    def close_network_waits(self):
+        with self._network_condition:
+            self._network_stopping=True
+            self._network_condition.notify_all()
+
+    def network_identity(self,observed):
+        # This wait owns just the current reply on the network's serial stage
+        # worker. Sysmon has a different stage worker and can fsync its proof.
+        deadline=observed+self.network_recheck_ns
+        with self._network_condition:
+            while True:
+                if self._network_history_floor is not None and observed<self._network_history_floor:return None
+                for begin,end,proof,epoch in reversed(self._network_rechecks):
+                    if begin<=observed<end:
+                        return (epoch,proof) if proof is not None and end<=deadline else None
+                gap=self.sysmon_missing_since
+                if gap is None or observed<gap:
+                    previous=self.last_process_observed
+                    return ((self._network_epoch,self.identity_gate) if previous is not None
+                            and observed-previous<5_000_000_000 else None)
+                remaining=(deadline-time.perf_counter_ns())/1e9
+                if (self._network_stopping or remaining<=0
+                        or (self.native_instance or {}).get('startAbsTime',0)<=0):
+                    return None
+                self._network_condition.wait(remaining)
 
 
 class Projector:
@@ -65,7 +120,8 @@ class Projector:
             from .sysmon_compact import CompactSysmon
             self.sysmon_decoder=CompactSysmon([binding.target['process_id'], *(overhead.bindings if overhead else ())])
         if source.source=='app_frames' and activity:self.frame=Frames(self)
-    def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None,prior_observation_ref=None,*,payload=None):
+    def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None,prior_observation_ref=None,
+                *,payload=None,identity_gate=None):
         source=self.source;seq=entry['source_seq'];target=dict(self.binding.target)
         if source.source=='graphics':target.update(process_id=None,process_instance=None,attribution={'scope':'device_and_display','selected_app_context_only':True})
         sample={'sample_id':'unassigned','index':-1,'target':target,'observation_mode':'metric_update',
@@ -81,7 +137,7 @@ class Projector:
         if prior_observation_ref is not None:observation_refs.append(prior_observation_ref)
         observation_key='observations' if source.archive.config.get('schema_version',1)==2 else 'native'
         refs={observation_key:observation_refs,'derived':[derived_ref] if derived_ref else [entry['native_ref']]}
-        if source.source=='network':refs['identity_gate']=self.binding.identity_gate
+        if source.source=='network':refs['identity_gate']=identity_gate or self.binding.identity_gate
         value={'format':'ios-continuous-point-v2' if source.archive.config.get('schema_version',1)==2 else 'ios-continuous-point-v1','run_id':source.archive.config['run_id'],'source':source.source,
             'source_seq':seq,'sample':sample,'evidence_refs':refs}
         source.append_derived('projections.jsonl',value,seq);source.observations+=1
@@ -167,8 +223,7 @@ class Projector:
                 self.sysmon_missing_count+=1
                 if self.sysmon_missing_since is None:
                     self.sysmon_missing_since=entry['observed_host_perf_ns']
-                    self.binding.process_missing_generation+=1
-                self.binding.sysmon_missing_since=self.sysmon_missing_since
+                    self.binding.note_sysmon_missing(self.sysmon_missing_since)
                 elapsed=entry['observed_host_perf_ns']-self.sysmon_missing_since
                 self.source.append_derived(DERIVED['sysmon'],{
                     'kind':'selected_process_missing','selected_pid':pid,
@@ -186,8 +241,7 @@ class Projector:
             decoded=dict(zip(self.attrs,values));self.binding.update(decoded,self.source,entry['source_seq'])
             missing_snapshots=self.sysmon_missing_count
             self.sysmon_missing_count=0;self.sysmon_missing_since=None
-            self.binding.sysmon_missing_since=None
-            self.binding.last_process_observed=entry['observed_host_perf_ns']
+            self.binding.note_sysmon_seen(entry['observed_host_perf_ns'],self.source,entry['source_seq'])
             cpu=cpu_observation(decoded,row,first_snapshot=self.first);self.first=False
             if missing_snapshots:
                 cpu['preceding_missing_selected_process_snapshots']=missing_snapshots
@@ -271,13 +325,15 @@ class Projector:
             if self.network_replies==1:
                 self.first=False;diagnostic('first_reply_PID_mismatch_quarantined',returned_pid);return
             diagnostic('selected_PID_mismatch_after_first_reply',returned_pid,unavailable=True);return
-        record=packet[pid];metrics={};attribution=None;identity_gap=False
+        record=packet[pid];metrics={};attribution=None;identity_gap=False;identity_gate=None
         if self.network_deltas is not None:
             instance=tuple(sorted(self.binding.native_instance.items()))
-            observed=self.binding.last_process_observed
-            identity_gap=(self.binding.sysmon_missing_since is not None or observed is None
-                          or entry['observed_host_perf_ns']-observed>=5_000_000_000)
-            continuity=None if identity_gap else (instance,self.binding.process_missing_generation)
+            identity=self.binding.network_identity(entry['observed_host_perf_ns'])
+            identity_gap=identity is None
+            continuity=None
+            if identity is not None:
+                epoch,identity_gate=identity
+                continuity=(instance,epoch)
             attribution={**self.network_attribution, 'members': [{
                 'pid':pid, 'native_instance':None if identity_gap else dict(instance),
                 'counters':self.network_deltas.update(record, continuity, entry, warmup=self.first)}]}
@@ -295,8 +351,10 @@ class Projector:
         native_time=_native_time(record)
         ref=self.source.append_derived(DERIVED['network'],{'native_time':native_time,'source_deltas':_source_deltas(record),
             'metrics':metrics,'instance_binding':'durable Sysmon gate; Network reply independently confirms PID only',
+            **({'identity_recheck':identity_gate} if identity_gate is not None
+               and identity_gate!=self.binding.identity_gate else {}),
             **({'network_attribution':attribution} if attribution is not None else {})},entry['source_seq'])
-        self.publish(metrics,entry,native_timestamp=native_time,derived_ref=ref,
+        self.publish(metrics,entry,native_timestamp=native_time,derived_ref=ref,identity_gate=identity_gate,
                      payload={'network_attribution':attribution} if attribution is not None else None)
     def graphics(self,packet,entry):
         if type(packet) is not dict:return

@@ -1,12 +1,60 @@
-"""Pure W0 assessment and explicit, default-disabled W1 connector. No pairing."""
+"""Existing TCP assessment and explicit HarmonyOS wireless preparation."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import hmac
 import ipaddress
 import math
 import re
-from dataclasses import asdict
+import time
 from .failures import classify_failure
+from .hdc import HdcError
+
+
+USB_WIRELESS_PORT = 65512
+_WLAN_IPV4_COMMAND = 'ip -o -4 addr show up scope global'
+_MODE_ACK = re.compile(r'Set device run mode successful\.?')
+_CONNECT_ACK = re.compile(r'(?:Connect OK\.?|\[Info\]Target is connected, repeat (?:operation|opration)\.?)')
+_IDENTITY = re.compile(r'[0-9a-f]{64}')
+_READY = ('ready', 'connected')
+_MAX_ONLINE_ENDPOINTS = 4
+
+
+class _PreparationInterrupted(Exception):
+    pass
+
+
+def _bm_identity(response):
+    # Match the existing backend's digest of the last lowercase bm get -u line.
+    lines = response.stdout.strip().splitlines() if response.ok else []
+    value = lines[-1].strip().lower() if lines else ''
+    if _IDENTITY.fullmatch(value) and len(set(value)) > 1:
+        return hashlib.sha256(value.encode('ascii')).hexdigest()
+    return None
+
+
+def _wlan_ipv4(response):
+    if not response.ok:
+        return None
+    addresses = set()
+    for line in response.stdout.splitlines():
+        match = re.match(r'^\s*[0-9]+:\s+wlan[0-9]+(?:@[^\s]+)?\s+inet\s+(\S+)\s+(.*)$', line)
+        if match is None:
+            continue
+        attributes = match[2].split()
+        if {'tentative', 'dadfailed'} & set(attributes):
+            continue
+        if not re.search(r'(?:^|\s)scope global(?:\s|$)', match[2]) or '/' not in match[1]:
+            continue
+        try:
+            address = ipaddress.IPv4Interface(match[1]).ip
+        except ValueError:
+            return None
+        if not (address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast
+                or address.is_reserved):
+            addresses.add(str(address))
+    return next(iter(addresses)) if len(addresses) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -42,6 +90,117 @@ class TcpEndpoint:
     def connect_key(self):
         host = str(ipaddress.ip_address(self.host))
         return f'[{host}]:{self.port}' if ':' in host else f'{host}:{self.port}'
+
+
+def prepare_usb_wireless(client, serial, expected_identity, *, port=USB_WIRELESS_PORT,
+                         timeout_s=20, stop_event=None):
+    """Run only after explicit USB-to-Wi-Fi action, with no active capture."""
+    mode_switch_attempted = False
+    stage = 'input'
+
+    def finish(reason, *, source=None, connect_key=None):
+        return {'status': ('ready' if connect_key is not None else 'cancelled' if reason == 'cancelled'
+                           else 'manual_required'), 'reason': reason, 'stage': stage,
+                'connect_key': connect_key, 'source': source, 'identity_verified': connect_key is not None,
+                'mode_switch_attempted': mode_switch_attempted, 'new_session_required': True,
+                'fallback': 'manual_wireless_debugging_ip_port' if connect_key is None else None}
+
+    if (not isinstance(serial, str) or not serial or serial.startswith('-') or any(c.isspace() for c in serial)
+            or not isinstance(expected_identity, str) or not _IDENTITY.fullmatch(expected_identity)
+            or type(port) is not int or not 1 <= port <= 65535
+            or type(timeout_s) not in (int, float) or not 0 < timeout_s <= 30):
+        return finish('invalid_preparation_input')
+    if not getattr(client, 'output_budget_bytes', None):
+        return finish('bounded_client_required')
+    deadline = time.monotonic() + timeout_s
+
+    def budget():
+        if stop_event is not None and stop_event.is_set():
+            raise _PreparationInterrupted('cancelled')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _PreparationInterrupted('preparation_timeout')
+        return remaining
+
+    def call(method, *args, limit):
+        result = method(*args, timeout_s=min(limit, budget()))
+        budget()
+        return result
+
+    def identity_for(key):
+        return _bm_identity(call(client.shell, key, 'bm get -u', limit=2))
+
+    try:
+        stage = 'usb_target'
+        receipt, targets = call(client.list_targets, limit=3)
+        if not receipt.ok:
+            return finish('target_listing_failed')
+        usb = [target for target in targets if target.connect_key == serial]
+        if len(usb) != 1 or usb[0].transport != 'usb' or usb[0].state not in _READY:
+            return finish('selected_usb_target_unavailable')
+
+        stage = 'usb_identity'
+        identity = identity_for(serial)
+        if identity is None or not hmac.compare_digest(identity, expected_identity):
+            return finish('usb_identity_unavailable' if identity is None else 'usb_identity_mismatch')
+
+        stage = 'wlan_ipv4'
+        host = _wlan_ipv4(call(client.shell, serial, _WLAN_IPV4_COMMAND, limit=2))
+        if host is None:
+            return finish('wlan_ipv4_unavailable_or_ambiguous')
+        endpoint = TcpEndpoint(host, port)
+
+        stage = 'existing_tcp_identity'
+        online = set()
+        for target in targets:
+            if target.transport != 'tcp' or target.state not in _READY:
+                continue
+            try:
+                candidate = TcpEndpoint.parse(target.connect_key)
+            except ValueError:
+                continue
+            if candidate.host != host:
+                continue
+            if candidate.connect_key in online:
+                return finish('ambiguous_tcp_target')
+            online.add(candidate.connect_key)
+        if len(online) > _MAX_ONLINE_ENDPOINTS:
+            return finish('ambiguous_tcp_target')
+        endpoint_conflict = None
+        for key in sorted(online, key=lambda key: (key != endpoint.connect_key, key)):
+            current = identity_for(key)
+            if current is not None and hmac.compare_digest(current, expected_identity):
+                return finish(None, source='existing_tcp', connect_key=key)
+            if key == endpoint.connect_key:
+                endpoint_conflict = 'tcp_identity_unavailable' if current is None else 'tcp_identity_mismatch'
+        if endpoint_conflict:
+            return finish(endpoint_conflict)
+
+        stage = 'usb_tmode'
+        budget()
+        mode_switch_attempted = True
+        mode = call(client.run, '-t', serial, 'tmode', 'port', str(port), limit=3)
+        if not mode.ok or not _MODE_ACK.fullmatch(mode.stdout.strip()):
+            return finish('tmode_failed_or_unacknowledged')
+        stage = 'tcp_connect'
+        connected = call(client.connect_tcp, endpoint, limit=5)
+        if not connected.ok or not _CONNECT_ACK.fullmatch(connected.stdout.strip()):
+            return finish('tcp_connect_failed_or_unacknowledged')
+
+        stage = 'tcp_target'
+        receipt, targets = call(client.list_targets, limit=3)
+        matched = [target for target in targets if target.connect_key == endpoint.connect_key]
+        if not receipt.ok or len(matched) != 1 or matched[0].transport != 'tcp' or matched[0].state not in _READY:
+            return finish('expected_tcp_target_unavailable')
+        stage = 'tcp_identity'
+        identity = identity_for(endpoint.connect_key)
+        if identity is None or not hmac.compare_digest(identity, expected_identity):
+            return finish('tcp_identity_unavailable' if identity is None else 'tcp_identity_mismatch')
+        return finish(None, source='usb_tmode_tconn', connect_key=endpoint.connect_key)
+    except _PreparationInterrupted as exc:
+        return finish(str(exc))
+    except (OSError, HdcError):
+        return finish('hdc_command_unavailable')
 
 
 @dataclass(frozen=True)
@@ -134,7 +293,7 @@ class TcpConnector:
             if not response.ok:
                 return {**base, 'status': 'failed', 'failure': classify_failure(result=response),
                         'evidence': evidence, 'connection_state': 'unknown'}
-            if not re.fullmatch(r'(?:Connect OK\.?|\[Info\]Target is connected, repeat (?:operation|opration)\.?)', response.stdout.strip()):
+            if not _CONNECT_ACK.fullmatch(response.stdout.strip()):
                 return {**base, 'status': 'failed', 'reason': 'unrecognized_connect_acknowledgement', 'evidence': evidence}
             result, targets = self.client.list_targets()
             evidence['targets'] = asdict(result)

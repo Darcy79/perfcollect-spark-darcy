@@ -89,7 +89,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     """Source owners remain alive through stop-tail drain. emit ACKs one point.
 
     Public worker owns the deadline/reap and DVT/RSD/USB teardown. An opt-in
-    child may separately open paired USB for battery diagnostics. Synthetic adapters need
+    child owns its paired USB or RemotePairing provider for battery diagnostics. Synthetic adapters need
     config.synthetic=True; the SDK fixture itself may still use real channels.
     """
     capture_entry=time.perf_counter_ns()
@@ -157,7 +157,13 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     startup_timing['archive_ready_host_perf_ns']=time.perf_counter_ns()
     loop=asyncio.get_running_loop();source_ready={s:asyncio.Event() for s in SOURCES};projection_ready=asyncio.Event()
     archive.budget.wall_timings=meter.wall;archive.budget.cpu_timings=meter.thread_cpu
-    binding=Binding(target);delivery=DeliveryArchive(archive,emit);projectors={};owners={};adapters={}
+    fresh=policy['freshness']
+    network_recheck_s=0
+    if config['app_id']=='com.tencent.xin' and policy['sources']['network']['enabled']:
+        # Keep time for real projection/ACK after the optional identity wait.
+        network_recheck_s=min(2.25, fresh['max_oldest_pending_age_s']/2, fresh['max_observation_to_ack_s']/2)
+    binding=Binding(target,network_recheck_s=network_recheck_s)
+    delivery=DeliveryArchive(archive,emit);projectors={};owners={};adapters={}
     source_tasks={}
     formal_compact=manual and lean and policy.get('stop_policy')=='manual' and delivery.reference_delivery
     compact_watch=_CompactFreshnessWatch(policy['freshness']) if formal_compact else None
@@ -616,7 +622,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 wait_s=min(2,policy['freshness']['max_oldest_pending_age_s'],policy['freshness']['max_observation_to_ack_s'])
                 adapter=TapSource(dvt,source,policy_source['interval_ms'],read_gate_wait_s=wait_s,
                     backpressure_snapshot=lambda:backpressure_snapshot(source))
-            else:adapter=ServiceSource(dvt,source,config['pid'],policy_source['interval_ms'])
+            else:adapter=ServiceSource(dvt,source,config['pid'],policy_source['interval_ms'],
+                preserve_network_cadence=source=='network' and network_recheck_s>0)
         adapters[source]=adapter
         startup_timing['source_start_began_host_perf_ns'][source]=time.perf_counter_ns()
         delayed_activity=source=='app_frames' and queue_reference_enabled and checked.get('wechat_queue_roles') is not None
@@ -730,15 +737,21 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             await workers[source+'.raw'].run(state.finish_raw)
             await derive(source,projector)
         if temperature_enabled:
-            if config.get('synthetic') is True or config['transport']['kind']!='usb':
+            transport = config['transport']
+            kind = transport['kind']
+            if config.get('synthetic') is True or kind not in ('usb', 'remote_pairing'):
                 receipt['temperature_source']={'status':'unsupported_transport','scope':'device'}
             else:
                 try:
                     from . import temperature_sidecar
                     output=Path(config['output']).parent/temperature_sidecar.DIRECTORY
-                    receipt['temperature_source']=temperature_sidecar.descriptor('not_started',**temperature_options)
+                    receipt['temperature_source']=temperature_sidecar.descriptor(
+                        'not_started', transport_kind=kind, **temperature_options)
+                    if kind == 'remote_pairing':
+                        # The reaped sidecar cannot borrow the live DVT worker's process-local RSD.
+                        temperature_options.update(transport_kind=kind, endpoint=transport.get('endpoint'))
                     temperature_task=asyncio.create_task(temperature_sidecar.supervise(
-                        output,config['transport']['serial'],stop,**temperature_options))
+                        output,transport['serial'],stop,**temperature_options))
                 except Exception as exc:
                     receipt['temperature_source']={'status':'start_failed','scope':'device','error_type':type(exc).__name__}
         if delivery_task is None:delivery_task=asyncio.create_task(deliver())
@@ -758,6 +771,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     finally:
         shutdown_started=loop.time()
         stop.set()
+        binding.close_network_waits()
         if startup_controls_done is not None:startup_controls_done.set()
         if network_confirmation is not None:
             network_confirmation.request_stop()

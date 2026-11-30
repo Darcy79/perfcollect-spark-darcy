@@ -116,6 +116,8 @@ async def _capture(request, continuous, dvt, client, sdk, async_stop, emit, on_s
     if request.get('temperature_enabled') is True:
         cfg['temperature_enabled']=True
         cfg['temperature_interval_s']=request.get('temperature_interval_s',10)
+        if cfg['transport']['kind'] == 'remote_pairing':
+            cfg['transport']['endpoint'] = dict(request['remote_pairing_endpoint'])
     if request.get('network_state_enabled') is True:
         cfg['network_state_enabled']=True
     observe_wechat = (request['app_id'] == 'com.tencent.xin' and cfg['transport']['kind'] == 'usb'

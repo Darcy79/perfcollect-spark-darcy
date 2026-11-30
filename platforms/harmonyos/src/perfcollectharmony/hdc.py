@@ -720,8 +720,8 @@ class HdcClient:
         return (runner or bounded_runner)(argv, timeout_s, self.output_budget_bytes,
             on_chunk=on_chunk, stop_event=stop_event, idle_timeout_s=idle_timeout_s,on_chunk_state=on_chunk_state)
 
-    def list_targets(self) -> tuple[CommandResult, list[HdcTarget]]:
-        result = self.run("list", "targets", "-v", timeout_s=10.0)
+    def list_targets(self, *, timeout_s: float = 10.0) -> tuple[CommandResult, list[HdcTarget]]:
+        result = self.run("list", "targets", "-v", timeout_s=timeout_s)
         targets = parse_targets(result.combined_output)
         self.last_targets = tuple(targets)
         return result, targets

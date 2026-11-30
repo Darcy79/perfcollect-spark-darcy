@@ -1030,3 +1030,11 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 #workspace-update:active { transform: translateY(1px); }
 #workspace-update:focus-visible { outline: 2px solid #ffffff; outline-offset: 3px; }
 #workspace-update[hidden], body:not([data-workspace-phase="prepare"]) #workspace-update { display: none; }
+
+.chart { position: relative; }
+.chart-range-band, .chart-range-tip { position: absolute; pointer-events: none; }
+.chart-range-band { background: rgba(74,192,239,.12); border-inline: 1px dashed #54bce7; z-index: 6; }
+.chart-range-tip { z-index: 12; max-width: 100%; box-sizing: border-box; padding: 7px 10px;
+  border-radius: 4px; background: #fff; color: #39414a; box-shadow: 0 2px 8px #0003;
+  font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.range-selected .perf-axis-tooltip { visibility: hidden !important; }

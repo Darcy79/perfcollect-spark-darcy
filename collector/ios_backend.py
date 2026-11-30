@@ -208,7 +208,7 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
         request['remote_pairing_endpoint'] = dict(remote_pairing_endpoint)
         from ios_wireless_workspace import wireless_python as resolve_wireless_python
         wireless_python = str(resolve_wireless_python())
-    if on_temperature is not None and connection_type != 'RemotePairing':
+    if on_temperature is not None:
         request['temperature_enabled']=True
         request['temperature_interval_s']=2
     if on_network_state is not None and connection_type != 'RemotePairing':

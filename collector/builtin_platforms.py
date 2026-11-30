@@ -85,6 +85,7 @@ def builtin_platforms(backends):
             if wifi:
                 return wifi
             raise
+        wireless_ios.observe_usb(usb)
         if usb:
             return usb + wireless_ios.recent_rows()
         return probe.result()
@@ -108,7 +109,8 @@ def builtin_platforms(backends):
     def prepare_harmony(serial, wireless, identity):
         backend = harmony()
         if wireless:
-            serial = backend.connect_endpoint(serial)
+            serial = (backend.connect_endpoint(serial) if ':' in serial
+                      else backend.prepare_usb_wireless(serial, identity))
         if identity:
             return backend.prepare(serial, expected_identity=identity)
         return backend.prepare(serial)
@@ -132,7 +134,7 @@ def builtin_platforms(backends):
             capture=lambda web, serial, capture: capture(web, serial)),
         'harmonyos': WorkspacePlatform(
             label='HarmonyOS',
-            capabilities=PreparationCapabilities(connection_modes=('usb', 'wifi', 'wifi_endpoint'), target_modes=('application', 'process'), application_scope='installed',
+            capabilities=PreparationCapabilities(connection_modes=('usb', 'wifi', 'wifi_setup', 'wifi_endpoint'), target_modes=('application', 'process'), application_scope='installed',
                 application_scenes=(('com.tencent.wechat', '微信', 'platform_process', 'auto_game'),)),
             connection_prompt='请连接HarmonyOS设备并允许HDC调试。',
             devices=lambda: harmony().devices(),

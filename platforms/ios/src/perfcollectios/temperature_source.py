@@ -13,6 +13,7 @@ from .transport import TransportError
 OBSERVATION_FORMAT = "perfcollectios-temperature-observation-v1"
 EVIDENCE_FORMAT = "perfcollectios-temperature-evidence-v1"
 SOURCE_VERSION = "pymobiledevice3/11.32.0"
+RECOVERY_BACKOFF_S = (2, 4, 8)
 IOPM_TEMPERATURE_CONTRACT = "ios_iopm_power_source_root_temperature_centidegrees_v1"
 METADATA_KEYS = {
     "temperatureunit", "temperatureunits", "nativeunit", "unit", "units",
@@ -170,14 +171,14 @@ def _attach_cleanup(primary, cleanup):
 
 
 class TemperatureSource:
-    """Own one Diagnostics child service; never close the caller's Lockdown provider."""
+    """Own one Diagnostics service at a time; provider lifetime belongs to the caller."""
 
     def __init__(self, lockdown, evidence_sink, *, factory=None,
                  provenance="device_capture", source_version=SOURCE_VERSION,
                  clock=time.monotonic_ns, interval_s=10, max_points=5,
                  max_response_bytes=128 * 1024, max_evidence_bytes=512 * 1024,
                  max_duration_s=60, stage_timeout_s=4, stop_timeout_s=2,
-                 use_iopm_temperature_contract=False):
+                 use_iopm_temperature_contract=False, reconnect_provider=None):
         if not callable(evidence_sink):
             raise TypeError("evidence_sink must be callable")
         if not isinstance(provenance, str) or not provenance:
@@ -199,7 +200,12 @@ class TemperatureSource:
         _validate_duration("max_duration_s", max_duration_s, 13 * 3600)
         _validate_duration("stage_timeout_s", stage_timeout_s, 60)
         _validate_duration("stop_timeout_s", stop_timeout_s, 30)
+        if reconnect_provider is not None and not callable(reconnect_provider):
+            raise TypeError("Temperature provider reconnect must be callable")
         self.lockdown = lockdown
+        self.reconnect_provider = reconnect_provider
+        self.recovery = {"transient_failures": 0, "channel_reopens": 0,
+                         "provider_reopens": 0, "recovered_reads": 0}
         self.evidence_sink = evidence_sink
         self.factory = factory or _default_factory
         self.provenance = provenance
@@ -245,6 +251,8 @@ class TemperatureSource:
             "duration_limit_s": self.max_duration_s,
             "cleanup": list(self.cleanup),
         }
+        if self.recovery["transient_failures"]:
+            summary["recovery"] = dict(self.recovery)
         self.last_summary = summary
         return summary
 
@@ -263,8 +271,8 @@ class TemperatureSource:
         if unfinished:
             for task in unfinished:
                 task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            self.cleanup.append({"action": "cancel_tasks", "status": "failed",
-                                 "unsettled_tasks": len(unfinished)})
+            self._record_cleanup({"action": "cancel_tasks", "status": "failed",
+                                  "unsettled_tasks": len(unfinished)})
             cleanup = TransportError("cleanup_failed", "Temperature task did not settle after cancellation",
                                      evidence={"cleanup": list(self.cleanup), "remote_cleanup": "unknown"})
             if primary is not None:
@@ -516,6 +524,66 @@ class TemperatureSource:
         if observation["metrics"]:
             self._displayable_points += 1
 
+    def _record_cleanup(self, record):
+        self.cleanup.append(record)
+        del self.cleanup[:-16]
+        if self.last_summary is not None:
+            self.last_summary["cleanup"] = list(self.cleanup)
+
+    def _retryable(self, error):
+        if self.reconnect_provider is None or time.monotonic() >= self._deadline:
+            return False
+        if isinstance(error, TransportError):
+            return error.code == "timeout" and not (error.evidence or {}).get("temperature_cleanup")
+        return (not getattr(error, "temperature_cleanup_evidence", None) and
+                (isinstance(error, (TimeoutError, ConnectionError)) or
+                 any(cls.__name__ in {"ConnectionTerminatedError", "NotConnectedError"}
+                     for cls in type(error).__mro__)))
+
+    async def _open_diagnostics(self):
+        self.diagnostics = self.factory(self.lockdown)
+        await self._bounded(self.diagnostics.__aenter__(), "enter")
+
+    async def _read_battery(self):
+        try:
+            return await self._bounded(self.diagnostics.get_battery(), "read")
+        except Exception as exc:
+            if not self._retryable(exc):
+                raise
+            failure = exc
+        self.recovery["transient_failures"] += 1
+        # Reopen the channel first. Rebuild the owned provider only if the
+        # replacement channel fails too, with a bounded retry streak.
+        for attempt, backoff in enumerate(RECOVERY_BACKOFF_S):
+            if self._stop_event.is_set():
+                raise asyncio.CancelledError()
+            await self._close_diagnostics(type(failure), failure, failure.__traceback__)
+            delay = max(self.interval_s, backoff)
+            await self._bounded(asyncio.sleep(delay), "interval")
+            if self._stop_event.is_set():
+                raise asyncio.CancelledError()
+            try:
+                if attempt:
+                    remaining = max(0, self._deadline - time.monotonic())
+                    self.lockdown = await self.reconnect_provider(remaining)
+                    if self._stop_event.is_set():
+                        raise asyncio.CancelledError()
+                    self.recovery["provider_reopens"] += 1
+                await self._open_diagnostics()
+                self.recovery["channel_reopens"] += 1
+                if self._stop_event.is_set():
+                    raise asyncio.CancelledError()
+                raw = await self._bounded(self.diagnostics.get_battery(), "read")
+            except Exception as exc:
+                if not self._retryable(exc):
+                    raise
+                self.recovery["transient_failures"] += 1
+                failure = exc
+            else:
+                self.recovery["recovered_reads"] += 1
+                return raw
+        raise failure
+
     async def run(self, emit, stop_event):
         """Read immediately, persist selected evidence, then ACK each observation before continuing."""
         if self.diagnostics is None or self._exit_started:
@@ -531,7 +599,7 @@ class TemperatureSource:
                     return self._summary("cancelled", "stop_requested")
                 if self._points:
                     await self._bounded(asyncio.sleep(self.interval_s), "interval")
-                raw = await self._bounded(self.diagnostics.get_battery(), "read")
+                raw = await self._read_battery()
                 selected, candidates, omissions, returned_fields = _select_response(raw)
                 response_seq, observed, reference = await self._record(
                     raw, selected, omissions, returned_fields)
@@ -554,8 +622,7 @@ class TemperatureSource:
             raise RuntimeError("TemperatureSource is single-use")
         self._deadline = time.monotonic() + self.max_duration_s
         try:
-            self.diagnostics = self.factory(self.lockdown)
-            await self._bounded(self.diagnostics.__aenter__(), "enter")
+            await self._open_diagnostics()
             return self
         except BaseException as primary:
             try:
@@ -568,22 +635,22 @@ class TemperatureSource:
         if self._exit_started:
             return
         self._exit_started = True
-        if self.diagnostics is None:
+        await self._close_diagnostics(exc_type, exc, tb)
+
+    async def _close_diagnostics(self, exc_type, exc, tb):
+        diagnostics, self.diagnostics = self.diagnostics, None
+        if diagnostics is None:
             return
         record = {"action": "diagnostics_exit", "status": "local_call_returned"}
         try:
-            await self._cleanup_call(self.diagnostics.__aexit__(exc_type, exc, tb))
+            await self._cleanup_call(diagnostics.__aexit__(exc_type, exc, tb))
         except BaseException as error:
             record.update(status="failed", error_type=type(error).__name__, error=str(error)[:1024])
-            self.cleanup.append(record)
-            if self.last_summary is not None:
-                self.last_summary["cleanup"] = list(self.cleanup)
+            self._record_cleanup(record)
             raise TransportError("cleanup_failed",
                                  "Diagnostics close failed or exceeded its deadline",
                                  evidence={"cleanup": list(self.cleanup), "remote_cleanup": "unknown"}) from error
-        self.cleanup.append(record)
-        if self.last_summary is not None:
-            self.last_summary["cleanup"] = list(self.cleanup)
+        self._record_cleanup(record)
 
     async def __aexit__(self, exc_type, exc, tb):
         try:

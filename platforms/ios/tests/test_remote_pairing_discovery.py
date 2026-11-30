@@ -11,9 +11,12 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from pymobiledevice3.bonjour import Address, ServiceInstance, encode_name, parse_mdns_message
+from pymobiledevice3.exceptions import PairingError, RemotePairingCompletedError
 from pymobiledevice3.remote.siphash import compute_auth_tag, validate_auth_tag
 from perfcollectios import remote_pairing_discovery as discovery
-from perfcollectios.pmd_worker import dispatch
+from perfcollectios.pmd_api import classify_error
+from perfcollectios.pmd_transport import BoundedWorkerRunner
+from perfcollectios.pmd_worker import dispatch, dispatch_with_cancel
 from perfcollectios.transport import TransportError
 
 SERIAL = "FIXTURE-UDID"
@@ -32,7 +35,7 @@ def rc(irk=IRK, **changes):
 
 
 def mdns_frame(*, typ=33, owner=INSTANCE, ttl=120, source=b"\xc0\x00\x02\x11", flags=0x8400,
-               interface=b"en0", port=PORT, udp_source=5353, ipv6=False, advertise_ipv4=False):
+               interface=b"en0", port=PORT, udp_source=5353, ipv6=False, advertise_ipv4=False, direction=0):
     rdata = struct.pack("!HHH", 0, 0, port) + encode_name(SRV_HOST)
     rr = encode_name(owner) + struct.pack("!HHIH", typ, 1, ttl, len(rdata)) + rdata
     extra = b""
@@ -51,6 +54,7 @@ def mdns_frame(*, typ=33, owner=INSTANCE, ttl=120, source=b"\xc0\x00\x02\x11", f
     packet = bytes(12) + ether_type + ip + udp
     header = bytearray(95)
     struct.pack_into(">IBIB", header, 0, len(header), 2, len(packet), 6)
+    header[12] = direction
     header[25:25 + len(interface)] = interface
     payload = plistlib.dumps(bytes(header) + packet, fmt=plistlib.FMT_BINARY)
     return struct.pack("!I", len(payload)) + payload
@@ -192,3 +196,200 @@ class UsbTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["data"]["devices"], [])
             sdk.connect.assert_not_called()
             factory.assert_not_called()
+
+
+    def configure_pairing(self, folder, pcap):
+        service = SimpleNamespace(connect=AsyncMock(), close=AsyncMock())
+        create = AsyncMock(return_value=service)
+        tunnels = SimpleNamespace(RemotePairingLockdownService=SimpleNamespace(create=create))
+        factory = Mock(return_value=pcap)
+        self.enterContext(patch.object(discovery, "_pairing_folder", return_value=folder))
+        self.enterContext(patch.object(discovery.pcapd_sample, "preflight", return_value=factory))
+        self.enterContext(patch("perfcollectios.rsd_route.load_rsd_bindings",
+                                return_value=(None, tunnels, None, None, {})))
+        self.enterContext(patch("perfcollectios.remote_pairing._existing_service_type", return_value=object()))
+        return service, create, factory
+
+    @staticmethod
+    def prepare_request(**options):
+        return {"operation": "prepare_remote_pairing_usb", "device_id": SERIAL,
+                "connection_type": "USB", **options}
+
+    async def test_first_pairing_reuses_selected_usb_and_checks_saved_record_before_observation(self):
+        sdk, client, pcap = self.resources(Wire(mdns_frame()))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service, create, factory = self.configure_pairing(folder, pcap)
+        record = folder / f"remote_{SERIAL}.plist"
+
+        async def accept(*, autopair):
+            self.assertTrue(autopair)
+            self.assertFalse(record.exists())
+            record.write_bytes(plistlib.dumps(rc()))
+            raise RemotePairingCompletedError()
+
+        async def start_capture():
+            service.close.assert_awaited_once()
+        pcap.connect.side_effect = start_capture
+        service.connect.side_effect = accept
+        verify = self.enterContext(patch.object(discovery, "_verify_observed_endpoint",
+                                                new=AsyncMock(return_value=True)))
+        result = await dispatch(self.prepare_request(), sdk)
+        self.assertEqual(result["data"]["outcome"], "matched")
+        self.assertEqual(result["data"]["endpoints"][0]["port"], PORT)
+        create.assert_awaited_once_with(client)
+        sdk.connect.assert_awaited_once_with(serial=SERIAL, connection_type="USB", autopair=False, pair_timeout=0)
+        factory.assert_called_once_with(client)
+        verify.assert_awaited_once()
+        pcap.close.assert_awaited_once()
+        client.close.assert_awaited_once()
+
+    async def test_observe_missing_record_is_read_only_and_prepare_reuses_valid_record(self):
+        sdk, _, pcap = self.resources(Wire(mdns_frame()))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service, create, factory = self.configure_pairing(folder, pcap)
+        observed = await dispatch({"operation": "observe_remote_pairing_usb", "device_id": SERIAL}, sdk)
+        self.assertEqual(observed["data"], {"endpoints": [], "outcome": "no_matching_pair_records"})
+        sdk.connect.assert_not_called()
+        factory.assert_not_called()
+        record = folder / f"remote_{SERIAL}.plist"
+        contents = plistlib.dumps(rc())
+        record.write_bytes(contents)
+        self.enterContext(patch.object(discovery, "_verify_observed_endpoint", new=AsyncMock(return_value=True)))
+        self.assertEqual((await dispatch(self.prepare_request(), sdk))["data"]["outcome"], "matched")
+        self.assertEqual(record.read_bytes(), contents)
+        create.assert_not_called()
+        service.connect.assert_not_called()
+
+    async def test_prepare_does_not_replace_existing_unusable_record(self):
+        sdk, client, pcap = self.resources(Wire())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _, create, factory = self.configure_pairing(folder, pcap)
+        record = folder / f"remote_{SERIAL}.plist"
+        record.write_bytes(b"invalid fixture")
+        result = await dispatch(self.prepare_request(), sdk)
+        self.assertEqual(result["data"]["outcome"], "no_matching_pair_records")
+        self.assertEqual(record.read_bytes(), b"invalid fixture")
+        create.assert_not_called()
+        factory.assert_not_called()
+        client.close.assert_awaited_once()
+
+    async def test_prepare_requires_exact_trusted_usb_before_pairing(self):
+        sdk, client, pcap = self.resources(Wire(), mux_serial=OTHER)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _, create, factory = self.configure_pairing(folder, pcap)
+        with self.assertRaises(TransportError) as mismatch:
+            await dispatch(self.prepare_request(), sdk)
+        self.assertEqual(mismatch.exception.code, "device_unavailable")
+        client.service.mux_device.serial = SERIAL
+        client.paired = False
+        with self.assertRaises(TransportError) as untrusted:
+            await dispatch(self.prepare_request(), sdk)
+        self.assertEqual(untrusted.exception.code, "unauthorized")
+        self.assertEqual(client.close.await_count, 2)
+        create.assert_not_called()
+        factory.assert_not_called()
+
+    async def test_pair_refusal_or_completion_without_record_stops_before_capture(self):
+        sdk, client, pcap = self.resources(Wire())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service, _, factory = self.configure_pairing(folder, pcap)
+        for failure, expected in ((PairingError("refused"), PairingError),
+                                  (RemotePairingCompletedError(), TransportError)):
+            with self.subTest(failure=failure):
+                service.connect.side_effect = failure
+                with self.assertRaises(expected) as err:
+                    await dispatch(self.prepare_request(), sdk)
+                self.assertEqual(classify_error(err.exception), "unauthorized")
+        self.assertEqual(service.close.await_count, 2)
+        self.assertEqual(client.close.await_count, 2)
+        factory.assert_not_called()
+
+    async def test_pair_timeout_and_cooperative_cancel_close_service_and_client(self):
+        sdk, client, pcap = self.resources(Wire())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service, _, factory = self.configure_pairing(folder, pcap)
+        stop = folder / "stop"
+        started = asyncio.Event()
+
+        async def await_consent(**kwargs):
+            started.set()
+            await asyncio.Future()
+
+        service.connect.side_effect = await_consent
+        with patch.object(discovery, "USB_PAIRING_WINDOW_S", .02):
+            with self.assertRaises(TransportError) as timeout:
+                await dispatch(self.prepare_request(), sdk)
+        self.assertEqual(timeout.exception.code, "timeout")
+        self.assertEqual(timeout.exception.evidence["phase"], "usb_remote_pairing")
+        started.clear()
+        task = asyncio.create_task(dispatch_with_cancel(self.prepare_request(cancel_path=str(stop)), sdk))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertEqual(stop.with_suffix(".phase").read_text(), "usb")
+            stop.touch()
+            with self.assertRaises(TransportError) as cancelled:
+                await asyncio.wait_for(task, 1)
+            self.assertEqual(cancelled.exception.code, "cancelled")
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(service.close.await_count, 2)
+        self.assertEqual(client.close.await_count, 2)
+        factory.assert_not_called()
+
+    async def test_outbound_ipv4_prioritizes_phone_and_keeps_failed_candidates_separate(self):
+        outbound = mdns_frame(interface=b"en", direction=1, flags=0)
+        outbound_srv = mdns_frame(interface=b"en", direction=1, ipv6=True)
+        for authenticated in (True, False):
+            with self.subTest(authenticated=authenticated):
+                verify = AsyncMock(return_value=authenticated)
+                result = await discovery._observe_connection(Wire(outbound, outbound_srv), SERIAL,
+                                                              None, parse_mdns_message, verify)
+                candidate = verify.await_args_list[0].args[0]
+                self.assertEqual((candidate["host"], candidate["port"]), (ADDRESS, PORT))
+                if authenticated:
+                    self.assertEqual(result, {"endpoints": [candidate], "outcome": "matched"})
+                    verify.assert_awaited_once()
+                else:
+                    self.assertEqual(result, {"endpoints": [], "outcome": "identity_unconfirmed",
+                                              "unverified_candidates": [candidate]})
+
+    async def test_candidate_port_requires_unique_outbound_en_ipv4_and_authentication(self):
+        outbound = mdns_frame(direction=1, flags=0)
+        inbound = mdns_frame(direction=16, flags=0, source=b"\xc0\x00\x02\x33")
+        unrelated_interface = mdns_frame(direction=1, flags=0, source=b"\xc0\x00\x02\x33", interface=b"utun0")
+        another_outbound = mdns_frame(direction=1, flags=0, source=b"\xc0\x00\x02\x33")
+        candidate = {"host": ADDRESS, "port": PORT, "udid": SERIAL, "srv_host": None,
+                     "source": "usb_outbound_ipv4_candidate_port", "model": None}
+        other_direction = mdns_frame(direction=2, flags=0, source=b"\xc0\x00\x02\x33")
+        for frames, expected in (((inbound, other_direction, unrelated_interface, outbound), [candidate]),
+                                 ((outbound, another_outbound), []), ((inbound, other_direction), [])):
+            with self.subTest(expected=expected):
+                verify = AsyncMock(return_value=False)
+                result = await discovery._observe_connection(Wire(*frames), SERIAL, None,
+                                                              parse_mdns_message, verify, candidate_port=PORT)
+                self.assertEqual(result["endpoints"], [])
+                self.assertEqual(result.get("unverified_candidates", []), expected)
+                if expected:
+                    verify.assert_awaited_once_with(candidate)
+                else:
+                    verify.assert_not_called()
+        other_srv = mdns_frame(direction=16, source=b"\xc0\x00\x02\x33", port=PORT - 1)
+        verify = AsyncMock(side_effect=[False, True])
+        result = await discovery._observe_connection(Wire(outbound, other_srv), SERIAL, None, parse_mdns_message,
+                                                     verify, candidate_port=PORT)
+        self.assertEqual(result, {"endpoints": [candidate], "outcome": "matched"})
+        self.assertEqual([call.args[0]["port"] for call in verify.await_args_list], [PORT - 1, PORT])
+
+    async def test_prepare_request_rejects_non_usb_and_invalid_candidate_port(self):
+        sdk, _, _ = self.resources(Wire())
+        for options in ({"connection_type": "Network"}, {"connection_type": "RemotePairing"},
+                        {"candidate_port": 0}, {"candidate_port": True}, {"app_id": "test.app"}):
+            with self.subTest(options=options), self.assertRaises(TransportError):
+                await dispatch(self.prepare_request(**options), sdk)
+        sdk.connect.assert_not_called()
+        runner = BoundedWorkerRunner(connection_type="USB", request_options={"candidate_port": PORT})
+        self.assertEqual(runner.request_options["candidate_port"], PORT)
+        with self.assertRaises(ValueError):
+            BoundedWorkerRunner(connection_type="Network", request_options={"candidate_port": PORT})

@@ -79,6 +79,8 @@ class BoundedWorkerRunner:
                            "native_cpu_probe", "sysmon_profile"}
         if connection_type == "RemotePairing":
             allowed_options.add("remote_pairing_endpoint")
+        elif connection_type == "USB":
+            allowed_options.add("candidate_port")
         if set(self.request_options) - allowed_options:
             raise ValueError("Only options for the selected worker route may be configured")
         from .timeouts import TimeoutPolicy

@@ -6,10 +6,11 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from test_temperature_source import FakeDiagnostics, FakeLockdown
 from perfcollectios import temperature_sidecar as sidecar
+from perfcollectios import temperature_source
 
 
 def paired_usb():
@@ -18,6 +19,208 @@ def paired_usb():
     lockdown.udid = 'fixture'
     lockdown.service = SimpleNamespace(mux_device=SimpleNamespace(connection_type='USB'))
     return lockdown
+
+
+REMOTE_ENDPOINT = {'host': '192.0.2.9', 'port': 50182}
+
+
+class RemoteTemperatureTests(unittest.IsolatedAsyncioTestCase):
+    def open_fixture(self, *, service=True, udid='fixture'):
+        provider = SimpleNamespace(
+            udid=udid, is_in_process_tunnel=True,
+            peer_info={'Properties': {'UniqueDeviceID': udid},
+                       'Services': {sidecar.RSD_DIAGNOSTICS_SERVICE: {'Port': 1234}} if service else {}},
+            close=AsyncMock())
+        owner = SimpleNamespace(aopen=AsyncMock(return_value=provider), aclose=AsyncMock())
+        sdk = SimpleNamespace(budget=SimpleNamespace(guard=lambda coro: coro),
+                              remote_pairing_owner=Mock(return_value=owner))
+        setup = self.enterContext(patch('perfcollectios.remote_pairing.RemotePairingPreparationSDK', return_value=sdk))
+        usb = self.enterContext(patch('pymobiledevice3.lockdown.create_using_usbmux', new=AsyncMock()))
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / sidecar.DIRECTORY
+        return provider, sdk, owner, setup, usb, output
+
+    async def test_reuses_verified_rsd_for_battery_points_and_seals_before_return(self):
+        provider, sdk, owner, setup, usb, output = self.open_fixture()
+        stop = asyncio.Event()
+
+        class Diagnostics(FakeDiagnostics):
+            async def get_battery(self):
+                result = await super().get_battery()
+                if self.get_calls == 2:
+                    stop.set()
+                return result
+
+        diagnostic = Diagnostics([{'Temperature': 4009}, {'Temperature': 4010}])
+        factory = Mock(return_value=diagnostic)
+
+        async def close_after_diagnostics():
+            self.assertEqual(diagnostic.exit_calls, 1)
+            # Simulate a normal WLAN tunnel teardown past the USB/Diagnostics cutoff.
+            await asyncio.sleep(sidecar.CLOSE_TIMEOUT_S + .15)
+
+        owner.aclose.side_effect = close_after_diagnostics
+        with patch.object(sidecar, 'INTERVAL_S', .05):
+            code = await sidecar.capture(output, 'fixture', stop, transport_kind='remote_pairing',
+                                         endpoint=REMOTE_ENDPOINT, factory=factory)
+        self.assertEqual(code, 0)
+        setup.assert_called_once_with(identity_only=False)
+        sdk.remote_pairing_owner.assert_called_once_with('fixture', REMOTE_ENDPOINT)
+        owner.aopen.assert_awaited_once()
+        owner.aclose.assert_awaited_once()
+        factory.assert_called_once_with(provider)
+        provider.close.assert_not_called()
+        usb.assert_not_called()
+        report, end = sidecar.verify_seal(output)
+        self.assertEqual((report['status'], report['route'], report['service'], report['rsd_cleanup']),
+                         ('stopped', 'windows_remote_pairing_rsd', sidecar.RSD_DIAGNOSTICS_SERVICE, 'local_call_returned'))
+        cursor, observations = sidecar.read_committed_points(output)
+        self.assertEqual(cursor, end)
+        self.assertEqual(len(observations), 2)
+        self.assertAlmostEqual(observations[0]['metrics']['temperature.battery_c']['value'], 40.09)
+
+    async def test_recovery_rebuilds_only_owned_rsd_after_replacement_channel_times_out(self):
+        provider, sdk, owner, _, usb, output = self.open_fixture()
+        first = FakeDiagnostics([{'Temperature': 4009}], hang_read=True)
+        second = FakeDiagnostics([], enter_error=TimeoutError())
+        third = FakeDiagnostics([{'Temperature': 4010}])
+
+        def diagnostics(parent):
+            self.assertIs(parent, provider)
+            if not first.enter_calls:
+                return first
+            if not second.enter_calls:
+                self.assertEqual((first.exit_calls, owner.aopen.await_count, owner.aclose.await_count), (1, 1, 0))
+                return second
+            self.assertEqual((second.exit_calls, owner.aopen.await_count, owner.aclose.await_count), (1, 2, 1))
+            return third
+
+        with patch.object(sidecar, 'INTERVAL_S', .01), patch.object(sidecar, 'STAGE_TIMEOUT_S', .08), \
+                patch.object(sidecar, 'MAX_POINTS', 2), patch.object(temperature_source, 'RECOVERY_BACKOFF_S', (.01, .02, .04)):
+            code = await sidecar.capture(output, 'fixture', asyncio.Event(), transport_kind='remote_pairing',
+                                         endpoint=REMOTE_ENDPOINT, factory=diagnostics)
+            report, end = sidecar.verify_seal(output)
+        self.assertEqual((code, report['status'], end.next_seq), (0, 'complete', 2))
+        self.assertEqual(report['sampling']['recovery'], {
+            'transient_failures': 2, 'channel_reopens': 1, 'provider_reopens': 1, 'recovered_reads': 1})
+        sdk.remote_pairing_owner.assert_called_once_with('fixture', REMOTE_ENDPOINT)
+        self.assertEqual((owner.aopen.await_count, owner.aclose.await_count), (2, 2))
+        self.assertEqual((first.get_calls, second.get_calls, third.get_calls), (2, 0, 1))
+        usb.assert_not_called()
+
+    async def test_timed_out_rsd_close_seals_failed_with_committed_point(self):
+        _, _, owner, _, usb, output = self.open_fixture()
+        stop = asyncio.Event()
+
+        class Diagnostics(FakeDiagnostics):
+            async def get_battery(self):
+                result = await super().get_battery()
+                stop.set()
+                return result
+
+        diagnostic = Diagnostics([{'Temperature': 4009}])
+
+        async def blocked_close():
+            await asyncio.Future()
+
+        owner.aclose.side_effect = blocked_close
+        with patch.object(sidecar, 'RSD_CLOSE_TIMEOUT_S', .05):
+            status = await sidecar.capture(output, 'fixture', stop, transport_kind='remote_pairing',
+                                           endpoint=REMOTE_ENDPOINT, factory=lambda _: diagnostic)
+        report, end = sidecar.verify_seal(output)
+        self.assertEqual((status, report['status'], report['code'], report['rsd_cleanup'], end.next_seq),
+                         (1, 'failed', 'cleanup_failed', 'TimeoutError', 1))
+        owner.aclose.assert_awaited_once()
+        self.assertEqual(diagnostic.exit_calls, 1)
+        usb.assert_not_called()
+
+    async def test_missing_rsd_service_only_seals_unavailable_sidecar(self):
+        _, _, owner, _, usb, output = self.open_fixture(service=False)
+        factory = Mock()
+        status = await sidecar.capture(output, 'fixture', asyncio.Event(), transport_kind='remote_pairing',
+                                       endpoint=REMOTE_ENDPOINT, factory=factory)
+        report, end = sidecar.verify_seal(output)
+        self.assertEqual((status, report['status'], report['code'], end.next_seq),
+                         (1, 'failed', 'service_unavailable', 0))
+        owner.aclose.assert_awaited_once()
+        factory.assert_not_called()
+        usb.assert_not_called()
+
+    async def test_wrong_rsd_identity_fails_before_diagnostics(self):
+        _, _, owner, _, usb, output = self.open_fixture(udid='other')
+        factory = Mock()
+        status = await sidecar.capture(output, 'fixture', asyncio.Event(), transport_kind='remote_pairing',
+                                       endpoint=REMOTE_ENDPOINT, factory=factory)
+        report, end = sidecar.verify_seal(output)
+        self.assertEqual((status, report['code'], end.next_seq), (1, 'device_unavailable', 0))
+        owner.aclose.assert_awaited_once()
+        factory.assert_not_called()
+        usb.assert_not_called()
+
+    async def test_stop_during_rsd_open_cancels_connection_and_seals(self):
+        _, _, owner, _, usb, output = self.open_fixture()
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+        stop = asyncio.Event()
+
+        async def opening():
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        owner.aopen.side_effect = opening
+        factory = Mock()
+        task = asyncio.create_task(sidecar.capture(output, 'fixture', stop, transport_kind='remote_pairing',
+                                                   endpoint=REMOTE_ENDPOINT, factory=factory))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            stop.set()
+            self.assertEqual(await asyncio.wait_for(task, 2), 0)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        report, end = sidecar.verify_seal(output)
+        self.assertEqual((report['status'], report['rsd_cleanup'], end.next_seq),
+                         ('stopped', 'local_call_returned', 0))
+        self.assertTrue(cancelled.is_set())
+        owner.aclose.assert_awaited_once()
+        factory.assert_not_called()
+        usb.assert_not_called()
+
+    async def test_supervisor_requires_and_passes_explicit_endpoint(self):
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / sidecar.DIRECTORY
+        stop = asyncio.Event()
+        children = []
+        started = asyncio.Event()
+
+        async def spawn(*args, **kwargs):
+            self.assertEqual(args[-6:], ('--transport', 'remote_pairing', '--host',
+                                         REMOTE_ENDPOINT['host'], '--port', str(REMOTE_ENDPOINT['port'])))
+            process = await asyncio.create_subprocess_exec(
+                args[0], '-B', '-c', 'import sys; sys.stdin.buffer.read()', **kwargs)
+            children.append(process)
+            started.set()
+            return process
+
+        missing_spawn = AsyncMock()
+        missing = await sidecar.supervise(output, 'fixture', stop, transport_kind='remote_pairing', spawn=missing_spawn)
+        self.assertEqual((missing['status'], missing['code']), ('start_failed', 'protocol_error'))
+        missing_spawn.assert_not_called()
+
+        task = asyncio.create_task(sidecar.supervise(output, 'fixture', stop,
+            transport_kind='remote_pairing', endpoint=REMOTE_ENDPOINT, spawn=spawn))
+        try:
+            await asyncio.wait_for(started.wait(), 4)
+            stop.set()
+            result = await asyncio.wait_for(task, 6)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual((result['status'], result['route'], children[0].returncode),
+                         ('finished', 'windows_remote_pairing_rsd', 0))
 
 
 class TemperatureSidecarTests(unittest.IsolatedAsyncioTestCase):
@@ -138,6 +341,75 @@ class TemperatureSidecarTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((report['status'], limit), ('stopped', sidecar.Cursor()))
             self.assertTrue(diagnostics.assert_read_cancelled)
             self.assertEqual((diagnostics.exit_calls, lockdown.close_calls), (1, 1))
+
+    async def test_timeout_reopens_only_diagnostics_and_preserves_committed_sequence(self):
+        lockdown = paired_usb()
+        connect = AsyncMock(return_value=lockdown)
+        first = FakeDiagnostics([{'Temperature': 3199}], hang_read=True)
+        replacement = FakeDiagnostics([{'Temperature': 3223}])
+        factory = Mock(side_effect=[first, replacement])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sidecar, 'INTERVAL_S', .01), \
+                patch.object(sidecar, 'STAGE_TIMEOUT_S', .06), patch.object(sidecar, 'MAX_POINTS', 2), \
+                patch.object(temperature_source, 'RECOVERY_BACKOFF_S', (.01, .02, .04)):
+            output = Path(tmp) / sidecar.DIRECTORY
+            result = await sidecar.capture(output, 'fixture', asyncio.Event(), connect=connect, factory=factory)
+            report, end = sidecar.verify_seal(output)
+            _, points = sidecar.read_committed_points(output)
+            evidence = [json.loads(line) for line in (output / sidecar.NATIVE_FILE).read_bytes().splitlines()]
+            self.assertEqual((result, report['status'], end.next_seq), (0, 'complete', 2))
+            self.assertEqual([p['point_seq'] for p in points], [0, 1])
+            self.assertEqual([e['response_seq'] for e in evidence], [0, 1])
+            for point, expected in zip(points, (31.99, 32.23), strict=True):
+                self.assertAlmostEqual(point['metrics']['temperature.battery_c']['value'], expected)
+            self.assertEqual(report['sampling']['recovery'], {
+                'transient_failures': 1, 'channel_reopens': 1, 'provider_reopens': 0, 'recovered_reads': 1})
+        connect.assert_awaited_once()
+        self.assertEqual((first.get_calls, replacement.get_calls), (2, 1))
+        self.assertEqual((first.exit_calls, replacement.exit_calls, lockdown.close_calls), (1, 1, 1))
+
+    async def test_permanent_rpc_error_does_not_retry(self):
+        lockdown = paired_usb()
+        connect = AsyncMock(return_value=lockdown)
+        diagnostics = FakeDiagnostics([], read_error=PermissionError('denied'))
+        factory = Mock(return_value=diagnostics)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / sidecar.DIRECTORY
+            result = await sidecar.capture(output, 'fixture', asyncio.Event(), connect=connect, factory=factory)
+            report, end = sidecar.verify_seal(output)
+        self.assertEqual((result, report['error_type'], end.next_seq), (1, 'PermissionError', 0))
+        self.assertNotIn('recovery', report['sampling'])
+        connect.assert_awaited_once()
+        factory.assert_called_once()
+        self.assertEqual((diagnostics.get_calls, diagnostics.exit_calls, lockdown.close_calls), (1, 1, 1))
+
+    async def test_stop_during_recovery_backoff_does_not_reopen(self):
+        lockdown = paired_usb()
+        connect = AsyncMock(return_value=lockdown)
+        closed = asyncio.Event()
+        stop = asyncio.Event()
+
+        class Diagnostics(FakeDiagnostics):
+            async def __aexit__(self, *args):
+                await super().__aexit__(*args)
+                closed.set()
+
+        diagnostics = Diagnostics([], read_error=TimeoutError())
+        factory = Mock(return_value=diagnostics)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / sidecar.DIRECTORY
+            task = asyncio.create_task(sidecar.capture(output, 'fixture', stop, connect=connect, factory=factory))
+            try:
+                await asyncio.wait_for(closed.wait(), 2)
+                stop.set()
+                self.assertEqual(await asyncio.wait_for(task, 1), 0)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            report, end = sidecar.verify_seal(output)
+        self.assertEqual((report['status'], end.next_seq, lockdown.close_calls), ('stopped', 0, 1))
+        factory.assert_called_once()
+        connect.assert_awaited_once()
 
     async def test_opt_in_child_stops_when_parent_closes_pipe(self):
         stop = asyncio.Event()

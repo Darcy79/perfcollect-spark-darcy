@@ -43,8 +43,10 @@ class TapSource:
 
 
 class ServiceSource:
-    def __init__(self,dvt,source,pid,interval_ms):
+    def __init__(self,dvt,source,pid,interval_ms,*,preserve_network_cadence=False):
         self.dvt=dvt;self.source=source;self.pid=pid;self.interval_ms=interval_ms;self.service=None
+        self.preserve_network_cadence=preserve_network_cadence
+        self.network_next_due=None
         self.closing=False;self.closed=False;self.first=True;self.read_busy=False;self.process_attrs=[]
         self.stop_signal=asyncio.Event();self.rpc_done=asyncio.Event();self.rpc_done.set()
         self.rpc_started=self.rpc_completed=self.responses_returned=self.rpc_cancelled=0
@@ -72,7 +74,10 @@ class ServiceSource:
             return 'plist',payload,observed
         if not self.first and not self.closing:
             self.read_phase='interval_wait'
-            try:await asyncio.wait_for(self.stop_signal.wait(),self.interval_ms/1000)
+            delay=self.interval_ms/1000
+            if self.network_next_due is not None:
+                delay=max(0,self.network_next_due-asyncio.get_running_loop().time())
+            try:await asyncio.wait_for(self.stop_signal.wait(),delay)
             except TimeoutError:pass
         self.first=False
         if self.closing:
@@ -84,6 +89,8 @@ class ServiceSource:
             # and the SDK public iterator discards warmup/empty responses.
             payload=await self.service.service.sample_attributes_for_pids_({},[self.pid])
             self.rpc_completed+=1;self.responses_returned+=1;self.read_phase='response_returned'
+            if self.preserve_network_cadence:
+                self.network_next_due=asyncio.get_running_loop().time()+self.interval_ms/1000
             return 'plist',payload
         except asyncio.CancelledError:
             self.rpc_cancelled+=1;self.read_phase='rpc_cancelled';raise
