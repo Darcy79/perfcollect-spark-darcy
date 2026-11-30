@@ -121,11 +121,11 @@ def _regular_reader(path, limit):
         yield stream
 
 
-def _read_reference(stream, ref, expected_file, expected_offset):
+def _read_reference(stream, ref, expected_file, expected_offset, *, file_limit):
     if (not isinstance(ref, dict) or ref.get('file') != expected_file or
             type(ref.get('offset')) is not int or ref['offset'] != expected_offset or
             type(ref.get('length')) is not int or not 0 < ref['length'] <= RECORD_LIMIT or
-            expected_offset + ref['length'] > FILE_LIMIT):
+            expected_offset + ref['length'] > file_limit):
         raise ValueError('Invalid temperature record reference')
     stream.seek(expected_offset)
     data = stream.read(ref['length'])
@@ -202,12 +202,12 @@ def read_committed_points(directory, cursor=Cursor(), *, max_points=64, through=
             if type(commit) is not dict or type(commit.get('point_seq')) is not int or commit['point_seq'] != cursor.next_seq:
                 raise ValueError('Temperature commit sequence discontinuity')
             point_ref = commit.get('point_ref')
-            point = _load(_read_reference(observed, point_ref, POINTS_FILE, cursor.point_offset))
+            point = _load(_read_reference(observed, point_ref, POINTS_FILE, cursor.point_offset, file_limit=POINTS_LIMIT))
             if (type(point) is not dict or point.get('format') != 'perfcollectios-temperature-observation-v1'
                     or type(point.get('point_seq')) is not int or point['point_seq'] != cursor.next_seq):
                 raise ValueError('Temperature observation sequence or format mismatch')
             raw_ref = point.get('raw_evidence_ref')
-            _read_reference(raw, raw_ref, NATIVE_FILE, cursor.native_offset)
+            _read_reference(raw, raw_ref, NATIVE_FILE, cursor.native_offset, file_limit=FILE_LIMIT)
             stamp = _point_stamp(point, cursor)
             cursor = Cursor(commits.tell(), cursor.point_offset + point_ref['length'],
                             cursor.native_offset + raw_ref['length'], cursor.next_seq + 1, stamp)

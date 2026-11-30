@@ -200,7 +200,7 @@ def read_committed_points(directory, cursor=Cursor(), *, through=None):
             if not line.endswith(b'\n'):
                 break
             ref = _load(line)
-            point = _load(_read_reference(points, ref, POINTS, cursor.point_offset))
+            point = _load(_read_reference(points, ref, POINTS, cursor.point_offset, file_limit=POINTS_LIMIT))
             stamp = _check_point(point, cursor)
             cursor = Cursor(commits.tell(), cursor.point_offset + ref['length'], cursor.next_seq + 1, stamp)
             _check_cursor(cursor)

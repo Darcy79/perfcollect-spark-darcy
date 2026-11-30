@@ -246,6 +246,64 @@ with (out/s.NATIVE_FILE).open('xb') as raw, (out/s.POINTS_FILE).open('xb') as pt
                             pass
                         await asyncio.wait_for(child.wait(), 10)
 
+    def test_two_second_committed_points_replay_and_seal_past_native_file_limit(self):
+        def append(stream, filename, data):
+            ref = {'file': filename, 'offset': stream.tell(), 'length': len(data),
+                   'sha256': hashlib.sha256(data).hexdigest()}
+            stream.write(data)
+            return ref
+
+        point_size = 8192
+        boundary_seq = sidecar.FILE_LIMIT // point_size
+        point_count = boundary_seq + 1
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (root / sidecar.POINTS_FILE).open('wb') as points, \
+                    (root / sidecar.NATIVE_FILE).open('wb') as native, \
+                    (root / sidecar.COMMITS_FILE).open('wb') as commits:
+                for seq in range(point_count):
+                    raw_ref = append(native, sidecar.NATIVE_FILE, b'{}\n')
+                    point = {'format': 'perfcollectios-temperature-observation-v1', 'point_seq': seq,
+                             'host_observed_perf_ns': seq + 1, 'host_observed_unix_ns': seq + 1,
+                             'raw_evidence_ref': raw_ref, 'availability': 'unsupported',
+                             'metrics': {}, 'reason': ''}
+                    point['reason'] = 'x' * (point_size - len(sidecar._json_line(point)))
+                    point_ref = append(points, sidecar.POINTS_FILE, sidecar._json_line(point))
+                    commits.write(sidecar._json_line({'point_seq': seq, 'point_ref': point_ref}))
+                limit = sidecar.Cursor(commits.tell(), points.tell(), native.tell(), point_count, point_count)
+
+            self.assertEqual(limit.point_offset, sidecar.FILE_LIMIT + point_size)
+            self.assertLess(limit.native_offset, sidecar.FILE_LIMIT)
+            cursor = sidecar.Cursor()
+            while cursor.next_seq < boundary_seq:
+                cursor, batch = sidecar.read_committed_points(root, cursor)
+                self.assertTrue(batch)
+            self.assertEqual(cursor.point_offset, sidecar.FILE_LIMIT)
+            resumed, batch = sidecar.read_committed_points(root, cursor, max_points=1)
+            self.assertEqual(resumed, limit)
+            self.assertEqual([point['point_seq'] for point in batch], [boundary_seq])
+
+            sidecar._publish_report(root, {
+                'format': 'perfcollectios-temperature-sidecar-v1', 'status': 'stopped', 'interval_s': 2,
+                'file_limit_bytes': sidecar.FILE_LIMIT, 'points_file_limit_bytes': sidecar.POINTS_LIMIT,
+                'point_limit': sidecar.FAST_MAX_POINTS, 'availability_counts': {'unsupported': point_count},
+            }, limit)
+            self.assertEqual(sidecar.verify_seal(root)[1], limit)
+
+            with (root / sidecar.POINTS_FILE).open('r+b') as points:
+                points.seek(cursor.point_offset)
+                points.write(b'[')
+            with self.assertRaisesRegex(ValueError, 'missing or has changed'):
+                sidecar.read_committed_points(root, cursor)
+
+    def test_reference_rejects_records_crossing_their_file_budget(self):
+        for filename, limit in ((sidecar.POINTS_FILE, sidecar.POINTS_LIMIT),
+                                (sidecar.NATIVE_FILE, sidecar.FILE_LIMIT)):
+            with self.subTest(filename=filename):
+                ref = {'file': filename, 'offset': limit - 1, 'length': 2}
+                with self.assertRaisesRegex(ValueError, 'Invalid temperature record reference'):
+                    sidecar._read_reference(None, ref, filename, limit - 1, file_limit=limit)
+
     def test_reader_rejects_invalid_sequence_clocks_and_nonfinite_values_even_with_valid_hashes(self):
         def write_point(root, fields):
             with (root / sidecar.NATIVE_FILE).open('ab') as raw:

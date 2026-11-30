@@ -14,6 +14,8 @@
 评估报告/需求梳理等）、打包脚本自身。
 """
 
+import hashlib
+import json
 import argparse
 import datetime
 from pathlib import Path
@@ -243,7 +245,11 @@ def main():
     ap = argparse.ArgumentParser(description="打包 PerfCollect-CN 分发 zip")
     ap.add_argument("--version", default=None, help="版本号（默认从 CHANGELOG 自动读取）")
     ap.add_argument("--out", default=None, help="输出目录（默认 项目根/share）")
+    ap.add_argument("--build", type=int, default=0, help="单调递增的发布编号")
+    ap.add_argument("--update-source", default="", help="HTTPS 地址或共享目录")
     args = ap.parse_args()
+    if args.build < 0:
+        ap.error("--build 不能为负数")
 
     mismatch = launcher_pin_mismatches()
     if mismatch:
@@ -261,6 +267,10 @@ def main():
     top = "perfcollect-cn-%s" % version
     out_path = os.path.join(out_dir, "%s-%s.zip" % (top, date))
 
+    if args.build:
+        out_path = out_path[:-4] + f"-b{args.build}.zip"
+        if os.path.exists(out_path):
+            raise SystemExit("发布编号已经打包，请使用新编号或新的输出目录")
     items = collect()
     os.makedirs(out_dir, exist_ok=True)
     if os.path.exists(out_path):
@@ -268,13 +278,25 @@ def main():
 
     vt = version_txt(version, len(items))
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        files = {}
         for full, rel in items:
-            z.write(full, "%s/%s" % (top, rel))
+            data = Path(full).read_bytes()
+            z.writestr(f'{top}/{rel}', data)
+            files[rel] = hashlib.sha256(data).hexdigest()
+        files['版本.txt'] = hashlib.sha256(vt.encode('utf8')).hexdigest()
+        receipt = dict(build=args.build, version=version, source=args.update_source, files=files)
+        z.writestr(f'{top}/perfcollect-release.json', json.dumps(receipt, ensure_ascii=False))
         z.writestr("%s/版本.txt" % top, vt.encode("utf-8"))
 
     with zipfile.ZipFile(out_path) as z:
         validate_desktop_launcher(z.read(f'{top}/PerfCollect.exe'))
 
+    if args.build:
+        manifest = dict(build=args.build, version=version, package=Path(out_path).name,
+                        sha256=hashlib.sha256(Path(out_path).read_bytes()).hexdigest())
+        pending = Path(out_dir) / f'latest-{args.build}.tmp'
+        pending.write_text(json.dumps(manifest), encoding='utf8')
+        pending.replace(Path(out_dir) / 'latest.json')
     size_mb = os.path.getsize(out_path) / 1024 / 1024
     print("已生成分发包：")
     print("  %s" % out_path)

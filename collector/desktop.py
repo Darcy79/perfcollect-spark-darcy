@@ -8,6 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
+import tempfile
+import desktop_update
 import sys
 import threading
 import time
@@ -27,6 +31,7 @@ class Desktop:
         self.closing = False
         self.can_close = False
         self.history_lock = threading.Lock()
+        self.update_lock = threading.Lock()
         self.capture_lock = threading.Lock()
         self.startup_error = None
         self.startup_failed = False
@@ -131,6 +136,54 @@ class Desktop:
                 logging.exception('History launch failed')
                 return {'ok': False, 'error': str(exc)}
 
+    def workstation_origin(self):
+        if self.closing or not self.capture or not self.capture.port:
+            return False
+        url = urlsplit(self.window.get_current_url() or '')
+        return (url.scheme, url.netloc, url.path) == ('http', f'127.0.0.1:{self.capture.port}', '/')
+
+    def update_available(self):
+        try:
+            return self.workstation_origin() and bool(desktop_update.check(ROOT))
+        except Exception:
+            logging.info('Update check unavailable', exc_info=True)
+            return False
+
+    def require_idle(self):
+        if not self.workstation_origin():
+            raise ValueError('工作台尚未就绪')
+        status = request(self.capture.port, '/api/status', timeout=2)
+        if status.get('running') or status.get('phase') != 'prepare':
+            raise ValueError('请回到连接设备页后更新')
+
+    def apply_update(self):
+        if not self.update_lock.acquire(blocking=False):
+            return {'ok': False, 'error': '正在更新'}
+        job = None
+        try:
+            self.require_idle()
+            offer = desktop_update.check(ROOT)
+            if not offer:
+                raise ValueError('当前没有可用更新')
+            job = Path(tempfile.mkdtemp(prefix='.perfcollect-update-', dir=ROOT))
+            desktop_update.stage(ROOT, job, offer)
+            for module in ('desktop_update.py', 'desktop_runtime.py'):
+                shutil.copyfile(ROOT / 'collector' / module, job / module)
+            self.require_idle()
+            subprocess.Popen([sys.executable, '-B', str(job / 'desktop_update.py'),
+                              str(ROOT), str(job), str(self.state)], cwd=self.state,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            job = None
+            self.on_closing()
+            return {'ok': True}
+        except Exception as exc:
+            logging.exception('Update failed')
+            return {'ok': False, 'error': str(exc)}
+        finally:
+            if job:
+                shutil.rmtree(job, ignore_errors=True)
+            self.update_lock.release()
+
     def on_closing(self):
         if self.can_close:
             return True
@@ -173,9 +226,15 @@ class Desktop:
 
 
 class WindowAPI:
-    """Only the history action is exposed to the embedded page."""
+    """Native actions available to the workbench."""
     def __init__(self, desktop):
         self._desktop = desktop
+
+    def check_update(self):
+        return self._desktop.update_available()
+
+    def apply_update(self):
+        return self._desktop.apply_update()
 
     def open_history(self, href):
         return self._desktop.open_history(href)

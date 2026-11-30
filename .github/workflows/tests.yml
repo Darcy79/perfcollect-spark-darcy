@@ -1,12 +1,6 @@
 name: Tests
 
-# v72：原 build.yml 是「打包 Windows exe + 发 Release」，已随 exe/安装包分发一起取消
-# （项目改为 zip 分发，见 tools/make_zip.py）。
-# 这里保留 CI 的价值：每次推送/PR 跑一遍语法检查 + 全部单元测试 + 状态文档一致性门禁，
-# 防止回归。**开发阶段不在 CI 里做打包**（用户 2026-09-18：还在开发优化阶段，例行流程
-# 不需要走到自动打包）；需要分发时本地按需执行 `python tools/make_zip.py`。
-# 手动触发：Actions → Tests → Run workflow
-
+# main 通过三端验证后，向已配置的分发渠道发布。
 on:
   push:
     branches: ["**"]
@@ -122,4 +116,89 @@ jobs:
           $env:PYTHONPATH = @("collector","platforms/ios/src","platforms/ios/tests") | ForEach-Object {(Resolve-Path $_).Path} | Join-String -Separator ';'
           python -B -c "from platform_paths import platform_root; from ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B -m unittest test_core test_workspace_apps test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests test_sysmon_compact test_coreprofile_graphics.NativeRecordFilterTests test_coreprofile_graphics.OwnedCaptureTests.test_manual_entry_calls_native_batch_and_preserves_logical_record_positions
+          python -B -m unittest test_core test_workspace_apps test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests test_sysmon_compact test_temperature_sidecar.TemperatureSidecarTests.test_two_second_committed_points_replay_and_seal_past_native_file_limit test_temperature_sidecar.TemperatureSidecarTests.test_reference_rejects_records_crossing_their_file_budget test_coreprofile_graphics.NativeRecordFilterTests test_coreprofile_graphics.OwnedCaptureTests.test_manual_entry_calls_native_batch_and_preserves_logical_record_positions
+
+  publish-internal:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PERFCOLLECT_UPDATE_SHARE != ''
+    needs: [test, harmony, ios]
+    runs-on: [self-hosted, Windows, perfcollect-release]
+    concurrency:
+      group: perfcollect-internal-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      FEED: ${{ vars.PERFCOLLECT_UPDATE_SHARE }}
+      CLIENT_SOURCE: ${{ vars.PERFCOLLECT_UPDATE_SOURCE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish verified package and switch manifest last
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -c core.autocrlf=false checkout-index --force --all
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $current = Join-Path $env:FEED 'latest.json'
+          if ((Test-Path -LiteralPath $current) -and
+              ([long](Get-Content -LiteralPath $current -Raw | ConvertFrom-Json).build -ge [long]$env:GITHUB_RUN_ID)) { exit 0 }
+          $source = if ($env:CLIENT_SOURCE) { $env:CLIENT_SOURCE } else { $env:FEED }
+          $output = Join-Path $env:RUNNER_TEMP "perfcollect-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python tools/make_zip.py --build $env:GITHUB_RUN_ID --update-source $source --out $output
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $manifest = Get-Content -LiteralPath (Join-Path $output 'latest.json') -Raw | ConvertFrom-Json
+          Copy-Item -LiteralPath (Join-Path $output $manifest.package) -Destination $env:FEED
+          $pending = Join-Path $env:FEED "latest-$env:GITHUB_RUN_ID.tmp"
+          Copy-Item -LiteralPath (Join-Path $output 'latest.json') -Destination $pending
+          [IO.File]::Move($pending, $current, $true)
+
+  publish-github:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, harmony, ios]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: perfcollect-public-release
+      cancel-in-progress: false
+    env:
+      RELEASE_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build update assets from the tested revision
+        shell: pwsh
+        run: |
+          git -c core.autocrlf=false checkout-index --force --all
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $source = "https://github.com/$env:RELEASE_REPO/releases/latest/download"
+          python tools/make_zip.py --build $env:GITHUB_RUN_ID --update-source $source --out "$env:RUNNER_TEMP/update"
+      - name: Publish complete release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:RELEASE_REPO
+          $visibility = gh repo view $repo --json visibility --jq .visibility
+          if ($LASTEXITCODE -or $visibility -ne 'PUBLIC') { throw 'Public release repository unavailable.' }
+          $list = gh release list --repo $repo --limit 100 --json tagName,isDraft,isLatest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $releases = $list | ConvertFrom-Json
+          $latest = $releases | Where-Object isLatest
+          if ($latest.tagName -match '^build-(\d+)$' -and [long]$Matches[1] -ge [long]$env:GITHUB_RUN_ID) { exit 0 }
+          $tag = "build-$env:GITHUB_RUN_ID"
+          $output = Join-Path $env:RUNNER_TEMP update
+          $manifest = Get-Content "$output/latest.json" -Raw | ConvertFrom-Json
+          if (-not ($releases | Where-Object { $_.tagName -eq $tag -and $_.isDraft })) {
+            gh release create $tag --repo $repo --target $env:GITHUB_SHA --draft --title "PerfCollect $($manifest.version) · $tag" --notes "下载 ZIP，解压后运行 PerfCollect.exe。"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release upload $tag "$output/latest.json" "$output/$($manifest.package)" --repo $repo --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $tag --repo $repo --draft=false --latest

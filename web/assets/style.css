@@ -1011,3 +1011,22 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 }
 
 #tb-app-status:empty { display: none; }
+
+/* Shared desktop update action under the brand. */
+#workspace-update {
+  grid-column: 1 / -1;
+  justify-self: start;
+  padding: 2px 12px 3px;
+  border: 1px solid #ff939c;
+  border-bottom-color: #d51b35;
+  border-radius: 5px;
+  background: linear-gradient(180deg, #ff4358, #e51e3c);
+  box-shadow: inset 0 1px 0 #ffffff35, 0 2px 0 #8f152a;
+  color: #ffffff;
+  font: 650 13px/16px "Segoe UI", sans-serif;
+  cursor: pointer;
+}
+#workspace-update:hover { background: linear-gradient(180deg, #ff5367, #f22946); }
+#workspace-update:active { transform: translateY(1px); }
+#workspace-update:focus-visible { outline: 2px solid #ffffff; outline-offset: 3px; }
+#workspace-update[hidden], body:not([data-workspace-phase="prepare"]) #workspace-update { display: none; }

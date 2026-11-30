@@ -445,3 +445,13 @@ python collector/main.py --web --output docs-local/harmony-replay
 打开工作台中的历史报告，选择 HarmonyOS 筛选。回放报告明确标记离线回放，不能视为新真机证据。
 
 实验采集可用 `--harmony-source <Harmony源码目录> --device <HDC连接标识> --package <包名> --hdc <hdc程序路径> --duration 30 --output <输出根目录>` 替换回放参数。需要单独的 Harmony 后端源码与 HDC；不存在时不影响 Android。Ctrl+C 请求停止，但同步 HDC 命令可能等待超时；此入口不承诺立即取消或远端资源清理。当前平台接收器遇到源时钟回退或目标改变会拒绝当前批次，应结束后新开会话。
+
+## 内部客户端更新
+
+首次安装需分发含更新功能的 ZIP。启动解压后的工作台，有新版本时点左上角 **New**，更新完成后自动重启。请在本机可写目录解压使用。
+
+**GitHub Releases 分发。** 推送到 main 并通过三端测试后，发布任务使用 GitHub 自动提供的令牌，把 ZIP 和 latest.json 上传到本仓库的同一份草稿 Release，再设为最新发布。首次下载请打开 [PerfCollect 最新发布](https://github.com/Darcy79/perfcollect-spark-darcy/releases/latest)，选择附件中的 perfcollect-cn ZIP。此后启动客户端即可检查更新。
+
+**内网分发。** 为内部共享目录授予同事读取权限、发布账号写入权限。GitHub Actions 仓库变量 `PERFCOLLECT_UPDATE_SHARE` 填写该目录的 UNC 路径，并配置带 `perfcollect-release` 标签、安装 Python 和 PowerShell 7 的 Windows 自托管 runner。若同一目录通过内网 HTTPS 提供下载，可将 `PERFCOLLECT_UPDATE_SOURCE` 仓库变量设为其 HTTPS 目录地址。main 推送通过三端测试后，发布任务先上传 ZIP，再切换 latest.json。
+
+手工打包也可使用 `python tools/make_zip.py --build 1 --update-source "<同事可读的完整共享路径或 HTTPS 目录>" --out "<本地输出目录>"`。发布编号递增，每次发布先复制 ZIP 再替换 latest.json。更新源的写入权限等同于发布新版程序的权限。
