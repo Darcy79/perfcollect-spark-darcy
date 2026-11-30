@@ -1606,6 +1606,20 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(JSON.stringify(network.grid), JSON.stringify(window.PerfCharts.metricOption({series:[]}).grid), '网络双轴与单轴图共用绘图区');
   eq(network.series.map(s=>s.yAxisIndex).join(','),'1,0','按方向绑定左右轴，不依赖图例顺序');
 }
+// The capture timeline uses elapsed time independently of platform cadence.
+{
+  const android = [0, 895999, 896000, 1196000].map(t_ms => ({t_ms}));
+  eq(window.PerfCharts.recentLivePoints(android,'t_ms','ms')[0].t_ms,896000,'Android 实时窗口左边界包含等时采样');
+  for (const [platform,unit,scale] of [['ios','ns',1e9],['harmonyos','ms',1000]]) {
+    const origin=27*3600*scale;
+    const points=[0,895,896,1196].map(t=>({time:origin+t*scale}));
+    const status={platform,platform_series:points,platform_origin:origin,platform_time_unit:unit};
+    const model=window.PerfReportModel.fromLive(status);
+    eq(model.points.length,2,platform+' 停止和采集中使用同一最近窗口');
+    eq(model.points[0].time-model.origin,896*scale,platform+' 窗口裁剪仍沿用会话时间原点');
+    eq(points.length,4,platform+' 实时裁剪保留原数据');
+  }
+}
 Promise.all(actionChecks).then(() => {
   if (failures.length) {
     console.error(`[x] 断言失败 ${failures.length} 条（通过 ${passed}）：`);

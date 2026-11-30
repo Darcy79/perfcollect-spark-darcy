@@ -43,6 +43,11 @@ import math
 import re
 import threading
 
+if __package__ == "collector.metrics":
+    from ..sf_layers import parse_layer_name
+else:
+    from sf_layers import parse_layer_name
+
 # 层不存在时，两次 --list 重试的最小间隔（秒）
 DEFAULT_RETRY_INTERVAL = 5.0
 # Jank 阈值 = 刷新周期的倍数（2×，PerfDog 口径）
@@ -132,6 +137,10 @@ class FpsCollector:
         self.adb = adb
         self.package = package
         self.process_pattern = process_pattern
+        self._is_wechat_minigame = (
+            package == "com.tencent.mm"
+            and re.fullmatch(r"appbrand[0-9]*", process_pattern or "") is not None
+        )
         self.retry_interval = retry_interval
         self.layer = None
         self.refresh_ns = DEFAULT_REFRESH_NS
@@ -168,11 +177,13 @@ class FpsCollector:
         """旧签名兼容：只返回层名（可能 None）。错误码区分见 resolve_layer_ex()。"""
         return self.resolve_layer_ex()[0]
 
-    def _layer_component(self, raw):
-        if raw.startswith("SurfaceView["):
-            component = raw[len("SurfaceView["):].partition("]")[0]
+    def _layer_component(self, layer):
+        if not layer:
+            return None
+        if layer.is_surfaceview:
+            component = layer.bare[len("SurfaceView["):].partition("]")[0]
         else:
-            match = re.match(r"^(?:[A-Fa-f0-9]+\s+)?([^\s#]+)", raw)
+            match = re.match(r"^([^\s#]+)", layer.bare)
             component = match[1] if match else ""
         owner, slash, activity = component.partition("/")
         package, _, process = owner.partition(":")
@@ -228,28 +239,11 @@ class FpsCollector:
 
         blast, normal, window = {}, {}, {}
         for line in out.splitlines():
-            raw = line.strip()
-            if not raw:
-                continue
-            component = self._layer_component(raw)
-            if not component:
-                continue
-            if raw.startswith("SurfaceView["):
-                if "(BLAST)" in raw:
-                    blast[raw] = component
-                else:
-                    normal[raw] = component
-                continue
-            # 窗口层兜底：跳过容器/装饰层/输入层，只留应用窗口层
-            skip_prefix = ("ActivityRecord{", "Input ", "Dim layer", "Wallpaper",
-                           "Background for ", "Bounds for ", "Ime", "StatusBar",
-                           "NavigationBar", "Gesture", "Display Overlays", "RoundCorner")
-            # OPPO 特有输入事件层（hex id 前缀，如 "6f89759 ActivityRecordInputSink ..."），
-            # 无帧统计，绝不能作为窗口层兜底（2026-08-27 层与稀疏缓冲适配）
-            skip_kw = ("ActivityRecordInputSink",)
-            if any(raw.startswith(p) for p in skip_prefix) or any(k in raw for k in skip_kw):
-                continue
-            window[raw] = component
+            layer = parse_layer_name(line)
+            component = self._layer_component(layer)
+            if component:
+                bucket = (blast if layer.is_blast else normal) if layer.is_surfaceview else window
+                bucket[layer.query] = component
         surfaces = blast | normal
         if self.layer in surfaces:
             return self.layer, None
@@ -299,7 +293,8 @@ class FpsCollector:
             else:
                 self._raw_layer = layer
         self.layer = layer
-        self.layer_is_surfaceview = bool(layer and layer.startswith("SurfaceView["))
+        parsed = parse_layer_name(layer)
+        self.layer_is_surfaceview = bool(parsed and parsed.is_surfaceview)
         if self.layer_is_surfaceview:
             self._ever_surfaceview = True   # 记住：这是 SurfaceView 应用
         return layer
@@ -423,8 +418,8 @@ class FpsCollector:
                     result["jank_count"] = min(max(janky - ljanky, 0), df)
                     result["jank_total"] = df
                     result["jank_rate"] = round(result["jank_count"] / df, 4)
-                elif df == 0:
-                    result["fps"] = 0.0   # 静止：无新帧
+                elif df == 0 and total > 0:
+                    result["fps"] = 0.0   # 已有累计帧，本窗无新帧才是静止。
         self._gfx_last = (ts, total, janky)
         return result
 
@@ -558,7 +553,8 @@ class FpsCollector:
             if not self.layer or self.mode == "gfx":
                 self.adb.close_fps_probe()
         self._apply_process_reset()
-        if self.layer and self.target_resolver is not None and not self._layer_component(self.layer):
+        if (self.layer and self.target_resolver is not None
+                and not self._layer_component(parse_layer_name(self.layer))):
             self._set_layer(None)
             self._next_resolve = 0.0
         # gfx 通道（普通 View 应用）优先走增量
@@ -577,7 +573,7 @@ class FpsCollector:
                 if err == "ambiguous_layer":
                     return {"layer": None, "total_frames": None, "fps": None,
                             "jank_rate": None, "error": err, "hint": "多个渲染层，无法确认采集目标"}
-                if self._ever_surfaceview:
+                if self._is_wechat_minigame or self._ever_surfaceview:
                     return {"layer": None, "total_frames": None, "fps": None,
                             "jank_rate": None, "error": err,
                             "hint": hint or "渲染层暂失,重匹配中"}
@@ -622,7 +618,8 @@ class FpsCollector:
                 except Exception:
                     n = 0
                     queried_layer = None
-            if n <= 1 and self._last_probe_err != "ambiguous_layer" and self._gfx_read() is not None:
+            if (n <= 1 and not self._is_wechat_minigame and self._last_probe_err != "ambiguous_layer"
+                    and self._gfx_read() is not None):
                 return self._switch_to_gfx(ts)
 
         if self._last_probe_err == "ambiguous_layer":
@@ -694,7 +691,8 @@ class FpsCollector:
             else:
                 result["fps"] = 0.0   # 缓冲内仅孤立帧，无可测渲染节奏
         else:
-            result["fps"] = 0.0
+            if n >= 2 or not self._is_wechat_minigame:
+                result["fps"] = 0.0
             if n >= 2 and cur_max is not None and self._last_max_ts is not None \
                     and cur_max <= self._last_max_ts:
                 result["stale"] = True

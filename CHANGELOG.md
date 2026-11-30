@@ -12,13 +12,17 @@
 
 | 项 | 值 |
 |---|---|
-| 前端资源版本 | **v228**（`web/index.html` 3 处、`web/report.html` 5 处 `?v=`） |
-| 测试 | Python **915** 条 + JS **626** 断言 |
+| 前端资源版本 | **v230**（`web/index.html` 3 处、`web/report.html` 5 处 `?v=`） |
+| 测试 | Python **915** 条 + JS **633** 断言 |
 | 分发方式 | **zip**（`make_zip.bat` / `tools/make_zip.py` → `share/perfcollect-cn-<版本>-<日期>.zip`）——**不制作安装程序** |
 | 采集环境 | Windows + adb 真机（多款设备；详见 `devices.md`） |
 | 工具链 | `uv`（Python）+ `bun`（JS 测试）+ `adb` |
 
 ---
+
+Android 微信小游戏支持从带 RequestedLayerState 包装和十六进制前缀的 SurfaceFlinger 清单中识别游戏画面层。
+
+三端采集页曲线与 Label 按同一最近时间窗展示，最长 5 分钟；历史看板保留完整分段。
 
 iOS 微信主进程网络计数在 Sysmon 单轮漏列时可等待同一进程实例复核，沿用原采样时间差分。
 

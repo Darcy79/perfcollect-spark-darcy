@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=228">
+<link rel="stylesheet" href="/assets/style.css?v=230">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -138,13 +138,13 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=228" src="/assets/app.js?v=228"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=230" src="/assets/app.js?v=230"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
   async function check() {
     const api = window.pywebview?.api;
-    if (!api?.check_update) return;
+    if (!api?.check_update) { button.hidden = true; return; }
     try { button.hidden = !(await api.check_update()); }
     catch { button.hidden = true; }
   }
@@ -161,8 +161,10 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     } catch (err) {
       window.PerfDesktopToast?.(err.message, true);
       controls.inert = false;
-      button.disabled = false;
+      button.hidden = true;
+      await check();
       button.textContent = 'New';
+      button.disabled = false;
     }
   });
 })();
@@ -178,7 +180,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   var pollPending = false;
   // SSE already batches every 500ms; draw the batch without a second delay.
   var liveBuffer = window.PerfCharts.createLiveBuffer(function (batch) {
-    rows = batch;
+    rows = window.PerfCharts.recentLivePoints(batch, 't_ms', 'ms');
     render();
   }, { limit: 600, delay: 0 });
   var currentPlatform = "android";

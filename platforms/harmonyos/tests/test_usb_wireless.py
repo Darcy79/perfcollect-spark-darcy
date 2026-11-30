@@ -18,6 +18,8 @@ OLD = '192.0.2.24:65512'
 LIST = ('list', 'targets', '-v')
 BM = ('-t', USB, 'shell', 'bm get -u')
 IP_QUERY = ('-t', USB, 'shell', 'ip -o -4 addr show up scope global')
+IFCONFIG = ('-t', USB, 'shell', 'ifconfig')
+IP_MISSING = '/bin/sh: ip: inaccessible or not found'
 MODE = ('-t', USB, 'tmode', 'port', '65512')
 CONNECT = ('tconn', TARGET)
 TCP_BM = ('-t', TARGET, 'shell', 'bm get -u')
@@ -72,6 +74,48 @@ class UsbWirelessTests(unittest.TestCase):
         ], port=61234)
         self.assertEqual(('ready', 'usb_tmode_tconn', target, True), tuple(result[key] for key in (
             'status', 'source', 'connect_key', 'mode_switch_attempted')))
+
+    def test_missing_ip_uses_one_ifconfig_read_for_up_wlan_in_both_formats(self):
+        rows = (USB_ROWS + f'{TARGET} TCP Connected\n')
+        other_interfaces = ('lo        Link encap:Local Loopback\n'
+                            '          inet addr:127.0.0.1\n          UP LOOPBACK RUNNING\n'
+                            'rmnet0    Link encap:UNSPEC\n'
+                            '          inet addr:192.0.2.100\n          UP RUNNING\n'
+                            'wlan1: flags=4098<BROADCAST,MULTICAST> mtu 1500\n'
+                            '          inet 192.0.2.101 netmask 255.255.255.0\n')
+        for wlan in (
+                f'wlan0     Link encap:Ethernet\n          inet addr:{IP}  Bcast:192.0.2.255  Mask:255.255.255.0\n'
+                '          UP BROADCAST RUNNING MULTICAST  MTU:1500\n',
+                f'wlan0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n'
+                f'          inet {IP} netmask 255.255.255.0 broadcast 192.0.2.255\n'):
+            with self.subTest(wlan=wlan):
+                result = self.run_operation([(LIST, rows), (BM, RAW_ID), (IP_QUERY, IP_MISSING),
+                                             (IFCONFIG, other_interfaces + wlan), (TCP_BM, RAW_ID)])
+                self.assertEqual(('ready', 'existing_tcp', TARGET, False), tuple(result[key] for key in (
+                    'status', 'source', 'connect_key', 'mode_switch_attempted')))
+
+    def test_ifconfig_ambiguity_or_unusable_receipt_never_switches(self):
+        wlan = f'wlan0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n          inet {IP}\n'
+        for text in (wlan + '          inet 192.0.2.26\n',
+                     wlan + wlan.replace('wlan0', 'wlan1').replace(IP, '192.0.2.26'),
+                     wlan.replace('UP,', ''),
+                     CommandResult(('fake',), 0, wlan, '', output_limited=True)):
+            with self.subTest(text=text):
+                result = self.run_operation([(LIST, USB_ROWS), (BM, RAW_ID), (IP_QUERY, IP_MISSING), (IFCONFIG, text)])
+                self.assertEqual(('manual_required', 'wlan_ipv4_ifconfig', None, False), tuple(result[key] for key in (
+                    'status', 'stage', 'connect_key', 'mode_switch_attempted')))
+
+    def test_ip_not_found_in_stderr_requires_complete_receipt(self):
+        stderr = CommandResult(('fake',), 127, '', 'sh: 1: ip: not found')
+        result = self.run_operation([(LIST, USB_ROWS), (BM, RAW_ID), (IP_QUERY, stderr), (IFCONFIG, '')])
+        self.assertEqual('wlan_ipv4_ifconfig', result['stage'])
+        partial = CommandResult(('fake',), 127, '', IP_MISSING, output_complete=False)
+        result = self.run_operation([(LIST, USB_ROWS), (BM, RAW_ID), (IP_QUERY, partial)])
+        self.assertEqual('wlan_ipv4', result['stage'])
+        with patch('perfcollectharmony.wireless.time') as clock:
+            clock.monotonic.side_effect = [100] * 7 + [120]
+            result = self.run_operation([(LIST, USB_ROWS), (BM, RAW_ID), (IP_QUERY, IP_MISSING)])
+        self.assertEqual(('preparation_timeout', 'wlan_ipv4_ifconfig'), (result['reason'], result['stage']))
 
     def test_invalid_usb_identity_or_unreadable_wlan_does_not_switch(self):
         failed = CommandResult(('fake',), 0, 'partial', 'Permission denied')

@@ -2574,6 +2574,21 @@
   }
 
   // Receive every point immediately; schedule chart work independently.
+  // Each platform keeps its own point cap; live plots and Labels share this time limit.
+  function recentLivePoints(points, timeKey, unit) {
+    var unitsPerSecond = {s:1, ms:1000, us:1e6, ns:1e9}[unit];
+    if (!points.length || !unitsPerSecond) return points;
+    var cutoff = points[points.length - 1][timeKey] - 300 * unitsPerSecond;
+    if (points[0][timeKey] >= cutoff) return points;
+    var low = 0, high = points.length - 1;
+    while (low < high) {
+      var mid = Math.floor((low + high) / 2);
+      if (points[mid][timeKey] < cutoff) low = mid + 1;
+      else high = mid;
+    }
+    return points.slice(low);
+  }
+
   function createLiveBuffer(onRender, options) {
     options = options || {};
     var limit = options.limit || 600;
@@ -2661,6 +2676,7 @@
     clearChartRange: clearChartRange,
     createMetricCard:createMetricCard,
     sampleCpuSeries: sampleCpuSeries,
+    recentLivePoints: recentLivePoints,
     createLiveBuffer: createLiveBuffer,
     makeChart: makeChart,
     metricOption: metricOption,
@@ -3562,7 +3578,7 @@
     return Object.assign(fromSamples(samples,rows[0]),{end:end,networkObservations:network});
   }
   function fromLive(status) {
-    return {descriptors:status.platform_latest||{},points:status.platform_series||[],
+    return {descriptors:status.platform_latest||{},points:window.PerfCharts.recentLivePoints(status.platform_series||[],'time',status.platform_time_unit),
       origin:status.platform_origin||0,unit:status.platform_time_unit,changed:status.platform_changed_metrics||[]};
   }
   window.PerfReportModel={fromSamples:fromSamples,fromRows:fromRows,fromLive:fromLive,eventSamples:eventSamples,waitingForGameFrame:waitingForGameFrame};

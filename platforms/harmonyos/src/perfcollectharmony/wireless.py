@@ -14,6 +14,10 @@ from .hdc import HdcError
 
 USB_WIRELESS_PORT = 65512
 _WLAN_IPV4_COMMAND = 'ip -o -4 addr show up scope global'
+_IP_NOT_AVAILABLE = re.compile(r'(?:(?:[^\s:]+/)?(?:sh|bash):\s*(?:[0-9]+:\s*)?)?'
+                               r'ip:\s*(?:inaccessible or not found|not found|command not found)')
+_IFCONFIG_HEADER = re.compile(r'^([A-Za-z0-9_.@-]+):?\s+(.*)$')
+_IFCONFIG_INET = re.compile(r'^\s+inet\s+(?:addr:\s*)?(\S+)(?=\s|$)')
 _MODE_ACK = re.compile(r'Set device run mode successful\.?')
 _CONNECT_ACK = re.compile(r'(?:Connect OK\.?|\[Info\]Target is connected, repeat (?:operation|opration)\.?)')
 _IDENTITY = re.compile(r'[0-9a-f]{64}')
@@ -34,6 +38,11 @@ def _bm_identity(response):
     return None
 
 
+def _usable_ipv4(address):
+    return not (address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast
+                or address.is_reserved)
+
+
 def _wlan_ipv4(response):
     if not response.ok:
         return None
@@ -51,9 +60,48 @@ def _wlan_ipv4(response):
             address = ipaddress.IPv4Interface(match[1]).ip
         except ValueError:
             return None
-        if not (address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast
-                or address.is_reserved):
+        if _usable_ipv4(address):
             addresses.add(str(address))
+    return next(iter(addresses)) if len(addresses) == 1 else None
+
+
+def _ip_not_available(response):
+    return (not response.timed_out and not response.output_limited and response.output_complete
+            and any(_IP_NOT_AVAILABLE.fullmatch(line.strip())
+                    for line in response.combined_output.splitlines()))
+
+
+def _ifconfig_wlan_ipv4(response):
+    if not response.ok:
+        return None
+    blocks = []
+    lines = []
+    for line in response.stdout.splitlines():
+        if line and not line[0].isspace():
+            lines = []
+            match = _IFCONFIG_HEADER.fullmatch(line)
+            if match and re.fullmatch(r'wlan[0-9]+', match[1]):
+                blocks.append((match[2], lines))
+        else:
+            lines.append(line)
+
+    addresses = set()
+    for header, body in blocks:
+        flags = re.match(r'flags=[0-9]+<([^>]+)>', header)
+        up = (any(flag.strip() == 'UP' for flag in flags[1].split(',')) if flags else
+              any(re.match(r'^\s+UP(?:\s|$)', line) for line in body))
+        if not up:
+            continue
+        for line in body:
+            match = _IFCONFIG_INET.match(line)
+            if match is None:
+                continue
+            try:
+                address = ipaddress.IPv4Address(match[1])
+            except ValueError:
+                return None
+            if _usable_ipv4(address):
+                addresses.add(str(address))
     return next(iter(addresses)) if len(addresses) == 1 else None
 
 
@@ -145,7 +193,11 @@ def prepare_usb_wireless(client, serial, expected_identity, *, port=USB_WIRELESS
             return finish('usb_identity_unavailable' if identity is None else 'usb_identity_mismatch')
 
         stage = 'wlan_ipv4'
-        host = _wlan_ipv4(call(client.shell, serial, _WLAN_IPV4_COMMAND, limit=2))
+        receipt = call(client.shell, serial, _WLAN_IPV4_COMMAND, limit=2)
+        host = _wlan_ipv4(receipt)
+        if host is None and _ip_not_available(receipt):
+            stage = 'wlan_ipv4_ifconfig'
+            host = _ifconfig_wlan_ipv4(call(client.shell, serial, 'ifconfig', limit=2))
         if host is None:
             return finish('wlan_ipv4_unavailable_or_ambiguous')
         endpoint = TcpEndpoint(host, port)

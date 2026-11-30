@@ -15,6 +15,11 @@
 
 import re
 
+if __package__ == "collector":
+    from .sf_layers import parse_layer_name
+else:
+    from sf_layers import parse_layer_name
+
 # "com.tencent.mm:appbrand1" → appbrand1
 _APPBRAND_RE = re.compile(r":(appbrand\d+)\b")
 _APPBRAND_IDX_RE = re.compile(r"(\d+)$")
@@ -88,8 +93,8 @@ def _pick_wechat_layer(list_output, package):
     """Only claim layer evidence for one unambiguous WeChat renderer."""
     layers = {}
     for raw in (list_output or "").splitlines():
-        raw = raw.strip()
-        match = _WECHAT_SURFACE.fullmatch(raw)
+        layer = parse_layer_name(raw)
+        match = _WECHAT_SURFACE.fullmatch(layer.bare) if layer else None
         if not match:
             continue
         owner, activity = match[1], match[2]
@@ -108,7 +113,7 @@ def _pick_wechat_layer(list_output, package):
         index = int(ui[1])
         if sep and wechat_appbrand_index(owner, package) != index:
             return None, None
-        layers[raw] = (activity, index, bool(match[3] or match[4]))
+        layers[layer.query] = (activity, index, layer.is_blast)
 
     if not layers or len({(activity, index) for activity, index, _ in layers.values()}) != 1:
         return None, None
@@ -133,12 +138,12 @@ def pick_game_layer(list_output, *, wechat_package=None):
         return _pick_wechat_layer(list_output, wechat_package)
     cands = []
     for line in (list_output or "").splitlines():
-        s = line.strip()
-        if not s or "SurfaceView[" not in s:
+        layer = parse_layer_name(line)
+        if not layer or not layer.is_surfaceview:
             continue
-        if any(k in s for k in _LAYER_SKIP_KEYWORDS):
+        if any(k in layer.bare for k in _LAYER_SKIP_KEYWORDS):
             continue
-        cands.append(s)
+        cands.append(layer.query)
 
     def rank(name):
         idx = layer_appbrand_index(name)
