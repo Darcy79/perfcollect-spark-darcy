@@ -38,7 +38,8 @@ class IOSWarmupLease:
 
     def status(self):
         with self._lock:
-            remaining = max(0, self._expires - time.monotonic()) if self._expires is not None else None
+            # 租约刚建立时 now+租约的浮点减法可能多出 1e-14 量级，按毫秒取整避免"超出上限"
+            remaining = round(max(0.0, self._expires - time.monotonic()), 3) if self._expires is not None else None
             return {'status': self._state, 'serial': self.serial, 'connection_type': self.connection_type,
                     'expires_in_s': remaining if self._state == 'ready' else None,
                     'reason': self._reason, 'stage': self._stage}
