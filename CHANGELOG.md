@@ -12,13 +12,17 @@
 
 | 项 | 值 |
 |---|---|
-| 前端资源版本 | **v236**（`web/index.html` 3 处、`web/report.html` 5 处 `?v=`） |
-| 测试 | Python **917** 条 + JS **634** 断言 |
+| 前端资源版本 | **v240**（`web/index.html` 3 处、`web/report.html` 5 处 `?v=`） |
+| 测试 | Python **918** 条 + JS **634** 断言 |
 | 分发方式 | **zip**（`make_zip.bat` / `tools/make_zip.py` → `share/perfcollect-cn-<版本>-<日期>.zip`）——**不制作安装程序** |
 | 采集环境 | Windows + adb 真机（多款设备；详见 `devices.md`） |
 | 工具链 | `uv`（Python）+ `bun`（JS 测试）+ `adb` |
 
 ---
+
+Android 运存探针构建后生成源码与 DEX 的 SHA-256 和产物字节数，CI 与打包前校验。
+
+桌面独立历史服务已接入报告删除接口。三端历史列表支持删除已结束的本地报告及其附属文件，确认框和遮罩同步进退场，取消、Esc 和确认删除共用退场动效，弹窗确认删除范围，成功后显示提示。
 
 Android 设备信息优先采用固件声明的运存，缺失时按需读取 Android 14+ 系统标称值或小米系统框架报告值。小米 10（HyperOS、Android 13）无线准备入口实测返回 8 GB。
 

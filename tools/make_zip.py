@@ -120,6 +120,22 @@ def _digest(path, text=False):
     return sha256(data).hexdigest()
 
 
+def verify_advertised_ram_probe(directory):
+    directory = Path(directory)
+    source = directory / "PerfCollectAdvertisedRam.java"
+    dex = directory / "advertised_ram.dex"
+    try:
+        manifest = json.loads((directory / "build-manifest.json").read_text(encoding="utf-8"))
+        verified = (manifest["source"] == source.name
+                    and manifest["source_sha256"] == _digest(source, text=True)
+                    and manifest["artifacts"][dex.name] == {
+                        "sha256": _digest(dex), "bytes": dex.stat().st_size})
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Android 运存探针缺少有效构建清单或文件") from exc
+    if not verified:
+        raise ValueError("Android 运存探针源码或 DEX 与构建清单不符，请运行 build_advertised_ram.py 重建并审核清单")
+
+
 def launcher_pin_mismatches():
     """返回与 artifact-pins.json 不一致的构建输入；空列表表示一致。"""
     import json
@@ -251,6 +267,10 @@ def main():
     if args.build < 0:
         ap.error("--build 不能为负数")
 
+    try:
+        verify_advertised_ram_probe(Path(ROOT, "platforms/android/probes"))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     mismatch = launcher_pin_mismatches()
     if mismatch:
         raise SystemExit("启动器与 artifact-pins.json 不一致：" + "、".join(mismatch) +

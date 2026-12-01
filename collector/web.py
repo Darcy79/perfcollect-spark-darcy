@@ -808,6 +808,11 @@ class WebServer:
                         {"ok": ok, "error": None if ok else err,
                          "message": "已开始采集" if ok else None},
                         ensure_ascii=False))
+                elif parsed.path == "/api/delete-report":
+                    name = (qs.get("name") or [""])[0]
+                    with server._rename_lock:
+                        status, result = self._delete_run(name)
+                    self._send(status, json.dumps(result, ensure_ascii=False))
                 elif parsed.path == "/api/rename":
                     name = (qs.get("name") or [""])[0]
                     newname = (qs.get("newname") or [""])[0]
@@ -955,6 +960,58 @@ class WebServer:
                     return ok, msg
                 except Exception as e:
                     return False, f"切换失败: {e}"
+
+            def _delete_run(self, name):
+                code, resolved = self._report_path(name)
+                if code != 200:
+                    return code, {"ok": False, "error": "报告路径无效或记录已不存在"}
+                root = Path(server.output_dir).resolve()
+                report = root / name
+                if (report != Path(resolved) or report.suffix != ".jsonl"
+                        or not report.is_file() or _is_report_sidecar(name)):
+                    return 400, {"ok": False, "error": "请选择历史报告"}
+                relative = report.relative_to(root).as_posix()
+                stamp = report_run_id(relative)
+                with server._lock:
+                    state = server.status.copy()
+                if ((state.get("running") or state.get("phase") == "saving")
+                        and state.get("report_name", "") == relative
+                        or stamp and is_run_active(root, stamp, report_partition(relative))):
+                    return 409, {"ok": False, "error": "报告正在采集或保存"}
+                folder = report.parent
+                dedicated = (stamp and report.stem == "perfcollect_" + stamp
+                             and (folder.name == stamp or folder.name.endswith("_" + stamp))
+                             and (folder.parent == root or folder.parent.parent == root
+                                  and folder.parent.name in ("android", "ios", "harmonyos")))
+                try:
+                    unique_session = dedicated and all(
+                        p == report or _is_report_sidecar(p.name) for p in folder.glob("*.jsonl"))
+                    artifacts = [report.with_suffix(s) for s in _REPORT_ARTIFACT_SUFFIXES
+                                 if s != ".jsonl"]
+                    artifacts.append(report.with_suffix(".samples.jsonl.gz"))
+                    owned_dirs = []
+                    if unique_session:
+                        owned_dirs = [
+                            p for p in folder.iterdir()
+                            if p.name in (DETAILS_DIRECTORY, "ios-continuous", "ios-fps-native", "owned-raw")
+                            or re.fullmatch(r"preparation-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", p.name)
+                        ]
+                    else:
+                        artifacts.extend(folder / DETAILS_DIRECTORY / (report.stem + s)
+                                         for s in DETAIL_SUFFIXES)
+                    if any(p.resolve() != p for p in artifacts + owned_dirs):
+                        return 400, {"ok": False, "error": "报告附属文件路径无效"}
+                    # 主文件最后删除，附属文件被占用时记录仍可重新操作。
+                    for directory in owned_dirs:
+                        shutil.rmtree(directory)
+                    for artifact in artifacts:
+                        artifact.unlink(missing_ok=True)
+                    report.unlink()
+                    if unique_session and not any(folder.iterdir()):
+                        folder.rmdir()
+                except OSError:
+                    return 409, {"ok": False, "error": "删除失败，请检查文件占用及目录权限"}
+                return 200, {"ok": True}
 
             def _rename_run(self, name, newname):
                 """有效时间戳报告移动目录；无时间戳的旧报告保留旁车改名。"""

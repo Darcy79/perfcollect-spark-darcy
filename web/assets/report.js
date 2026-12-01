@@ -49,8 +49,14 @@
     while (box.children.length > 3) box.removeChild(box.firstChild);   // 最多同屏 3 条
   }
 
+  var deletingReport = false;
+  var runsRequest = 0;
+
   function loadRuns() {
+    if (deletingReport) return Promise.resolve();
+    var request = ++runsRequest;
     return fetch('/api/runs').then(function (r) { return r.json(); }).then(function (runs) {
+      if (request !== runsRequest || deletingReport) return;
       var next = runs || [];
       // 变化检测（v36）：按 name+points+size+mtime+remark 组签名，无变化直接跳过
       // 重建——保留滚动位置与选中态，历史列表真正"无感刷新"
@@ -160,9 +166,107 @@
       metaRow.className = 'run-meta';
       metaRow.textContent = (platformLabels[run.platform] || '旧报告 · 平台信息未记录') + ' · ' + run.mtime + ' · ' + run.points + ' 点 · ' + run.size_kb + ' KB';
       el.appendChild(metaRow);
+      el.dataset.name = run.name;
+      if (!run.is_recording) {
+        var trash = document.createElement('button');
+        trash.type = 'button';
+        trash.className = 'run-trash';
+        trash.title = '删除报告';
+        trash.setAttribute('aria-label', '删除报告 ' + (run.remark || run.name));
+        trash.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path class="trash-lid" d="M4 6h16M9 6V4h6v2"/><path d="m6 9 1 11h10l1-11M10 11v6m4-6v6"/></svg>';
+        trash.onclick = function (event) {
+          event.stopPropagation();
+          deleteRun(run, el);
+        };
+        el.appendChild(trash);
+      }
       el.onclick = function () { selectRun(run.name); };
       box.appendChild(el);
     });
+  }
+
+  var deleteDialog = document.getElementById('delete-report-dialog');
+  async function dismissDeleteDialog(value) {
+    if (!deleteDialog.open || deleteDialog.classList.contains('closing')) return;
+    // Capture the current frame so a quick cancel can reverse a partial entrance.
+    var style = getComputedStyle(deleteDialog);
+    deleteDialog.style.setProperty('--exit-opacity', style.opacity);
+    deleteDialog.style.setProperty('--exit-transform', style.transform);
+    deleteDialog.style.setProperty('--backdrop-opacity', getComputedStyle(deleteDialog, '::backdrop').opacity);
+    deleteDialog.classList.add('closing');
+    var exit = deleteDialog.getAnimations().find(function (anim) { return anim.animationName === 'delete-confirm-out'; });
+    if (exit) await exit.finished.catch(function () {});
+    deleteDialog.close(value);
+    deleteDialog.classList.remove('closing');
+  }
+  deleteDialog.querySelector('form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    dismissDeleteDialog(event.submitter ? event.submitter.value : 'cancel');
+  });
+  deleteDialog.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismissDeleteDialog('cancel');
+  });
+  deleteDialog.addEventListener('cancel', function (event) {
+    event.preventDefault();
+    dismissDeleteDialog('cancel');
+  });
+
+  async function deleteRun(run, el) {
+    if (deletingReport) return;
+    deletingReport = true;
+    ++runsRequest;
+    try {
+      document.getElementById('delete-report-name').textContent = run.remark || run.name;
+      deleteDialog.returnValue = 'cancel';
+      deleteDialog.showModal();
+      await new Promise(function (resolve) { deleteDialog.addEventListener('close', resolve, {once:true}); });
+      if (deleteDialog.returnValue !== 'delete') return;
+      var response = await fetch('/api/delete-report?name=' + encodeURIComponent(run.name), {method:'POST'});
+      var result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || '删除失败');
+      toast('报告已删除', 'ok');
+      if (el.isConnected && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        await el.animate([{opacity:1,transform:'translateX(0)'},{opacity:0,transform:'translateX(-100%)'}],
+                         {duration:180,easing:'ease-in',fill:'forwards'}).finished.catch(function () {});
+      }
+      var visible = Array.from(document.querySelectorAll('#runs .run-item'), function (row) { return row.dataset.name; });
+      var index = visible.indexOf(run.name);
+      var following = index < 0 ? [] : visible.slice(index + 1);
+      allRuns = allRuns.filter(function (row) { return row.name !== run.name; });
+      if (compareSel.includes(run.name)) {
+        ++compareSeq;
+        compareSel = compareSel.filter(function (name) { return name !== run.name; });
+        document.getElementById('compare-panel').style.display = 'none';
+      }
+      if (selected === run.name) {
+        var next = following[0] || visible[index - 1];
+        if (next) selectRun(next);
+        else {
+          selected = null;
+          ++loadingSeq;
+          var platform = document.getElementById('platform-report');
+          var cards = platform.querySelector('.platform-metric-grid');
+          if (cards) window.PerfPlatformCards.dispose(cards);
+          platform.style.display = document.getElementById('report-body').style.display = 'none';
+          setPlaceholder(PH_DEFAULT, true);
+        }
+        if (location.hash) history.replaceState(null, '', location.pathname + location.search +
+          (next ? '#name=' + encodeURIComponent(next) : ''));
+      }
+      renderRuns();
+      var arrivals = new Set(following);
+      var delayIndex = 0;
+      document.querySelectorAll('#runs .run-item').forEach(function (row) {
+        if (arrivals.has(row.dataset.name)) {
+          row.classList.add('run-reveal');
+          row.style.animationDelay = Math.min(delayIndex++, 12) * 28 + 'ms';
+        }
+      });
+    } catch (error) { toast(error.message || '删除失败', 'err'); }
+    finally { deletingReport = false; }
   }
 
   // v52（需求 A）：重命名内联化——✎ 点后标题原地变输入框，不再弹原生 prompt。

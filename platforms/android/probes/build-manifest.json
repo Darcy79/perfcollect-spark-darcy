@@ -1,0 +1,13 @@
+{
+  "source": "PerfCollectAdvertisedRam.java",
+  "source_sha256": "8c05a4698e9e3eb245424cee1034b67f456df991d335d5ffd489661da7957b55",
+  "platform": "android-37.0",
+  "build_tools": "36.0.0",
+  "min_api": 26,
+  "artifacts": {
+    "advertised_ram.dex": {
+      "sha256": "c58a47e7f2c36503bbbdc6a0f59decfdc99100a106ccdee1a68597a8b2b23601",
+      "bytes": 2944
+    }
+  }
+}

@@ -24,6 +24,34 @@ from run_lock import CaptureRunLock  # noqa: E402
 
 
 class TestWebHttp(unittest.TestCase):
+    def test_delete_report_uses_session_ownership_and_protects_active_runs(self):
+        from pathlib import Path
+        root = Path(self.tempdir.name)
+        stamp = "20261201_135811"
+        for platform in ("android", "ios", "harmonyos"):
+            folder = root / platform / ("对局_" + stamp)
+            folder.mkdir(parents=True)
+            report = folder / ("perfcollect_" + stamp + ".jsonl")
+            report.write_text("{}\n", encoding="utf8")
+            (folder / "_details").mkdir()
+            (folder / "_details" / "sample.bin").write_bytes(b"sample")
+            name = report.relative_to(root).as_posix()
+            url = "/api/delete-report?" + urlencode({"name": name})
+            self.server.set_status(report_name=name, running=False, phase="saving")
+            self.assertEqual(self.request_json("POST", url)[0], 409)
+            self.server.set_status(phase="stopped")
+            self.assertEqual(self.request_json("POST", url), (200, {"ok": True}))
+            self.assertFalse(folder.exists())
+            self.assertTrue(folder.parent.is_dir())
+
+        for filename in ("old.jsonl", "old.html", "keep.jsonl", "keep.html"):
+            (root / filename).write_text("{}")
+        self.assertEqual(self.request_json("POST", "/api/delete-report?name=old.jsonl")[0], 200)
+        self.assertFalse((root / "old.html").exists())
+        self.assertTrue((root / "keep.jsonl").exists())
+        self.assertTrue((root / "keep.html").exists())
+        self.assertEqual(self.request_json("POST", "/api/delete-report?name=../keep.jsonl")[0], 400)
+
     def test_compact_history_reuses_only_self_contained_legacy_rows(self):
         from pathlib import Path
         from platform_capture import read_report_rows

@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify Android RAM probe artifact
+        run: python -c "from tools.make_zip import verify_advertised_ram_probe; verify_advertised_ram_probe('platforms/android/probes')"
+
       - name: Check public inputs
         run: python tools/check_public_inputs.py
 

@@ -70,6 +70,13 @@ class DesktopLifecycleTests(unittest.TestCase):
             try:
                 self.assertEqual(request(port, '/api/runs'), [])
                 self.assertEqual(request(port, '/api/history-session'), {'managed': True})
+                report = Path(folder) / 'ios/20261201_150356/perfcollect_20261201_150356.jsonl'
+                report.parent.mkdir(parents=True)
+                report.write_text('{"event":"meta","platform":"ios"}\n', encoding='utf-8')
+                url = '/api/delete-report?name=' + report.relative_to(folder).as_posix()
+                self.assertEqual(request(port, url, data=b''), {'ok': True})
+                self.assertFalse(report.parent.exists())
+                self.assertEqual(request(port, '/api/runs'), [])
                 with self.assertRaises(HTTPError) as error:
                     request(port, '/api/start', data=b'')
                 self.assertEqual(error.exception.code, 404)

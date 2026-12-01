@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=236">
+<link rel="stylesheet" href="/assets/style.css?v=240">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -119,11 +119,21 @@
 
 <footer><span>自研 PerfCollect · 报告数据来自本地 output/*.jsonl，不传云端</span></footer>
 <!-- v48（UI优化 3.4）：深色 toast 浮层（替代失败类 alert） -->
-<div class="pd-toast" id="pd-toast"></div>
+<dialog id="delete-report-dialog" aria-labelledby="delete-report-title" aria-describedby="delete-report-message">
+  <form method="dialog">
+    <h2 id="delete-report-title">删除这份报告？</h2>
+    <p id="delete-report-message">将从本机永久删除「<strong id="delete-report-name"></strong>」的采集数据、分段标记和导出文件。此操作无法撤销。</p>
+    <div class="delete-report-actions">
+      <button value="cancel" autofocus>取消</button>
+      <button value="delete" class="confirm-delete">确认删除</button>
+    </div>
+  </form>
+</dialog>
+<div class="pd-toast" id="pd-toast" role="status"></div>
 
-<script src="/assets/echarts.min.js?v=236"></script>
-<script src="/assets/app.js?v=236"></script>
-<script src="/assets/report_actions.js?v=236"></script>
-<script src="/assets/report.js?v=236"></script>
+<script src="/assets/echarts.min.js?v=240"></script>
+<script src="/assets/app.js?v=240"></script>
+<script src="/assets/report_actions.js?v=240"></script>
+<script src="/assets/report.js?v=240"></script>
 </body>
 </html>

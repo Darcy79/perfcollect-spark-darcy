@@ -1044,3 +1044,33 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
   border-radius: 4px; background: #fff; color: #39414a; box-shadow: 0 2px 8px #0003;
   font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .range-selected .perf-axis-tooltip { visibility: hidden !important; }
+
+.history-ui .run-item {position:relative}
+.history-ui .run-meta {padding-right:20px}
+.history-ui .run-trash {position:absolute;right:6px;bottom:5px;display:grid;place-items:center;width:24px;height:24px;padding:0;background:transparent;border:0;color:#93a8b5;cursor:pointer}
+.history-ui .run-trash svg {width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+.history-ui .run-trash:hover,.history-ui .run-trash:focus-visible {color:#edf5fa;background:transparent}
+.trash-lid {transform-origin:18px 6px;transition:transform .16s ease-out}
+.run-trash:is(:hover,:focus-visible,:active) .trash-lid {transform:translateY(-1px) rotate(16deg)}
+@media(prefers-reduced-motion:reduce){.trash-lid{transition:none}}
+
+#delete-report-dialog {margin:auto;box-sizing:border-box;width:min(390px,calc(100% - 32px));padding:22px;background:#172430;color:#e4edf4;border:1px solid #344857;border-radius:8px}
+#delete-report-dialog::backdrop {background:rgba(5,11,17,.64)}
+#delete-report-dialog h2 {margin:0 0 10px;font-size:17px}
+#delete-report-dialog p {margin:0;color:#b9c9d5;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+#delete-report-name {color:#e4edf4}
+.delete-report-actions {display:flex;justify-content:flex-end;gap:9px;margin-top:20px}
+.delete-report-actions button {padding:6px 14px;border:1px solid #466173;border-radius:5px;background:transparent;color:#dae7f0;cursor:pointer}
+.delete-report-actions .confirm-delete {border-color:#d46470;background:#70323c;color:white}
+.delete-report-actions button:focus-visible {outline:2px solid #63cbfa;outline-offset:2px}
+
+@media (prefers-reduced-motion:no-preference) {
+  #delete-report-dialog[open] {animation:delete-confirm-in .18s ease-out both}
+  #delete-report-dialog[open]::backdrop {animation:delete-backdrop-in .18s ease-out both}
+  #delete-report-dialog[open].closing {animation:delete-confirm-out .15s ease-in both}
+  #delete-report-dialog[open].closing::backdrop {animation:delete-backdrop-out .15s ease-in both}
+}
+@keyframes delete-confirm-out {from {opacity:var(--exit-opacity,1);transform:var(--exit-transform,none)} to {opacity:0;transform:translateY(6px)}}
+@keyframes delete-backdrop-out {from {opacity:var(--backdrop-opacity,1)} to {opacity:0}}
+@keyframes delete-confirm-in {from {opacity:0;transform:translateY(6px)} to {opacity:1;transform:translateY(0)}}
+@keyframes delete-backdrop-in {from {opacity:0} to {opacity:1}}
