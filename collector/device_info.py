@@ -8,7 +8,11 @@
 """
 
 import re
-from device_specs import android_ddr_ram, nominal_ram
+from device_specs import android_ddr_ram
+from platform_paths import load_android_module
+
+load_android_module("android_advertised_ram")
+from android_advertised_ram import probe_advertised_ram
 
 # Optional per-installation aliases for devices without a market name.
 def _load_model_aliases():
@@ -59,14 +63,38 @@ def _parse_hardware(raw):
     return m.group(1) if m else raw.strip().split()[-1] if raw.strip() else None
 
 
+def _nominal_ddr_ram(prop, bootconfig, cmdline):
+    if prop:
+        return android_ddr_ram(prop)
+
+    # AOSP imports androidboot.ddr_size into ro.boot.ddr_size.
+    # Fall back to the boot parameter itself when the property is absent.
+    candidates = []
+    for path, output in (("/proc/bootconfig", bootconfig), ("/proc/cmdline", cmdline)):
+        for line in (output or "").splitlines():
+            match = re.fullmatch(r'\s*androidboot\.ddr_size\s*=\s*(.*?)\s*', line)
+            if not match:
+                continue
+            raw = match[1]
+            if raw.startswith('"') and raw.endswith('"'):
+                raw = raw[1:-1]
+            candidate = android_ddr_ram(raw, source=f"{path}: androidboot.ddr_size")
+            if not candidate:
+                return {}
+            candidates.append(candidate)
+    if candidates and len({row["ram_nominal_gb"] for row in candidates}) == 1:
+        return candidates[0]
+    return {}
+
+
 def parse_device_info(out):
     """解析 probe_device_info 的合并 shell 输出（标记分隔），返回 device dict。
 
-    各段顺序：model / marketname / name / board / hardware / wm_size / cpu_freq / android_release。
+    依次取型号、市场名、产品名、平台、硬件、屏幕、频率、系统版本、MemTotal 和 DDR 声明。
     字段缺失/解析失败置 None。
     """
     seg = (out or "").split("__PDDEV__")
-    seg = seg if len(seg) >= 9 else seg + [""] * (9 - len(seg))
+    seg += [""] * (12 - len(seg))
 
     def _s(i):
         return seg[i].strip() or None
@@ -81,7 +109,7 @@ def parse_device_info(out):
     cpu_freq_mhz = _mhz_from_khz(_s(6))
 
     return {
-        **(android_ddr_ram(seg[9] if len(seg)>9 else "") or nominal_ram("android",model)),
+        **_nominal_ddr_ram(_s(9), _s(10), _s(11)),
         "model": model,
         "model_code": name or model,        # ro.product.name 作型号代码兜底
         "market_name": _market_name(model, marketname),
@@ -95,11 +123,7 @@ def parse_device_info(out):
 
 
 def probe_device_info(adb):
-    """一次 shell 往返拿全设备信息；任何失败静默返回全 None dict。
-
-    合并命令（`adb shell sh -c '...'`）一次往返取：getprop 五项 + wm size +
-    cpuinfo_max_freq，避免多次 adb 往返拖慢启动。
-    """
+    """合并读取设备资料，缺少固件容量时按系统能力追加一次标称运存查询。"""
     cmd = (
         "getprop ro.product.model; echo __PDDEV__; "
         "getprop ro.product.marketname; echo __PDDEV__; "
@@ -108,14 +132,41 @@ def probe_device_info(adb):
         "cat /proc/cpuinfo | grep -i hardware | head -1; echo __PDDEV__; "
         "wm size; echo __PDDEV__; "
         "cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq; echo __PDDEV__; "
-        "getprop ro.build.version.release; echo __PDDEV__; grep ^MemTotal: /proc/meminfo; echo __PDDEV__; getprop ro.boot.ddr_size"
+        "getprop ro.build.version.release; echo __PDDEV__; "
+        "grep ^MemTotal: /proc/meminfo; echo __PDDEV__; "
+        'ddr=$(getprop ro.boot.ddr_size); printf "%s\\n" "$ddr"; '
+        'echo __PDDEV__; '
+        'if [ -z "$ddr" ]; then '
+        'grep -E "^[[:space:]]*androidboot\\.ddr_size[[:space:]]*=" /proc/bootconfig 2>/dev/null; fi; '
+        'echo __PDDEV__; '
+        'if [ -z "$ddr" ]; then '
+        """grep -oE '("[^"]*"|[^"[:space:]])+' /proc/cmdline 2>/dev/null """
+        "| grep '^androidboot\\.ddr_size='; fi; "
+        'echo __PDDEV__; getprop ro.build.version.sdk; '
+        'echo __PDDEV__; '
+        'case ":$BOOTCLASSPATH:" in '
+        '  */miui-framework.jar:*|*/miui.jar:*) echo FRAMEWORK ;; '
+        '  *) getprop ro.miui.ui.version.name ;; '
+        'esac; :'
     )
     try:
         out = adb.shell(["sh", "-c", cmd])
-        return parse_device_info(out)
+        info = parse_device_info(out)
     except Exception:
         return {
             "model": None, "model_code": None, "market_name": None,
             "board_platform": None, "cpu_hardware": None,
             "cpu_max_freq_mhz": None, "screen_resolution": None, "system_version": None,
         }
+
+    if "ram_nominal_gb" not in info:
+        segments = (out or "").split("__PDDEV__", 13)
+        if len(segments) == 14:
+            sdk, framework = (value.strip() for value in segments[12:14])
+            has_system_api = re.fullmatch(r"[0-9]{1,3}", sdk) and int(sdk) >= 34
+            has_xiaomi_framework = framework == "FRAMEWORK" or re.fullmatch(
+                r"V[0-9][0-9A-Za-z._-]*", framework,
+            )
+            if has_system_api or has_xiaomi_framework:
+                info.update(probe_advertised_ram(adb))
+    return info

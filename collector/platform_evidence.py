@@ -1,7 +1,9 @@
 """Portable stream evidence bundles; no SDK or device use during history reads."""
+import gzip
 import hashlib
 import json
 import os
+import zlib
 from pathlib import Path
 
 from capture_storage import report_detail_path
@@ -81,26 +83,39 @@ def _owned_archive(report, rows):
         if short not in limits or name != directory+'/'+short or short in found:
             raise ValueError('invalid owned evidence filename')
         path = folder / short
+        if short != 'manifest.json' and not os.path.lexists(path):
+            path=path.with_name(short+'.gz')
         if path.is_symlink() or path.resolve().parent != folder.resolve():
             raise ValueError('owned evidence escapes folder')
-        if path.stat().st_size != item.get('bytes') or path.stat().st_size > limits[short]:
+        length=item.get('bytes')
+        if type(length) is not int or not 0<=length<=limits[short] or path.stat().st_size>limits[short]:
             raise ValueError('owned evidence length mismatch')
         digest=hashlib.sha256()
-        with path.open('rb') as stream:
-            for block in iter(lambda:stream.read(256*1024),b''):
-                digest.update(block)
+        opener=gzip.open if path.suffix=='.gz' else open
+        try:
+            with opener(path,'rb') as stream:
+                remaining=length
+                while remaining:
+                    block=stream.read(min(256*1024,remaining))
+                    if not block:raise ValueError('owned evidence truncated')
+                    remaining-=len(block)
+                    digest.update(block)
+                if stream.read(1):raise ValueError('owned evidence longer than declared')
+        except (EOFError,zlib.error) as exc:
+            raise ValueError('invalid compressed owned evidence') from exc
         if digest.hexdigest() != item.get('sha256'):
             raise ValueError('owned evidence hash mismatch')
         found[short]=path
     manifest=json.loads(found['manifest.json'].read_text(encoding='utf-8'))
     if (manifest.get('format') != 'harmony-raw-spool-v1' or
-            manifest.get('physical_raw_bytes') != found['raw.bin'].stat().st_size or
+            manifest.get('physical_raw_bytes') != next(i['bytes'] for i in files if i['file']==directory+'/raw.bin') or
             any(archive.get(k) != manifest.get(k) for k in ('physical_raw_bytes','indexed_raw_bytes')) or
             archive.get('raw_complete') != bool(manifest.get('outcome',{}).get('raw_complete'))):
         raise ValueError('owned raw manifest mismatch')
     # Point references identify durable prefixes of the bounded index.
     segments={}
-    with found['segments.jsonl'].open('rb') as stream:
+    index=found['segments.jsonl']
+    with (gzip.open if index.suffix=='.gz' else open)(index,'rb') as stream:
         for _ in range(_OWNED_SEGMENT_LIMIT + 1):
             line=stream.readline(65537)
             if not line: break

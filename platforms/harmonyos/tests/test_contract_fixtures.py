@@ -44,7 +44,7 @@ class ContractFixtureTests(unittest.TestCase):
         self.assertEqual((ROOT / 'tests/fixtures/real_sp_daemon_last2.txt').read_bytes(), self.files['real/source.txt'])
         batch = next(e['payload'] for e in self.events('last2') if e['event'] == 'sample_batch')
         self.assertEqual([1790211570447, 1790211571445], [s['source_timestamp']['value'] for s in batch['samples']])
-        self.assertEqual([195, 195], self.manifest['real_expectations']['metric_counts'])
+        self.assertEqual([192, 192], self.manifest['real_expectations']['metric_counts'])
         for sample, expected in zip(batch['samples'], golden['samples']):
             assert_updated_smartperf_mapping(self,expected,sample)
             self.assertEqual(expected['raw_fields'], sample['native']['raw_fields'])

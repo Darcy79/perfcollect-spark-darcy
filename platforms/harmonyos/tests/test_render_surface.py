@@ -9,7 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.hdc import CommandResult, HdcClient
-from perfcollectharmony.render_surface import observe_wagame_surface
+from perfcollectharmony.render_surface import observe_wagame_surface, read_wagame_surface_timestamps
 
 GAME = 'wagame-test-13Surface'
 OTHER = 'wagame-test-130Surface'
@@ -42,6 +42,26 @@ def adapter_for(surfaces, timestamps, *, stop_after=None):
 
 
 class RenderSurfaceTests(unittest.TestCase):
+    def test_direct_timing_reads_one_exact_name_and_returns_no_identity(self):
+        for output, status in ((timing(GAME), 'observed'),
+                               (timing(OTHER), 'layer_section_missing'),
+                               (timing(GAME) + timing(GAME), 'ambiguous_layer_section'),
+                               (timing(GAME, 'malformed timestamp'), 'no_timestamp_pairs'),
+                               (CommandResult(('fake',), 0, timing(GAME), '', output_complete=False),
+                                'timing_query_failed')):
+            with self.subTest(status=status):
+                adapter, calls = adapter_for('', output)
+                with patch('perfcollectharmony.render_surface.time') as clock:
+                    clock.monotonic.return_value = 10.0
+                    clock.monotonic_ns.side_effect = [10, 30]
+                    result = read_wagame_surface_timestamps(adapter.client, 'PHONE', GAME,
+                                                           stop_event=threading.Event(), deadline_s=10.25)
+                self.assertEqual(status, result['status'])
+                self.assertEqual({'enumeration': None, 'timestamps': 20}, result['command_durations_ns'])
+                self.assertTrue({'layer', 'buffer_queue_id', 'producer_pid'}.isdisjoint(result))
+                self.assertEqual([(f'hidumper -s RenderService -a "{GAME} fps"', .25)],
+                                 [(argv[-1], timeout) for argv, timeout in calls])
+
     def test_enum_diagnostics_distinguish_empty_malformed_hidden_and_ambiguous(self):
         for output, status, counts in (
                 (' \n', 'no_game_surface', (True, 0, 0, 0, 0)),

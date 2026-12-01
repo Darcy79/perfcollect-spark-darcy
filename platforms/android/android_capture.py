@@ -23,7 +23,7 @@ from jsonl_writer import JsonlWriter
 from capture_outcome import CaptureOutcome
 from console_output import format_sample_status
 from event_sink import JsonlEventSink
-from capture_storage import DETAILS_DIRECTORY, report_detail_path
+from capture_storage import DETAILS_DIRECTORY, compress_closed_file, report_detail_path
 from capture_output_scope import CaptureOutputScope
 from android_report_outputs import export_android_outputs as finalize_capture_outputs
 from runtime_config import load_config, persist_runtime_target
@@ -582,7 +582,10 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
             ui.set_status(phase="saving", running=False)
         runtime.raise_if_failed()
 
-        print(f"[=] 采集结束，共 {n} 个采样点。已保存: {out_file}")
+        try:
+            samples_size = os.path.getsize(samples_file)
+        except OSError:
+            samples_size = None
 
         if events_sink and events_sink.count:
             print(f"[+] 目标事件已保存: {events_file}（{events_sink.count} 条）")
@@ -594,8 +597,15 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
 
         # 收尾阶段导出，不占采样线程。CSV 先于 HTML，便于在 HTML 标注生成失败。
         export_result = finalize_capture_outputs(out_file, generate_csv=not args.no_csv)
+        if (samples_size is not None and export_result is not None
+                and all(artifact.status != "failed" for artifact in export_result.artifacts)):
+            try:
+                compress_closed_file(samples_file, expected_bytes=samples_size)
+            except Exception as error:
+                print(f"[!] 采样明细压缩失败: {error}", flush=True)
         if ui and export_result is not None:
             ui.set_status(report_exports=export_result.to_dict())
+        print(f"[=] 采集结束，共 {n} 个采样点。已保存: {out_file}")
 
     outcome = CaptureOutcome("complete", end_reason, samples=n)
     if ui:

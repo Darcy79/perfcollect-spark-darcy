@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
 from workspace_targets import DirectApplicationTargets
-from capture_storage import DETAILS_DIRECTORY, DETAIL_SUFFIXES, report_detail_path, report_partition
+from capture_storage import DETAILS_DIRECTORY, DETAIL_SUFFIXES, existing_sample_detail, report_detail_path, report_partition
 from timeline_annotations import AnnotationStore
 from run_lock import is_run_active
 from report_view import enhance_served_report
@@ -1193,7 +1193,7 @@ class WebServer:
                 if code != 200 or not os.path.isfile(report):
                     return {"error": "report unavailable or invalid path"}
                 try:
-                    sample = report_detail_path(report, ".samples.jsonl")
+                    sample = existing_sample_detail(report)
                 except ValueError:
                     return {"error": "invalid sample path"}
                 if not os.path.exists(sample):
@@ -1287,7 +1287,8 @@ class WebServer:
                             for suffix in _REPORT_ARTIFACT_SUFFIXES:
                                 if suffix in DETAIL_SUFFIXES:
                                     try:
-                                        candidate = report_detail_path(primary, suffix)
+                                        candidate = (existing_sample_detail(primary) if suffix == ".samples.jsonl"
+                                                     else report_detail_path(primary, suffix))
                                     except ValueError:
                                         continue
                                 else:
@@ -1296,7 +1297,8 @@ class WebServer:
                                         or os.path.realpath(candidate) != candidate):
                                     continue
                                 archive.write(candidate, arcname=archive_dir + "/" +
-                                              Path(candidate).relative_to(folder).as_posix())
+                                              Path(candidate).relative_to(folder).as_posix(),
+                                              compress_type=zipfile.ZIP_STORED if candidate.endswith('.gz') else None)
                             if any(row.get('event') == 'session_end' for row in report_rows):
                                 from platform_export import render_report_csv, render_platform_html
                                 for suffix, render in (('.html', render_platform_html), ('.csv', render_report_csv)):
@@ -1305,7 +1307,8 @@ class WebServer:
                                         archive.writestr(member, render(report_rows))
                             for candidate in stream_artifacts:
                                 if candidate.name != Path(primary).with_suffix('.evidence.json').name:
-                                    archive.write(candidate, arcname=archive_dir+'/'+candidate.relative_to(Path(folder).resolve()).as_posix())
+                                    archive.write(candidate, arcname=archive_dir+'/'+candidate.relative_to(Path(folder).resolve()).as_posix(),
+                                                  compress_type=zipfile.ZIP_STORED if candidate.suffix=='.gz' else None)
                         size = temporary.tell()
                         temporary.seek(0)
                         self.send_response(200)

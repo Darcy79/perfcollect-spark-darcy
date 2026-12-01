@@ -217,7 +217,7 @@ class Preparation:
         cleared = {} if has_recording else dict(device="", device_info=None, connection=None, pid=None)
         self.web.set_status(phase="prepare", platform=self.platform, workspace=True, running=False, completed=has_recording,
                             target_capabilities=self.platforms[self.platform].capabilities.to_dict(),
-                            completion_error=message or "", mismatch=None, **cleared)
+                            completion_error=(message or "") if has_recording else "", mismatch=None, **cleared)
 
 
 def run_workspace(args, capture):
@@ -256,7 +256,7 @@ def run_workspace(args, capture):
             serial = prep.serial
             web.clear_latest()
             web.set_status(phase="initializing", completed=False, run_id="", report_name="", started_at=None,
-                           report_exports=None, capture_outcome=None,
+                           report_exports=None, capture_outcome=None, completion_error="", platform_failure_reason=None,
                            message="正在读取设备信息，请稍候…")
             error = None
             try:

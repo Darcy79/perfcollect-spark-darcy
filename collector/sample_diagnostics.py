@@ -1,5 +1,6 @@
 """Bounded, read-only projection of per-sample evidence for history reports."""
 import json
+import gzip
 import math
 from collections import deque
 
@@ -14,7 +15,8 @@ def number(value):
 
 
 def records(path, state, budget=SCAN_LIMIT):
-    with open(path, "rb") as stream:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rb") as stream:
         while state["bytes"] < budget:
             line = stream.readline(min(LINE_LIMIT + 1, budget - state["bytes"]))
             if not line:

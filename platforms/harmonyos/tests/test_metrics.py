@@ -76,13 +76,19 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual("SP_daemon.fps", metrics["fps"]["source"])
         self.assertEqual("unknown", metrics["fps"]["source_version"])
 
-    def test_battery_and_cluster_are_temperatures_with_na_preserved(self):
+    def test_removed_temperatures_are_evidence_only_and_battery_na_is_preserved(self):
         for raw, value, reason in (('32', 32, None), ('NA', None, 'unknown_na')):
-            m = map_round({'Battery': raw, 'cluster0': raw}, round_index=0,
-                          package='org.example.test')['metrics']
-            for key, field in (('therm_battery_c', 'Battery'), ('therm_cluster0_c', 'cluster0')):
-                self.assertEqual((value, reason, 'C', 'device', 'SP_daemon.' + field),
-                                 tuple(m[key][k] for k in ('value','reason_code','unit','scope','source')))
+            fields = {'Battery': raw, 'cluster0': '40', 'gpu': '42', 'npu_thermal': '44',
+                      'gpuLoad': '15', 'soc_thermal': '38'}
+            sample = map_round(fields, round_index=0, package='org.example.test')
+            m = sample['metrics']
+            self.assertEqual((value, reason, 'C', 'device', 'SP_daemon.Battery'),
+                             tuple(m['therm_battery_c'][k] for k in ('value','reason_code','unit','scope','source')))
+            self.assertEqual(fields, sample['raw_fields'])
+            self.assertTrue({'therm_npu_c', 'therm_gpu_c', 'therm_cluster0_c',
+                             'raw_npu_thermal', 'raw_gpu', 'raw_cluster0'}.isdisjoint(m))
+            self.assertEqual(15, m['gpu_load']['value'])
+            self.assertEqual(38, m['therm_soc_c']['value'])
             self.assertNotIn('power_battery_pct', m)
             self.assertNotIn('cluster0', m)
 

@@ -1,5 +1,7 @@
 """Read old Android SF intervals when the report windows match its sidecar."""
-from capture_storage import report_detail_path
+import zlib
+
+from capture_storage import existing_sample_detail
 from sample_diagnostics import records
 
 from .android_frame_intervals import SfFrameIntervals
@@ -103,9 +105,9 @@ def restore_android_frame_intervals(report_path, rows):
     if not requested:
         return rows
     try:
-        sidecar = report_detail_path(report_path, ".samples.jsonl")
+        sidecar = existing_sample_detail(report_path)
         matched = _read_intervals(sidecar, rows, requested)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, EOFError, zlib.error, ValueError, RecursionError):
         return rows
     for row in rows:
         if (not isinstance(row, dict) or row.get("event") or "frame_intervals_ns" in row

@@ -1,5 +1,6 @@
 """Public bridge for the owned, segmented iOS multi-source worker."""
 import copy
+import logging
 import os
 import threading
 
@@ -217,7 +218,7 @@ class IOSContinuousBackend(IOSBackend):
         return copy.deepcopy(self._continuous_request)
 
     def collect(self, session_id, serial, package, emit, stop):
-        from ios_continuous_evidence import archive_format,seal_archive
+        from ios_continuous_evidence import archive_format,seal_archive,pack_completed_segments
         request=self._continuous_request
         if request is None:request=self.capture_request_for_session(session_id)
         if request['continuous']['run_id']!=session_id:raise ValueError('continuous session request changed')
@@ -365,6 +366,12 @@ class IOSContinuousBackend(IOSBackend):
         elif core.get('status')=='partial':
             reason+=' · 图形源过载，已保留缺口前的有效帧数据'
         status='failed' if failure else 'cancelled' if stop_reason=='user_requested' else 'complete'
+        if not failure:
+            try:
+                pack_completed_segments(folder,request,archive)
+            except (ImportError,OSError,ValueError) as exc:
+                # Optional storage optimization after the evidence receipt is sealed.
+                logging.getLogger(__name__).warning('iOS segment packing skipped: %s',exc)
         if source.get('status')=='degraded':
             unavailable=[name+': '+str(state.get('reason') or '不可用')[:256]
                 for name,state in (source.get('sources') or {}).items()

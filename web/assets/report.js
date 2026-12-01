@@ -15,10 +15,6 @@
   var loadingSeq = 0;       // 报告加载序号：连续快速切换时，慢响应回来不再覆盖新报告
   // v49（需求 C）：对比选择状态——最多选 2 条，按选中先后顺序存放（不自动排序，面板内再按 mtime 排）
   var compareSel = [];
-  var platformChart = null;
-  window.addEventListener('resize', function () {
-    if (platformChart) platformChart.resize();
-  });
   var platformLabels = {android: 'Android', ios: 'iOS', harmonyos: 'HarmonyOS'};
   window.PerfSelect.mount(document.getElementById('filter-platform'), '系统筛选');
   var compareSeq = 0;       // 对比加载序号：快速切换时丢弃慢响应（同 loadingSeq）
@@ -267,7 +263,6 @@
     hiddenPlatform.style.display = 'none';
     hiddenPlatform.classList.remove('report-reveal');
     hiddenPlatform.classList.add('report-entering');
-    if (platformChart) { platformChart.dispose(); platformChart = null; }
     var labelEl = document.getElementById('report-label-timeline');
     if (labelEl) {
       labelEl.classList.remove('label-reveal');
@@ -372,7 +367,7 @@
           window.PerfCharts.enableClickPin('report'); // 点击锁定贯穿线
         }
         window.PerfCharts.renderAll(charts, dataRows, { zoom: true });
-        window.PerfCharts.updateStats(charts, dataRows);
+        window.PerfCharts.updateStats(charts, dataRows, {history: true});
         window.PerfCharts.renderSummary('report-summary', stats);   // v49：复用上面算好的 stats
         // v61（2026-09-11 事故复盘）：数据完整度——本次缺了多少点、为什么缺、缺在哪一段；
         // 并在 FPS 图上用灰带标出缺数区间（空档位置的直观提示）
@@ -533,41 +528,7 @@
     var cards=document.createElement('div');cards.className='platform-metric-grid';box.appendChild(cards);
     if(samples.length)window.PerfPlatformCards.render(cards,descriptors,cardPoints,model.origin,model.unit,changed,true,name,rows[0].platform,true,model.networkObservations);
 
-    if(rows[0].platform==='ios')return;
-    var raw=document.createElement('details');raw.className='platform-raw';var rawTitle=document.createElement('summary');rawTitle.textContent='原始指标与诊断详情';raw.appendChild(rawTitle);box.appendChild(raw);
-    var select = document.createElement('select'); select.className = 'filter-input'; select.style.maxWidth = '360px'; select.setAttribute('aria-label', '指标选择');
-    var keys = {};
-    samples.forEach(function (s) { Object.keys(s.metrics).forEach(function (k) { keys[k] = true; }); });
-    Object.keys(keys).forEach(function (key) {
-      var option = document.createElement('option'); option.value = key; option.textContent = key; select.appendChild(option);
-    });
-    if (keys.fps) select.value = 'fps';
-    raw.appendChild(select);
-    var note = document.createElement('p'); raw.appendChild(note);
-    var chart = document.createElement('div'); chart.style.height = '360px'; raw.appendChild(chart);
-    var explanation = document.createElement('details'); var caption = document.createElement('summary'); caption.textContent = '查看指标原始口径与质量说明'; explanation.appendChild(caption);
-    var detail = document.createElement('pre'); detail.style.whiteSpace = 'pre-wrap'; explanation.appendChild(detail); raw.appendChild(explanation);
-    function draw() {
-      var key = select.value, first = samples.length ? samples[0].metrics[key] : null;
-      if (!first) { note.textContent = '无指标数据'; return; }
-      note.textContent = '单位：' + first.unit + ' · 范围：' + first.scope + ' · 来源：' + first.source +
-        ' · 版本：' + first.source_version + ' · 语义：' + first.semantic_status +
-        '。横轴为源时间差，未证明设备与主机时钟对齐；不套用 Android 统计规则。';
-      detail.textContent = JSON.stringify({window: first.window, reason: first.reason, quality: first.quality}, null, 2);
-      if (platformChart) { platformChart.dispose(); platformChart = null; }
-      if (samples.some(function (s) { var m = s.metrics[key]; return m && (m.unit !== first.unit || m.scope !== first.scope || m.source !== first.source); })) { chart.textContent = '指标口径在会话内发生变化，请查看原始证据。'; return; }
-      if (!first.unit || first.unit === 'unknown') { chart.textContent = '单位未知，保留原始证据，不绘制速率曲线。'; return; }
-      chart.textContent = '';
-      platformChart = echarts.init(chart);
-      var origin = samples[0].source_timestamp.value;
-      platformChart.setOption({animation:false,textStyle:{color:'#b9c9d5'},tooltip:{trigger:'axis'},xAxis:{type:'value',name:'源时间差 (' + samples[0].source_timestamp.unit + ')'},
-        yAxis:{type:'value',name:first.unit},dataZoom:[{type:'inside'},{type:'slider'}],
-        series:[{type:'line',lineStyle:{opacity:0},showSymbol:true,symbol:'circle',symbolSize:8,itemStyle:{color:'#3ad5ff'},data:samples.map(function (s) {
-          var metric = s.metrics[key], value = metric && metric.value;
-          return [s.source_timestamp.value-origin, typeof value === 'number' && isFinite(value) ? value : null];
-        })}]});
-    }
-    select.addEventListener('change', draw); raw.addEventListener('toggle',function(){if(raw.open){draw();if(platformChart)platformChart.resize();}});
+
   }
 
   function toggleCompare(name) {

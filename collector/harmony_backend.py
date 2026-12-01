@@ -9,6 +9,7 @@ import re
 from datetime import datetime, timezone
 import json
 import time
+import threading
 
 
 class HarmonyBackend:
@@ -72,9 +73,12 @@ class HarmonyBackend:
         self._device_info = {}
         self._discovery_models = {}
         self._discovery_ids = {}
+        self._wifi_selection = None
+        self._wifi_query_lock = threading.Lock()
 
     def reset(self):
         self.close_warmup()
+        self._wifi_selection = None
         self._device_info.clear()
         self._process_scope = None
         self._app_snapshot = None
@@ -305,6 +309,8 @@ class HarmonyBackend:
         return endpoint.connect_key
 
     def prepare(self, serial, expected_identity=None):
+        self._wifi_selection = None
+        self._app_snapshot = None
         if expected_identity and self._physical_identity(serial) != expected_identity:
             raise RuntimeError('设备身份已变化或无法核实，请重新选择连接。')
         self.close_warmup()
@@ -327,6 +333,10 @@ class HarmonyBackend:
                           'transport': 'wifi' if transport == 'tcp' else transport},
             'metadata': deepcopy(metadata),
         }
+        if transport == 'tcp':
+            identity = expected_identity or self._physical_identity(serial)
+            if identity:
+                self._wifi_selection = (serial, identity)
         network = metadata.get('network_state')
         if (metadata.get('transport') or {}).get('value') == 'tcp':
             network = {'state': 'wifi', 'display_label': 'Wi-Fi', 'source': 'hdc_transport'}
@@ -373,9 +383,39 @@ class HarmonyBackend:
             return self.collect
         return partial(self._collect_recording, startup_snapshot=snapshot, help_response=help_response)
 
+    def _preparation_apps(self, serial, **options):
+        selection = getattr(self, '_wifi_selection', None)
+        if selection is None or selection[0] != serial:
+            return self.adapter.apps(serial, **options)
+        stop = options.get('stop_event')
+        with self._wifi_query_lock:
+            def check_selection():
+                if self._wifi_selection is not selection or (stop and stop.is_set()):
+                    raise RuntimeError('目标探测已取消，请重新选择连接。')
+                if not selection[1]:
+                    raise RuntimeError('设备身份无法核实，请重新选择连接。')
+
+            check_selection()
+            data = self.adapter.apps(serial, **options)
+            if (data.get('failure') or {}).get('code') != 'device_unavailable':
+                return data
+            check_selection()
+            self._app_snapshot = None
+            try:
+                self.connect_endpoint(serial)
+            except RuntimeError:
+                return data
+            check_selection()
+            if self._physical_identity(serial) != selection[1]:
+                if self._wifi_selection is selection:
+                    self._wifi_selection = (serial, None)
+                raise RuntimeError('无线设备身份已变化或无法核实，请重新选择连接。')
+            check_selection()
+            return self.adapter.apps(serial, **options)
+
     def apps(self, serial):
         # Fresh scopes, no label cache: language/user identity is not verified.
-        data = self.adapter.apps(serial, include_labels=True, include_installed=True,
+        data = self._preparation_apps(serial, include_labels=True, include_installed=True,
                                  connection_scope=str(uuid.uuid4()),
                                  language_scope='device-current-unverified',
                                  user_scope='device-current-unverified')
@@ -427,7 +467,7 @@ class HarmonyBackend:
                         for a in snapshot[2].get('apps', []))):
             data = snapshot[2]
         else:
-            data = self.adapter.apps(serial, stop_event=stop, include_labels=False)
+            data = self._preparation_apps(serial, stop_event=stop, include_labels=False)
             self._remember_apps(serial, data)
         if stop.is_set():
             return {'ok':False,'notice':'目标探测已取消。'}
@@ -444,6 +484,29 @@ class HarmonyBackend:
 
     def configure_capture_output(self, path):
         self._capture_path = Path(path)
+
+    def _pack_closed_spool(self, session_id, payload):
+        from capture_storage import compress_closed_file
+        archive = payload.get('spool_archive') or {}
+        normal_stop = payload.get('status') == 'complete' or (
+            payload.get('status') == 'cancelled' and payload.get('termination_kind') == 'user_stop')
+        transport = payload.get('transport') or (payload.get('owned_probe') or {}).get('transport') or {}
+        if (not normal_stop or payload.get('remote_cleanup') != 'owned_exit_observed'
+                or transport.get('local_process_reaped') is not True
+                or archive.get('physical_raw_bytes') != archive.get('indexed_raw_bytes')
+                or archive.get('session_id') != session_id
+                or archive.get('format') != 'harmony-owned-spool-archive-v1'
+                or archive.get('directory') != 'owned-raw'):
+            return
+        folder = self._capture_path.parent / 'owned-raw'
+        if folder.resolve() != self._capture_path.parent.resolve()/'owned-raw':
+            return
+        # The spool has closed. Publish its final representation before history
+        # can observe the session_end receipt and resolve a physical filename.
+        for entry in archive['files']:
+            if entry['file'] in ('owned-raw/raw.bin', 'owned-raw/segments.jsonl'):
+                compress_closed_file(self._capture_path.parent / entry['file'],
+                                     expected_bytes=entry['bytes'], expected_sha256=entry['sha256'])
 
     def _collect_owned(self, session_id, serial, package, emit, stop):
         from dataclasses import asdict
@@ -470,6 +533,8 @@ class HarmonyBackend:
                 event['payload'].update(public_capture_route='controlled_app_owned_n60',
                     public_capture_window=self.default_capture_window,public_notice=self.capture_notice,
                     host_selection_evidence=native,app_help_evidence=asdict(help_response))
+            elif event['event'] == 'session_end':
+                self._pack_closed_spool(session_id, event['payload'])
             return emit(event)
         return self.adapter.collect_app_owned(prepared,forward,stop,
             spool_directory=self._capture_path.parent/'owned-raw',apps_response=native,
@@ -509,6 +574,8 @@ class HarmonyBackend:
                 event['payload'].update(public_capture_route='app_recording',
                     public_capture_window=self.default_capture_window,public_notice=self.capture_notice,
                     host_selection_evidence=native,app_help_evidence=asdict(help_response))
+            elif event['event'] == 'session_end':
+                self._pack_closed_spool(session_id, event['payload'])
             return emit(event)
         return self.adapter.collect_app_recording(prepared,forward,stop,
             spool_directory=self._capture_path.parent/'owned-raw',apps_response=native,

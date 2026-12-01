@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+import gzip
 import io
 import json
 from pathlib import Path
@@ -13,10 +14,12 @@ from platforms.android.android_preparation import AndroidPreparation
 from platforms.android.android_sampling import project_android_recording
 from platforms.android.android_stop import AndroidCaptureSession
 from adb import AdbError
+from capture_storage import compress_closed_file, existing_sample_detail, open_detail_text, report_detail_path
 from metrics.fps import FpsCollector
 from metrics.mem import MemCollector
 from metrics.network import NetworkCollector
 from metrics.thermal import ThermalCollector
+from report_outputs import ArtifactResult, ReportExportResult
 
 
 class AndroidDataCorrectnessTests(unittest.TestCase):
@@ -97,6 +100,15 @@ class AndroidDataCorrectnessTests(unittest.TestCase):
         self.assertIsNone(unknown["temp_c"])
 
     def test_stop_drains_the_same_pre_cutoff_windows_to_live_main_and_sidecar(self):
+        self._assert_capture_sidecar()
+
+    def test_compression_exception_preserves_the_closed_plain_sidecar(self):
+        self._assert_capture_sidecar(compression_error=True)
+
+    def test_failed_export_preserves_the_closed_plain_sidecar(self):
+        self._assert_capture_sidecar(export_error=True)
+
+    def _assert_capture_sidecar(self, *, compression_error=False, export_error=False):
         adb = Mock(serial="USB")
         resolver = Mock(pid=7, proc_name="example.app")
         resolver.resolve.return_value = 7
@@ -110,6 +122,32 @@ class AndroidDataCorrectnessTests(unittest.TestCase):
         runtime = Mock(scheduler=None, cpu_backend=None, monitor=None)
         ui = Mock(port=18880)
         accepted = []
+        order = []
+        original_detail = None
+
+        def export(report, generate_csv):
+            nonlocal original_detail
+            order.append("export")
+            detail = Path(report_detail_path(report, ".samples.jsonl"))
+            original_detail = detail.read_bytes()
+            self.assertEqual(json.loads(original_detail.splitlines()[-1])["event"], "capture_end")
+            if export_error:
+                return ReportExportResult((ArtifactResult("html", "failed", reason="fixture"),))
+            html = Path(report).with_suffix(".html")
+            html.write_text("<html></html>", encoding="utf-8")
+            return ReportExportResult((ArtifactResult("html", "generated", path=str(html)),))
+
+        def compress(path, *, expected_bytes):
+            self.assertEqual(order, ["export"])
+            order.append("compress")
+            self.assertTrue(any(call.kwargs.get("phase") == "saving" for call in ui.set_status.call_args_list))
+            self.assertFalse(any({"report_exports", "capture_outcome"} & call.kwargs.keys()
+                                 for call in ui.set_status.call_args_list))
+            self.assertEqual(Path(path).read_bytes(), original_detail)
+            self.assertEqual(expected_bytes, len(original_detail))
+            if compression_error:
+                raise OSError("fixture compression failure")
+            return compress_closed_file(path, expected_bytes=expected_bytes)
 
         def runtime_for(adb, serial, current_session, target_context, mailbox, *args, **kwargs):
             def publish(stamp, gaps, completed):
@@ -149,14 +187,23 @@ class AndroidDataCorrectnessTests(unittest.TestCase):
                     patch.object(android_capture, "AndroidRuntime", side_effect=runtime_for), \
                     patch.object(android_capture, "configure_sampling", return_value=(None, sampling, {})), \
                     patch.object(android_capture, "load_config", return_value={}), \
-                    patch.object(android_capture, "finalize_capture_outputs", return_value=None), \
+                    patch.object(android_capture, "finalize_capture_outputs", side_effect=export), \
+                    patch.object(android_capture, "compress_closed_file", side_effect=compress), \
                     patch.object(android_capture.signal, "signal"), redirect_stdout(io.StringIO()):
                 outcome = android_capture.run_android_capture(
                     args, self.fail, object(), "USB", ui_factory=Mock(return_value=ui))
             [report] = Path(folder).glob("android/*/*.jsonl")
-            [sidecar] = Path(folder).glob("android/*/_details/*.samples.jsonl")
+            sidecar = existing_sample_detail(report)
+            compressed = not (compression_error or export_error)
+            self.assertEqual(str(sidecar).endswith(".gz"), compressed)
+            if compressed:
+                self.assertFalse(Path(report_detail_path(report, ".samples.jsonl")).exists())
+                self.assertEqual(gzip.decompress(Path(sidecar).read_bytes()), original_detail)
             main_rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
-            raw_rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+            with open_detail_text(sidecar) as stream:
+                raw_rows = [json.loads(line) for line in stream]
+            self.assertEqual(raw_rows, [json.loads(line) for line in original_detail.splitlines()])
+        self.assertEqual(order, ["export"] if export_error else ["export", "compress"])
         self.assertEqual(accepted, [True, True, False])
         self.assertEqual(outcome.samples, 1)
         [row] = [row for row in main_rows if "event" not in row]

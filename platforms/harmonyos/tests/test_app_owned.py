@@ -134,12 +134,13 @@ class AppOwnedTests(unittest.TestCase):
             samples=[batch['samples'][0] for batch in batches]
             self.assertEqual(list(range(60)),[s['seq'] for s in samples])
             expected={'fps':59,'refreshrate':120,'frame_intervals_ns':[16666666,100000000,300000000],
-                'therm_soc_c':40,'therm_gpu_c':41,'net_up_delta':210,'net_down_delta':918,'gpu_load':32.5,
+                'therm_soc_c':40,'net_up_delta':210,'net_down_delta':918,'gpu_load':32.5,
                 'gpu_cur_freq':1000,'jank.sp_frame_intervals':2,'jank.sp_frame_intervals_big':1,
                 'cpu_process_pct':12.5,'mem_native_heap_kb':4200,
                 'mem_arkts_heap_kb':800}
             for sample in samples:
                 metrics=sample['metrics']
+                self.assertNotIn('therm_gpu_c', metrics)
                 for key,value in expected.items():
                     if sample['seq']!=1 or key.startswith(('cpu_','mem_')):
                         self.assertEqual(value,metrics[key]['value'],key)

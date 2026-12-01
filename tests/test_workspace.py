@@ -313,6 +313,7 @@ class WorkspaceTests(unittest.TestCase):
             else:
                 prep.closed.set()
         def capture(server, serial):
+            self.assertEqual(server.status["completion_error"], "")
             server.set_status(report_name='android/run/evidence.jsonl')
             raise OSError('sample failure')
         args = SimpleNamespace(port=8080, output='unused', no_browser=True)

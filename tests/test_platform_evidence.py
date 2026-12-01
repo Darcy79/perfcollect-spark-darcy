@@ -99,6 +99,23 @@ class OwnedArchiveTests(unittest.TestCase):
         from owned_evidence_fixture import write_owned_report
         report,rows=write_owned_report(Path(self.temp.name)/'long', segment_count=10601)
         self.assertTrue(evidence_status(report,rows)['complete'])
+        from capture_storage import compress_closed_file
+        from harmony_backend import HarmonyBackend
+        archive=rows[-1]['payload']['spool_archive']
+        raw_path=report.parent/'owned-raw/raw.bin'
+        self.assertFalse(compress_closed_file(raw_path,expected_sha256='incorrect'))
+        self.assertTrue(raw_path.is_file())
+        backend=HarmonyBackend.__new__(HarmonyBackend)
+        backend.configure_capture_output(report)
+        end=dict(rows[-1]['payload'], status='cancelled', termination_kind='user_stop',
+                 remote_cleanup='owned_exit_observed', transport={'local_process_reaped':True})
+        backend._pack_closed_spool(rows[0]['session_id'],dict(end,status='failed'))
+        self.assertTrue(raw_path.is_file())
+        self.assertTrue(compress_closed_file(raw_path,expected_sha256=archive['files'][0]['sha256']))
+        self.assertTrue(evidence_status(report,rows)['complete'])
+        backend._pack_closed_spool(rows[0]['session_id'],end)
+        self.assertTrue((raw_path.parent/'segments.jsonl.gz').is_file())
+        self.assertTrue(evidence_status(report,rows)['complete'])
         raw=rows[2]['payload']['raw_evidence']
         ref=json.loads(raw['text'])
         ref['owned_spool_ref']['through_segment']['offset']+=1

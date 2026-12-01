@@ -1,3 +1,4 @@
+import gzip
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +7,7 @@ import unittest
 from platforms.android.android_aggregation import SampleAggregator
 from platforms.android.android_frame_history import restore_android_frame_intervals
 from platforms.android.android_sampling import android_record_sink, project_android_recording
+from capture_storage import report_detail_path
 from platform_capture import read_report_rows
 from sampling import MetricMailbox
 
@@ -151,3 +153,21 @@ class HistoryIntervalsTests(unittest.TestCase):
         rows = read_report_rows(self.report, verify_evidence=False)
         self.assertEqual(rows[1]["frame_intervals_ns"], [30, 40])
         self.assertEqual(self.report.read_text(encoding="utf-8"), original)
+
+    def test_public_chart_reader_restores_nested_gzip_sidecar_and_prefers_plain_when_present(self):
+        original = "".join(json.dumps(row) + "\n" for row in self.rows)
+        self.report.write_text(original, encoding="utf-8")
+        sidecar = Path(report_detail_path(self.report, ".samples.jsonl.gz", create_directory=True))
+        content = "".join(json.dumps(row) + "\n" for row in self.samples).encode("utf-8")
+        sidecar.write_bytes(gzip.compress(content))
+        self.assertEqual(read_report_rows(self.report, verify_evidence=False)[1]["frame_intervals_ns"], [30, 40])
+        self.sidecar.write_bytes(b"{}\n")
+        self.assertNotIn("frame_intervals_ns", read_report_rows(self.report, verify_evidence=False)[1])
+        self.assertEqual(self.report.read_text(encoding="utf-8"), original)
+
+    def test_truncated_gzip_never_projects_already_read_samples(self):
+        sidecar = self.sidecar.with_suffix(".jsonl.gz")
+        content = "".join(json.dumps(row) + "\n" for row in self.samples).encode("utf-8")
+        sidecar.write_bytes(gzip.compress(content)[:-6])
+        restore_android_frame_intervals(self.report, self.rows)
+        self.assertNotIn("frame_intervals_ns", self.rows[1])

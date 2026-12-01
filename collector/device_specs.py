@@ -59,12 +59,26 @@ def nominal_ram(platform, model):
         return _result(entry)
     except (OSError,ValueError):return {}
 
-def android_ddr_ram(raw):
-    match=re.fullmatch(r'\s*(\d+)\s*(GB|G|MB)\s*',raw or '',re.I)
-    if not match:return {}
-    n=int(match[1]);unit=match[2].upper()
-    if unit=='MB':
-        if n%1024:return {}
-        n//=1024
-    if not 0<n<=256:return {}
-    return {'ram_nominal_gb':n,'ram_nominal_source':'getprop ro.boot.ddr_size'}
+# Integer display tiers in the explicit units understood by Android FileUtils.parseSize.
+_DDR_UNITS_PER_GB = {
+    "G": (1,), "GB": (1,), "GI": (1,), "GIB": (1,),
+    "M": (1000,), "MB": (1000, 1024),  # Keep the existing firmware MB convention.
+    "MI": (1024,), "MIB": (1024,),
+    "K": (1000**2,), "KB": (1000**2,),
+    "KI": (1024**2,), "KIB": (1024**2,),
+    "B": (1000**3, 1024**3),
+}
+
+
+def android_ddr_ram(raw, *, source="getprop ro.boot.ddr_size"):
+    match = re.fullmatch(r"\s*([0-9]{1,12})\s*([A-Za-z]{1,3})\s*", raw or "")
+    if not match:
+        return {}
+    quantity, unit = int(match[1]), match[2].upper()
+    tiers = {
+        quantity // scale for scale in _DDR_UNITS_PER_GB.get(unit, ())
+        if quantity % scale == 0 and 0 < quantity // scale <= 256
+    }
+    if len(tiers) != 1:
+        return {}
+    return {"ram_nominal_gb": tiers.pop(), "ram_nominal_source": source}

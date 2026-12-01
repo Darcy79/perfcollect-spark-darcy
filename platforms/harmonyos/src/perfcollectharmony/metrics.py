@@ -58,13 +58,11 @@ SCALAR_FIELDS: dict[str, tuple[str, str, str]] = {
     "therm_shell_frame_c": ("shell_frame", "C", "device"),
     "therm_shell_back_c": ("shell_back", "C", "device"),
     "therm_system_h_c": ("system_h", "C", "device"),
-    "therm_npu_c": ("npu_thermal", "C", "device"),
     "therm_battery_c": ("Battery", "C", "device"),
     "gpu_load": ("gpuLoad", "%", "device"),
     "gpu_cur_freq": ("gpuFrequency", "Hz", "device"),
-    "therm_gpu_c": ("gpu", "C", "device"),
-    "therm_cluster0_c": ("cluster0", "C", "device"),
 }
+_EVIDENCE_ONLY_FIELDS = {'npu_thermal', 'gpu', 'cluster0'}
 
 CORE_FIELD = re.compile(
     r"^cpu(\d+)(Usage|Frequency|_curFrequency|idleUsage|ioWaitUsage|irqUsage|"
@@ -176,7 +174,7 @@ def map_round(
                       package_provided=package_provided)
         for name, (source, unit, scope) in SCALAR_FIELDS.items()
     }
-    mapped_sources = {source for source, _, _ in SCALAR_FIELDS.values()}
+    mapped_sources = {source for source, _, _ in SCALAR_FIELDS.values()} | _EVIDENCE_ONLY_FIELDS
 
     intervals = _metric(fields, "fpsJitters", "ns", "unknown", source_version,
                         package_provided=package_provided)
@@ -214,8 +212,8 @@ def map_round(
 
     for name, item in metrics.items():
         item['source_version_reason'] = (source_version_reason or 'not_observed') if source_version == 'unknown' else None
-        if name in ('gpu_load', 'gpu_cur_freq', 'therm_gpu_c', 'net_up_delta', 'net_down_delta',
-                    'frame_intervals_ns', 'therm_battery_c', 'therm_cluster0_c'):
+        if name in ('gpu_load', 'gpu_cur_freq', 'net_up_delta', 'net_down_delta',
+                    'frame_intervals_ns', 'therm_battery_c'):
             item['semantic_source'] = 'huawei_smartperf_guidelines'
         if name in ('net_up_delta', 'net_down_delta'):
             item['statistic'] = 'native_rate'

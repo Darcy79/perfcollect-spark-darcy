@@ -44,19 +44,19 @@ def assert_updated_smartperf_mapping(test, historical, current):
     new_fields = {
         'gpu_load': ('gpuLoad', '%'),
         'gpu_cur_freq': ('gpuFrequency', 'Hz'),
-        'therm_gpu_c': ('gpu', 'C'),
         'therm_battery_c': ('Battery', 'C'),
-        'therm_cluster0_c': ('cluster0', 'C'),
         'net_up_delta': ('networkUp', 'bytes/s'),
         'net_down_delta': ('networkDown', 'bytes/s'),
     }
-    changed = new_fields.keys() | {'frame_intervals_ns', 'power_battery_pct', 'cluster0'}
+    removed = {'therm_gpu_c', 'therm_cluster0_c', 'therm_npu_c', 'raw_gpu', 'raw_cluster0', 'raw_npu_thermal'}
+    changed = new_fields.keys() | removed | {'frame_intervals_ns', 'power_battery_pct', 'cluster0'}
     before = historical['metrics']
     actual = current['metrics']
     test.assertEqual({k: v for k, v in before.items() if k not in changed},
                      {k: v for k, v in actual.items() if k not in changed})
     test.assertNotIn('power_battery_pct', actual)
     test.assertNotIn('cluster0', actual)
+    test.assertTrue(removed.isdisjoint(actual))
     source = historical['raw_fields']
     for key, (field, unit) in new_fields.items():
         metric = actual[key]

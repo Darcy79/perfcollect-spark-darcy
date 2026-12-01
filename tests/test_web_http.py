@@ -382,6 +382,16 @@ class TestWebHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
             self.assertIn(Path(path).parent.name + "/_details/" + nested.name, archive.namelist())
+        import gzip
+        compressed = nested.with_name(nested.name + ".gz")
+        compressed.write_bytes(gzip.compress(nested.read_bytes()))
+        nested.unlink()
+        _, packed_result = self.request_json("GET", endpoint)
+        self.assertEqual(packed_result, result)
+        code, _, body = self.request("GET", "/api/zip?" + urlencode({"name": name}))
+        self.assertEqual(code, 200)
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertIn(Path(path).parent.name + "/_details/" + compressed.name, archive.namelist())
         for bad in ("../outside.jsonl", name[:-6] + ".samples.jsonl", "C:/outside.jsonl"):
             _, result = self.request_json("GET", "/api/sample-detail?" + urlencode({"name": bad}))
             self.assertIn("error", result)

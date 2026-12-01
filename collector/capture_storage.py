@@ -1,15 +1,20 @@
 """公共采集目录布局。平台标识只用于分区，不表示后端已可用。"""
 
+import gzip
+import hashlib
 import os
 import re
+import tempfile
+import zlib
 from dataclasses import dataclass
+from pathlib import Path
 
 
 PLATFORMS = frozenset(("android", "ios", "harmonyos"))
 
 
 DETAILS_DIRECTORY = "_details"
-DETAIL_SUFFIXES = (".annotations.json", ".events.jsonl", ".samples.jsonl", ".crash.log", ".evidence.json")
+DETAIL_SUFFIXES = (".annotations.json", ".events.jsonl", ".samples.jsonl", ".samples.jsonl.gz", ".crash.log", ".evidence.json")
 
 
 def report_detail_path(report, suffix, *, create_directory=False):
@@ -27,6 +32,71 @@ def report_detail_path(report, suffix, *, create_directory=False):
     if create_directory and path == nested:
         os.makedirs(directory, exist_ok=True)
     return path
+
+
+def existing_sample_detail(report):
+    plain = report_detail_path(report, ".samples.jsonl")
+    if os.path.exists(plain):
+        return plain
+    packed = report_detail_path(report, ".samples.jsonl.gz")
+    return packed if os.path.exists(packed) else plain
+
+
+def open_detail_text(path):
+    opener = gzip.open if str(path).endswith(".gz") else open
+    return opener(path, "rt", encoding="utf-8")
+
+
+def compress_closed_file(path, *, expected_bytes=None, expected_sha256=None):
+    """Compress an exclusively owned, closed file. Publication precedes retirement."""
+    path = Path(path)
+    packed = path.with_name(path.name + ".gz")
+    temporary = None
+    try:
+        if path.is_symlink() or not path.is_file() or packed.exists():
+            return False
+        before = path.stat()
+        if expected_bytes is not None and before.st_size != expected_bytes:
+            return False
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as output:
+            temporary = Path(output.name)
+            digest = hashlib.sha256()
+            with path.open("rb") as source, gzip.GzipFile(filename="", mode="wb", fileobj=output,
+                                                          compresslevel=1, mtime=0) as writer:
+                for block in iter(lambda: source.read(1024*1024), b""):
+                    writer.write(block)
+                    digest.update(block)
+            output.flush()
+            os.fsync(output.fileno())
+        if temporary.stat().st_size >= before.st_size:
+            return False
+        if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+            return False
+        with gzip.open(temporary, "rb") as check:
+            restored = hashlib.sha256()
+            for block in iter(lambda: check.read(1024*1024), b""):
+                restored.update(block)
+            if restored.digest() != digest.digest():
+                return False
+        after = path.stat()
+        if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            return False
+        if os.name == "nt":
+            # Windows rename publishes the new file without replacing an existing one.
+            os.rename(temporary, packed)
+            temporary = None
+        else:
+            os.link(temporary, packed)
+        path.unlink()
+        return True
+    except (OSError, EOFError, zlib.error):
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def report_partition(name):

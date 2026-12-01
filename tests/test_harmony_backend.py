@@ -1,4 +1,5 @@
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -254,6 +255,35 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.assertEqual(result['label_diagnostics'], native['label_diagnostics'])
         result['label_query']['state'] = 'changed'
         self.assertEqual(native['label_query']['state'], 'queried')
+
+    def test_preparation_wifi_recovers_selected_phone_once(self):
+        serial = '192.168.10.249:65512'
+        self.backend._wifi_selection = (serial, 'verified-id')
+        self.backend._wifi_query_lock = threading.Lock()
+        self.backend.connect_endpoint = Mock()
+        self.backend._physical_identity = Mock(return_value='verified-id')
+        offline = {'status':'failed', 'failure':{'code':'device_unavailable'}}
+        ready = {'status':'complete', 'apps':[{'package':'example.app','pids':[17]}]}
+        self.backend.adapter.apps.side_effect = [offline, ready, offline, offline]
+        self.assertTrue(self.backend.apps(serial)['ok'])
+        result = self.backend.application_readiness(serial, 'example.app', threading.Event(), force=True)
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.backend.connect_endpoint.call_count, 2)
+        self.backend.connect_endpoint.assert_called_with(serial)
+        self.assertEqual(self.backend.adapter.apps.call_count, 4)
+
+    def test_preparation_wifi_blocks_changed_identity_until_reselection(self):
+        serial = '192.168.10.249:65512'
+        self.backend._wifi_selection = (serial, 'original')
+        self.backend._wifi_query_lock = threading.Lock()
+        self.backend.connect_endpoint = Mock()
+        self.backend._physical_identity = Mock(return_value='different')
+        self.backend.adapter.apps.return_value = {'status':'failed', 'failure':{'code':'device_unavailable'}}
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, '身份'):
+                self.backend.apps(serial)
+        self.backend.connect_endpoint.assert_called_once_with(serial)
+        self.backend.adapter.apps.assert_called_once()
 
     def test_application_readiness_reuses_catalog_then_refreshes_only_process_snapshot(self):
         import threading

@@ -20,7 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
 from perfcollectharmony.hdc import bounded_runner
-from perfcollectharmony.raw_spool import verify_owned_spool_archive
+from perfcollectharmony.raw_spool import open_owned_spool_file, verify_owned_spool_archive
 from tools.probe_owned_n60 import synthetic_inputs, synthetic_transport
 
 
@@ -80,10 +80,11 @@ def check_inline_raw(rows):
 
 
 def check_indexed_raw(folder):
-    index = [json.loads(line) for line in (folder / 'segments.jsonl').read_bytes().splitlines()]
     offset = 0
-    with (folder / 'raw.bin').open('rb') as raw:
-        for i, segment in enumerate(index):
+    with (open_owned_spool_file(folder, 'segments.jsonl') as index,
+          open_owned_spool_file(folder, 'raw.bin') as raw):
+        for i, line in enumerate(index):
+            segment = json.loads(line)
             assert (segment['segment_id'], segment['offset']) == (i, offset)
             payload = raw.read(segment['bytes'])
             assert (len(payload), hashlib.sha256(payload).hexdigest()) == (
@@ -226,7 +227,8 @@ def replay_one(modules, directory, definition):
         assert raw_bytes == archive['indexed_raw_bytes']
         shutil.copytree(folder, history / folder.name)
         files = evidence_module.archive_files(history / 'report.jsonl', saved)
-        assert {p.name for p in files} == {'raw.bin', 'segments.jsonl', 'manifest.json'}
+        assert len(files) == 3 and any(path.name == 'manifest.json' for path in files)
+        assert {p.name.removesuffix('.gz') for p in files} == {'raw.bin', 'segments.jsonl', 'manifest.json'}
         evidence = evidence_module.evidence_status(history / 'report.jsonl', saved)
         assert evidence['complete'] == archive['raw_complete']
         if case == 'natural60':

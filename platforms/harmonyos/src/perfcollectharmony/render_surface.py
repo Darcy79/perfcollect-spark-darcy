@@ -109,6 +109,50 @@ def _boundary(previous, connect_key, layer):
     return 'same_observed_layer'
 
 
+def _query(client_method, connect_key, args, *, stop_event, deadline_s, durations, phase):
+    options = {'stop_event': stop_event}
+    if deadline_s is not None:
+        remaining = deadline_s - time.monotonic()
+        if remaining <= 0:
+            return None
+        options['timeout_s'] = min(3, remaining)
+    started_ns = time.monotonic_ns()
+    try:
+        return client_method(connect_key, *args, **options)
+    finally:
+        durations[phase] = time.monotonic_ns() - started_ns
+
+
+def _read_timestamps(client, connect_key, layer_name, *, stop_event, deadline_s, durations):
+    timing = _query(client.render_service_surface_timing, connect_key, (layer_name,), stop_event=stop_event,
+                    deadline_s=deadline_s, durations=durations, phase='timestamps')
+    if stop_event is not None and stop_event.is_set():
+        return {'status': 'cancelled'}
+    if timing is None:
+        return {'status': 'recheck_deadline_elapsed'}
+    if not timing.ok:
+        return {'status': 'timing_query_failed'}
+    found, pairs, frame_records = _timestamp_pairs(timing.stdout, layer_name)
+    return {'timestamp_pairs': pairs, 'read_host_monotonic_ns': timing.received_host_monotonic_ns,
+            'frame_records': frame_records,
+            'status': 'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing'}
+
+
+def read_wagame_surface_timestamps(client, connect_key, layer_name, *, stop_event, deadline_s):
+    """Read a previously observed exact name; this provides no fresh layer or queue identity."""
+    if not isinstance(connect_key, str) or not connect_key or deadline_s is None:
+        raise ValueError('explicit HDC connect key and deadline required')
+    validate_game_surface_name(layer_name)
+    durations = {'enumeration': None, 'timestamps': None}
+    if stop_event is not None and stop_event.is_set():
+        return {'status': 'cancelled', 'command_durations_ns': durations}
+    result = _read_timestamps(client, connect_key, layer_name, stop_event=stop_event,
+                              deadline_s=deadline_s, durations=durations)
+    if result['status'] == 'observed' and result['frame_records'] is None:
+        result = {'status': 'ambiguous_layer_section'}
+    return {**result, 'command_durations_ns': durations}
+
+
 def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=None, stop_event=None, deadline_s=None):
     """Enumerate once, then query at most one unambiguous name from this enumeration."""
     if not isinstance(connect_key, str) or not connect_key:
@@ -123,20 +167,9 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
     if stop_event is not None and stop_event.is_set():
         return result
 
-    def query(phase, method, *args):
-        options = {'stop_event': stop_event}
-        if deadline_s is not None:
-            remaining = deadline_s - time.monotonic()
-            if remaining <= 0:
-                return None
-            options['timeout_s'] = min(3, remaining)
-        started_ns = time.monotonic_ns()
-        try:
-            return method(connect_key, *args, **options)
-        finally:
-            result['command_durations_ns'][phase] = time.monotonic_ns() - started_ns
-
-    surfaces = query('enumeration', client.render_service_surfaces)
+    durations = result['command_durations_ns']
+    surfaces = _query(client.render_service_surfaces, connect_key, (), stop_event=stop_event,
+                      deadline_s=deadline_s, durations=durations, phase='enumeration')
     if stop_event is not None and stop_event.is_set():
         return result
     if surfaces is None:
@@ -171,15 +204,5 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
     if stop_event is not None and stop_event.is_set():
         return result
     result.update(layer=layer, boundary=_boundary(previous, connect_key, layer), buffer_queue_id=queue)
-    timing = query('timestamps', client.render_service_surface_timing, layer_name)
-    if stop_event is not None and stop_event.is_set():
-        return result
-    if timing is None:
-        return {**result, 'status': 'recheck_deadline_elapsed'}
-    if not timing.ok:
-        return {**result, 'status': 'timing_query_failed'}
-    found, pairs, frame_records = _timestamp_pairs(timing.stdout, layer_name)
-    return {**result, 'timestamp_pairs': pairs, 'read_host_monotonic_ns': timing.received_host_monotonic_ns,
-            'frame_records': frame_records,
-            'status': (
-        'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing')}
+    return {**result, **_read_timestamps(client, connect_key, layer_name, stop_event=stop_event,
+                                       deadline_s=deadline_s, durations=durations)}

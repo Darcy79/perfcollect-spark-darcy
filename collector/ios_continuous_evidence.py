@@ -2,6 +2,8 @@
 """Streaming physical validation of a completed segmented capture; no device."""
 import hashlib
 import json
+import shutil
+import tempfile
 from pathlib import Path
 import re
 from collections import OrderedDict
@@ -156,7 +158,7 @@ def _link(path):
     return path.is_symlink() or getattr(path,'is_junction',lambda:False)()
 
 
-def _capture_files(folder,request):
+def _capture_files(folder,request,*,bundled=False):
     from ios_continuous_contract import validate_request
     policy=validate_request(request)['continuous'];total=0;found=[];names=set()
     compact=policy['schema_version']==2
@@ -165,6 +167,13 @@ def _capture_files(folder,request):
         if _link(path):raise ValueError('continuous archive link/reparse point')
         if not path.is_file():continue
         parts=path.relative_to(folder).parts
+        if compact and parts[:2]==('source','continuous') and len(parts)>=3:
+            # A filesystem interruption can leave the writer's private staging
+            # files. Only the published representation belongs in an export.
+            if re.fullmatch(r'\.segments-(?:retired-[\w-]+|[\w-]+\.zip\.tmp)',parts[2]):
+                continue
+            if not bundled and parts[2:]==('segments.zip',) and (path.parent/'segments').is_dir():
+                continue
         allowed=False
         if len(parts)==1:allowed=parts[0] in OUTER_FILES
         elif parts in (('source','selection-timing.json'),('source','liveness-timing.json')):
@@ -182,6 +191,7 @@ def _capture_files(folder,request):
             local=parts[2:]
             if len(local)==1:
                 allowed=local[0] in ROOT_FILES or (compact and local[0] in WINDOW_FILES)
+                if bundled and compact and local==('segments.zip',):allowed=True
                 if compact and local[0]=='raw-window.bin' and path.stat().st_size>policy['raw_retention_bytes']:
                     raise ValueError('raw window exceeds session retention budget')
                 if compact and local[0]=='raw-window-index.json' and path.stat().st_size>RECORD_BYTES:
@@ -271,7 +281,56 @@ def _verify_compact(native,*,expect_complete=True):
     return verifier(native,expect_complete=expect_complete)
 
 
+def _segment_codec():
+    import sys
+    from platform_paths import PROJECT_ROOT
+    if str(PROJECT_ROOT) not in sys.path:sys.path.insert(0,str(PROJECT_ROOT))
+    from platforms.ios.src.perfcollectios import segment_bundle
+    return segment_bundle
+
+
+def _bundle_limits(request,receipt):
+    storage=request['continuous']['storage']
+    # Desktop manual profile allows at most six ten-minute capacity units.
+    capacity_units = 6
+    return {
+        'max_files':min(receipt['files_count'],storage['max_segments']*16+16,512*capacity_units*16+16),
+        'max_bytes':min(receipt['bytes'],storage['max_archive_bytes'],3*capacity_units*1024**3),
+    }
+
+
+def pack_completed_segments(folder,request,receipt):
+    if request['continuous']['schema_version']!=2:return False
+    native=folder/'source/continuous'
+    if not (native/'manifest.json').is_file():return False
+    return _segment_codec().pack_segments(native,**_bundle_limits(request,receipt))
+
+
 def archive_files(report,rows):
+    folder=Path(report).resolve().parent/'ios-continuous'
+    bundle=folder/'source/continuous/segments.zip'
+    if not bundle.exists() or (bundle.parent/'segments').is_dir():
+        return _verify_loose_files(report,rows)
+    request=rows[0]['continuous_request']
+    files,physical_bytes=_capture_files(folder,request,bundled=True)
+    terminal=next(row['payload'] for row in reversed(rows) if row.get('event')=='session_end')
+    if terminal.get('status')=='failed':raise ValueError('unexpected bundle in failed capture')
+    limits=_bundle_limits(request,terminal['continuous_archive'])
+    if physical_bytes-bundle.stat().st_size>limits['max_bytes']+16*1024**2:
+        raise ValueError('continuous evidence exceeds unpacking budget')
+    with tempfile.TemporaryDirectory(prefix='PerfCollect-ios-verify-') as temp:
+        shadow=Path(temp)/folder.name
+        for path in files:
+            if path==bundle:continue
+            dest=shadow/path.relative_to(folder)
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(path,dest)
+        _segment_codec().unpack_segments(bundle,shadow/'source/continuous/segments',**limits)
+        _verify_loose_files(Path(temp)/Path(report).name,rows)
+    return files
+
+
+def _verify_loose_files(report,rows):
     _,folder,terminal,_,files=_context(report,rows);native=folder/'source/continuous'
     if terminal.get('status')=='failed':
         # Preserve diagnostically useful raw prefixes; do not certify unknown tails.

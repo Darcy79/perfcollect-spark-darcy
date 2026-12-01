@@ -1,9 +1,13 @@
 """Exclusive bounded raw-byte journal; no device commands or full-stream buffer."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import gzip
 import hashlib
 import json
 import os
+import stat
+import zlib
 
 
 DEFAULT_SPOOL_SEGMENTS = 8192
@@ -11,6 +15,9 @@ DEFAULT_SPOOL_INDEX_BYTES = 4 * 1024 * 1024
 MAX_SPOOL_RAW_BYTES = 128 * 1024 * 1024
 MAX_SPOOL_SEGMENTS = 32768
 MAX_SPOOL_INDEX_BYTES = 8 * 1024 * 1024
+_SPOOL_FILE_LIMITS = {'raw.bin': MAX_SPOOL_RAW_BYTES, 'segments.jsonl': MAX_SPOOL_INDEX_BYTES,
+                      'manifest.json': 256 * 1024}
+_COMPRESSIBLE_FILES = frozenset(('raw.bin', 'segments.jsonl'))
 
 
 def validate_spool_limits(max_bytes, max_segments, max_index_bytes):
@@ -121,17 +128,54 @@ class RawSpool:
             finally:self.index.close()
 
 
+@contextmanager
+def open_owned_spool_file(directory, name):
+    """Open logical spool bytes, preferring the live/plain file over its gzip sidecar."""
+    if name not in _SPOOL_FILE_LIMITS:
+        raise ValueError('unknown owned spool logical file')
+    root = Path(directory)
+    if root.is_symlink():
+        raise ValueError('owned spool directory must not be a symlink')
+    path = root / name
+    compressed = False
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if name not in _COMPRESSIBLE_FILES:
+            raise
+        path = path.with_name(name + '.gz')
+        info = path.lstat()
+        compressed = True
+    limit = _SPOOL_FILE_LIMITS[name]
+    # Incompressible gzip input can be slightly larger than the logical file.
+    physical_limit = limit + max(65536, limit // 100) if compressed else limit
+    if not stat.S_ISREG(info.st_mode) or info.st_size > physical_limit:
+        raise ValueError('invalid owned spool archive file')
+    if not compressed:
+        with path.open('rb') as source:
+            yield source
+        return
+    try:
+        with gzip.open(path, 'rb') as source:
+            yield source
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError('invalid owned spool gzip file: ' + name) from exc
+
+
 def owned_spool_archive(directory,session_id):
     """Read finalized files only; portable relative names, no copying or writes."""
     if Path(directory).is_symlink():raise ValueError('owned spool directory must not be a symlink')
     root=Path(directory).resolve()
     files=[]
-    for name,limit in (('raw.bin',MAX_SPOOL_RAW_BYTES),('segments.jsonl',MAX_SPOOL_INDEX_BYTES),('manifest.json',256*1024)):
-        path=root/name
-        if path.is_symlink() or path.stat().st_size>limit:raise ValueError('invalid owned spool archive file')
-        digest=hashlib.sha256();size=0
-        with path.open('rb') as source:
-            for block in iter(lambda:source.read(262144),b''):digest.update(block);size+=len(block)
+    for name, limit in _SPOOL_FILE_LIMITS.items():
+        digest = hashlib.sha256()
+        size = 0
+        with open_owned_spool_file(root, name) as source:
+            for block in iter(lambda: source.read(min(262144, limit - size + 1)), b''):
+                size += len(block)
+                if size > limit:
+                    raise ValueError('owned spool archive logical file exceeds size limit: ' + name)
+                digest.update(block)
         files.append({'file':root.name+'/'+name,'bytes':size,'sha256':digest.hexdigest()})
     manifest=json.loads((root/'manifest.json').read_text(encoding='utf-8'))
     if manifest.get('format')!='harmony-raw-spool-v1':raise ValueError('invalid raw manifest format')

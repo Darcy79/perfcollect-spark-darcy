@@ -1665,5 +1665,6 @@ Promise.all(actionChecks).then(() => {
  const m={sys_mem_total_kb:{unit:'kB',scope:'device',source:'SP_daemon.memTotal',value:8*1024*1024}};
  eq(info(d,null,m).find(x=>x.label==='运行内存').value,'标称容量未确认','内核总内存不能冒充厂商标称');
  eq(d.ram_total_bytes,null,'内存展示不修改原始设备证据');
+ eq(info({ram_total_bytes:7978528768}).find(x=>x.label==='运行内存').value,'标称容量未确认','仅凭系统可见字节数不推算物理运存');
  eq(info(d,null,{sys_mem_total_kb:{...m.sys_mem_total_kb,source:'unknown'}}).find(x=>x.label==='运行内存').value,'标称容量未确认','未知来源不冒充设备运存');
 }

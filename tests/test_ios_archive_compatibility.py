@@ -63,6 +63,11 @@ class IOSArchiveCompatibilityTests(unittest.TestCase):
         window.write_bytes(b'retained')
         seal=seal_archive(root/'report','compact',folder,request)
         self.assertEqual(seal['format'],'ios-continuous-archive-v2')
+        # Interruption immediately after ZIP publication leaves both copies.
+        # The original segment tree must still yield the exact same receipt.
+        (native/'segments.zip').write_bytes(b'incomplete alternate representation')
+        (native/'.segments-interrupted.zip.tmp').write_bytes(b'private staging file')
+        self.assertEqual(seal_archive(root/'report','compact',folder,request),seal)
         with self.assertRaisesRegex(ValueError,'unlisted'):
             seal_archive(root/'report','compact',folder,request_for('compact',60))
 

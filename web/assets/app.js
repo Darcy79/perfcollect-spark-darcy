@@ -1085,7 +1085,6 @@
     }
     // ③ 分辨率行
     if (device.screen_resolution) lines.push({ label: '分辨率', value: device.screen_resolution });
-    // Device specifications use nominal capacity; kernel totals stay in metrics.
     if(Number.isFinite(device.ram_nominal_gb)&&device.ram_nominal_gb>0)
       lines.push({label:'运行内存',value:device.ram_nominal_gb+'G'});
     else if(Object.prototype.hasOwnProperty.call(device,'ram_total_bytes'))lines.push({label:'运行内存',value:'标称容量未确认'});
@@ -1861,12 +1860,12 @@
   }
 
   // ---------------- 统计栏 ----------------
-  function updateStats(charts, rows) {
+  function updateStats(charts, rows, options) {
     function put(id, text) { var el = document.getElementById(id); if (el) el.textContent = text; }
     // v61：FPS 统计栏附带缺数构成——区分"链路读取失败(probe_fail)"与"无渲染层(no_layer)"，
     // 避免只看到一条空白曲线却不知道缺了多少点、为什么缺（2026-09-11 事故复盘）
     put('stat-fps', 'FPS ' + statText(freshSeries(rows, 'fps', function (r) { return r.fps ? r.fps.fps : null; }), '').split(' · P95')[0] +
-        fpsMissingNote(rows) + fpsQualityNote(rows));
+        ((options && options.history) ? '' : fpsMissingNote(rows) + fpsQualityNote(rows)));
     put('stat-frametime', (hasFpsWindowSummary(rows) ? '帧时间P95(短窗峰值) ' : '帧时间P95 ') +
         statText(freshSeries(rows, 'fps', function (r) { return fpsMetric(r, 'frame_p95_ms'); }), 'ms', 1));
     put('stat-cpu', '进程CPU ' + statText(freshSeries(rows, 'cpu', function (r) { return r.cpu ? r.cpu.cpu_proc_pct : null; }), '%'));
@@ -2904,12 +2903,12 @@
     mem_native_heap_kb:'Native 堆 PSS',mem_arkts_heap_kb:'ArkTS 堆 PSS',
     mem_swap_pss_kb:'Swap PSS',mem_swap_kb:'Swap',
     mem_heap_size_kb:'堆容量',mem_heap_alloc_kb:'堆已分配',mem_heap_free_kb:'堆空闲',
-    gpu_cur_freq:'GPU 频率',therm_gpu_c:'GPU 温度',therm_battery_c:'电池温度',therm_cluster0_c:'CPU 温度（Cluster0）',
+    gpu_cur_freq:'GPU 频率',therm_battery_c:'电池温度',
     net_down_delta:'网络接收增量', net_up_delta:'网络发送增量',
     'network.process_rx_bytes':'进程网络累计接收', 'network.process_tx_bytes':'进程网络累计发送',
     'temperature.battery_c':'电池温度', therm_soc_c:'SoC 温度', therm_shell_back_c:'机身背面温度',
     therm_shell_front_c:'机身正面温度',therm_shell_frame_c:'机身边框温度',
-    therm_system_h_c:'系统传感器温度',therm_npu_c:'NPU 温度',gpu_load:'GPU 负载',
+    therm_system_h_c:'系统传感器温度',gpu_load:'GPU 负载',
     'gpu.device_utilization':'GPU设备利用率候选', 'gpu.renderer_utilization':'GPU Renderer候选', 'gpu.tiler_utilization':'GPU Tiler候选'
   };
   var keys = Object.keys(titles), owners = new Map();
@@ -2929,6 +2928,8 @@
     'temperature.battery_c': {version:1,label:'电池温度',group:'温度',color:'#ffab40',summary:['mean','max']}
   };
   function metricView(key, metric) {
+    // Older Harmony reports may carry their own view definitions for retired sensors.
+    if(key==='therm_gpu_c'||key==='therm_cluster0_c'||key==='therm_npu_c')return null;
     var v=metric && metric.view || builtinViews[key];
     if(!v || v.version!==1 || typeof v.label!=='string' || !v.label.length || v.label.length>120 ||
        typeof v.group!=='string' || !v.group.length || v.group.length>120 ||
@@ -3033,7 +3034,7 @@
     ['进程网络累计字节（非速率）', ['network.process_rx_bytes','network.process_tx_bytes'], ['#4dd0e1','#f06292']],
     ['网络流量', ['net_down_delta','net_up_delta'], ['#4dd0e1','#f06292']],
     ['温度', ['therm_soc_c','therm_shell_back_c','therm_shell_front_c','therm_battery_c','temperature.battery_c'], ['#ff7043','#aed581','#4fc3f7','#ffab40','#ffab40']],
-    ['其他温度传感器', ['therm_shell_frame_c','therm_system_h_c','therm_npu_c','therm_gpu_c','therm_cluster0_c'], ['#ffab40','#80cbc4','#b39ddb','#ef9a9a','#90caf9']],
+    ['其他温度传感器', ['therm_shell_frame_c','therm_system_h_c'], ['#ffab40','#80cbc4']],
     ['GPU 频率', ['gpu_cur_freq'], ['#80cbc4']],
     ['GPU 负载', ['gpu_load','gpu.device_utilization','gpu.renderer_utilization','gpu.tiler_utilization'], ['#b39ddb','#80cbc4','#ffab40','#f48fb1']]
   ];
@@ -3451,7 +3452,7 @@
           }
           var values=points.map(function(p){var v=p.values[item.key];return finite(v)?v/factor(m):null;});
           var statsText=window.PerfCharts.metricStatsText(values,' '+displayUnit(m),1);
-          if(item.key==='therm_cluster0_c'&&values.filter(finite).length&&values.filter(finite).every(function(v){return v===0;}))statsText='源持续返回 0°C · 有效性未确认';
+
           if(systemMemory(m)){var st=window.PerfCharts.valueStats(values);statsText='平均 '+memoryText(st.mean)+' · 最低 '+memoryText(st.min)+' · 最高 '+memoryText(st.max);}
           if(m.unit==='fps')statsText=statsText.split(' · P95')[0];
           return metricName(item.key,m,descriptors)+' '+statsText;}).join('  /  ');

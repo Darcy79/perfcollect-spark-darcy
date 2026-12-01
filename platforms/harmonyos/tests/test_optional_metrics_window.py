@@ -94,7 +94,7 @@ class OptionalMetricsWindowTests(unittest.TestCase):
                 ('sys_mem_total_kb',16000,'kB','device'),('sys_mem_free_kb',100,'kB','device'),
                 ('mem_gpu_kb',250,'kB','process'),('cpu_0_usage_pct',50,'%','device'),
                 ('fps',59,'fps','unknown'),('gpu_load',32.5,'%','device'),
-                ('gpu_cur_freq',279000000,'Hz','device'),('therm_gpu_c',41,'C','device'),
+                ('gpu_cur_freq',279000000,'Hz','device'),
                 ('net_up_delta',210,'bytes/s','device'),('net_down_delta',918,'bytes/s','device')):
             self.assertEqual((value,unit,scope),tuple(m[key][f] for f in ('value','unit','scope')))
             self.assertEqual('unverified',m[key]['semantic_status'])
@@ -144,7 +144,8 @@ class OptionalMetricsWindowTests(unittest.TestCase):
         self.collect(self.producer(fields={'gpu':'42','gpuLoad':'0','gpuPss':'250','networkUp':'0','fps':'0'}))
         m=self.samples()[0]['metrics']
         self.assertEqual((0,250),(m['gpu_load']['value'],m['mem_gpu_kb']['value']))
-        self.assertEqual(42,m['therm_gpu_c']['value'])
+        self.assertNotIn('therm_gpu_c',m)
+        self.assertEqual('42',self.samples()[0]['native']['raw_fields']['gpu'])
         self.assertEqual(0,m['net_up_delta']['value']);self.assertIsNone(m['net_up_delta']['reason_code'])
 
     def test_stop_timeout_target_failure_keep_acknowledged_optional_values(self):

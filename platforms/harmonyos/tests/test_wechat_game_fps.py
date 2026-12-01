@@ -75,9 +75,15 @@ class WechatGameFpsTests(unittest.TestCase):
             now += shot.get('delay', .025)
             return {**shot, 'read_host_monotonic_ns': int(now * NS)}
 
+        def direct(client, key, layer_name, *, stop_event, deadline_s):
+            self.assertEqual(LAYER, layer_name)
+            shot = observe(client, key, stop_event=stop_event, deadline_s=deadline_s)
+            return {key: value for key, value in shot.items() if key not in ('layer', 'buffer_queue_id')}
+
         worker.closed.wait = wait
         with (patch('perfcollectharmony.wechat_game_fps.time') as clock,
-              patch('perfcollectharmony.wechat_game_fps.observe_wagame_surface', side_effect=observe)):
+              patch('perfcollectharmony.wechat_game_fps.observe_wagame_surface', side_effect=observe),
+              patch('perfcollectharmony.wechat_game_fps.read_wagame_surface_timestamps', side_effect=direct)):
             clock.monotonic.side_effect = lambda: now
             clock.monotonic_ns.side_effect = lambda: int(now * NS)
             worker._run()
@@ -112,7 +118,55 @@ class WechatGameFpsTests(unittest.TestCase):
                 self.assertAlmostEqual(read_interval, recovered['native_window']['duration_ns'], delta=1)
                 self.assertAlmostEqual(NS / read_interval, recovered['value'])
                 self.assertNotIn('frame_interval_observation', recovered)
-                self.assertEqual([100], regular['frame_interval_observation']['intervals'])
+                if reason == 'no_game_surface':
+                    self.assertEqual(1, regular['native_window']['new_records'])
+                    self.assertNotIn('frame_interval_observation', regular)
+                else:
+                    self.assertEqual([100], regular['frame_interval_observation']['intervals'])
+
+    def test_direct_recheck_rejects_lookalike_history_and_faults_without_another_lookup(self):
+        baseline = self._ring(20, 10)
+        gap = read([], status='no_game_surface')
+        for rejected in (self._ring(20, 10), self._ring(30, 10), self._ring(30, 30, 20),
+                         {**self._ring(30, 20), 'frame_records': [(30, 200), (20, 200)]},
+                         {**self._ring(30, 20), 'frame_records': None},
+                         {'status': 'ambiguous_layer_section'}, {'status': 'timing_query_failed'}):
+            with self.subTest(rejected=rejected):
+                summary, calls, (_, missing) = self._drive_rechecks((baseline, gap, rejected))
+                self.assertEqual(3, len(calls))
+                self.assertEqual('no_game_surface', missing['reason_code'])
+                self.assertIsNone(missing['value'])
+                self.assertEqual(1, summary['counts']['no_game_surface']['failed'])
+        summary, calls, _ = self._drive_rechecks((baseline, {**gap, 'delay': 8},))
+        self.assertEqual(2, len(calls))
+        self.assertEqual(1, summary['counts']['no_game_surface']['skipped_no_baseline'])
+        summary, calls, _ = self._drive_rechecks((baseline, gap), stop_during_wait=True)
+        self.assertEqual(2, len(calls))
+        self.assertEqual(1, summary['counts']['no_game_surface']['cancelled_before_query'])
+
+    def test_fresh_enumeration_does_not_redeliver_a_direct_read(self):
+        resumed = self._ring(30, 20, 10)
+        _, calls, (_, direct, baseline, regular) = self._drive_rechecks((
+            self._ring(20, 10), read([], status='no_game_surface'), resumed, resumed, self._ring(40, 30, 20)))
+        self.assertEqual(5, len(calls))
+        self.assertEqual(1, direct['native_window']['new_records'])
+        self.assertNotIn('frame_interval_observation', direct)
+        self.assertEqual('no_new_records', baseline['reason_code'])
+        self.assertEqual(1, regular['native_window']['new_records'])
+        self.assertNotIn('frame_interval_observation', regular)
+
+    def test_reconfirmed_window_requires_original_identity_and_strict_direct_overlap(self):
+        resumed = self._ring(30, 20, 10)
+        for current, reason in ((self._ring(40, 30, queue='18'), 'layer_changed'),
+                                (self._ring(40, 20, 10), 'recheck_continuity_unverified'),
+                                ({**self._ring(40, 30), 'delay': 8}, 'first_window')):
+            with self.subTest(reason=reason):
+                _, calls, points = self._drive_rechecks((
+                    self._ring(20, 10), read([], status='no_game_surface'), resumed, current))
+                self.assertEqual(4, len(calls))
+                rejected = [point for point in points if point is not None][-1]
+                self.assertEqual(reason, rejected['reason_code'])
+                self.assertIsNone(rejected['value'])
 
     def test_persistent_no_new_records_back_off_and_keep_gaps(self):
         baseline = self._ring(20, 10)
@@ -209,13 +263,13 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertAlmostEqual(.025 * NS, waited['initial']['duration_ns'], delta=1)
 
         empty = {'status': 'no_game_surface', 'command_durations_ns': {'enumeration': 20_000_000, 'timestamps': None}}
-        retry = {**advanced, 'command_durations_ns': {'enumeration': 5_000_000, 'timestamps': 10_000_000}}
+        retry = {**advanced, 'command_durations_ns': {'enumeration': None, 'timestamps': 10_000_000}}
         summary, calls, _ = self._drive_rechecks((base, empty, retry))
         row = summary['window_timing']['slowest_work'][0]
         self.assertEqual(3, len(calls))
         self.assertAlmostEqual(.08 * NS, row['recheck_wait_ns'], delta=1)
         self.assertEqual((20_000_000, None), (row['initial']['enumeration_ns'], row['initial']['timestamps_ns']))
-        self.assertEqual((5_000_000, 10_000_000), (row['recheck']['enumeration_ns'], row['recheck']['timestamps_ns']))
+        self.assertEqual((None, 10_000_000), (row['recheck']['enumeration_ns'], row['recheck']['timestamps_ns']))
 
         failures = [{'status': 'surface_query_failed', 'delay': 2.5}] * 8
         summary, _, _ = self._drive_rechecks((base, {**advanced, 'delay': 1.5}, *failures))
@@ -231,12 +285,12 @@ class WechatGameFpsTests(unittest.TestCase):
                 (self._ring(30, 20, queue=None), 'layer_changed'),
                 ({**self._ring(30, 20), 'frame_records': [(30, 300), (10, 100)]}, 'recheck_continuity_unverified')):
             with self.subTest(reason=reason, queue=alternative['buffer_queue_id']):
-                summary, calls, (_, gap) = self._drive_rechecks((baseline, read([], status='no_game_surface'), alternative))
+                summary, calls, (_, gap) = self._drive_rechecks((baseline, baseline, alternative))
                 self.assertEqual(3, len(calls))
                 self.assertEqual(reason, gap['reason_code'])
                 self.assertIsNone(gap['value'])
                 self.assertNotIn('frame_interval_observation', gap)
-                self.assertEqual(1, summary['counts']['no_game_surface']['failed'])
+                self.assertEqual(1, summary['counts']['no_new_records']['failed'])
 
     def test_no_retry_when_stopped_out_of_time_or_reading_normally(self):
         baseline, good = self._ring(20, 10), self._ring(30, 20, 10)

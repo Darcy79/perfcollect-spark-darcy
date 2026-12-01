@@ -5,7 +5,7 @@ from collections import deque
 import threading
 import time
 
-from .render_surface import observe_wagame_surface
+from .render_surface import observe_wagame_surface, read_wagame_surface_timestamps
 
 WECHAT_PACKAGE = 'com.tencent.wechat'
 _PERIOD_S = 1.0
@@ -69,16 +69,10 @@ def _window(previous, current):
     return baseline, (None, stamp, elapsed, first_shared)
 
 
-def _present_intervals(previous, current, view):
-    """Use the actual ordered ring records, including any sentinel padding."""
-    if previous is None or view[0] is not None:
+def _present_overlap(before, after):
+    """Match the actual ordered ring records, including any sentinel padding."""
+    if not before or not after:
         return None
-    queue = current.get('buffer_queue_id')
-    before = previous.get('frame_records')
-    after = current.get('frame_records')
-    if queue is None or queue != previous.get('buffer_queue_id') or not before or not after:
-        return None
-    _, read_ns, window_ns, _ = view
     matches = [index for index, row in enumerate(after) if row == before[0]]
     if len(matches) != 1 or not matches[0]:
         return None
@@ -100,6 +94,20 @@ def _present_intervals(previous, current, view):
         previous_present = present
     if not intervals:
         return None
+    return recent, intervals, previous_present
+
+
+def _present_intervals(previous, current, view):
+    if previous is None or view[0] is not None:
+        return None
+    queue = current.get('buffer_queue_id')
+    if queue is None or queue != previous.get('buffer_queue_id'):
+        return None
+    overlap = _present_overlap(previous.get('frame_records'), current.get('frame_records'))
+    if overlap is None:
+        return None
+    recent, intervals, previous_present = overlap
+    _, read_ns, window_ns, _ = view
     return {
         'intervals': intervals, 'source': 'RenderService.wagame_buffer.presentTime',
         'scope': 'game_render_layer',
@@ -107,6 +115,25 @@ def _present_intervals(previous, current, view):
         'window_end_host_monotonic_ns': read_ns, 'window_duration_ns': window_ns,
         'present_records_newest_first': recent if len(recent) <= _MAX_TERMINAL_RECORDS_PER_WINDOW else None,
     }
+
+
+def _timestamp_overlap_window(previous_stamp, previous_read, current):
+    if current['status'] != 'observed':
+        return (current['status'], None, None, None)
+    stamp = current.get('read_host_monotonic_ns')
+    if type(stamp) is not int or not 0 < stamp - previous_stamp <= _MAX_WINDOW_NS:
+        return ('invalid_window_length', None, None, None)
+    before = previous_read.get('frame_records')
+    after = current.get('frame_records')
+    if before and after and after == before[:len(after)]:
+        return ('no_new_records', stamp, None, None)
+    overlap = _present_overlap(before, after)
+    if overlap is not None:
+        recent, _, _ = overlap
+        new_records = set(recent[:-1])
+        if len(new_records) == len(recent) - 1 and new_records.isdisjoint(before):
+            return (None, stamp, stamp - previous_stamp, len(new_records))
+    return ('recheck_continuity_unverified', stamp, None, None)
 
 
 def _fps_metric(reason, stamp, elapsed, count):
@@ -192,13 +219,16 @@ class WechatGameFps:
             self.closed.wait(min(remaining, 0.02))
         return not self.is_set()
 
-    def _observe(self, timings, phase, *, deadline_s=None):
+    def _observe(self, timings, phase, *, deadline_s=None, previous_name=None):
         started_ns = time.monotonic_ns()
         options = {'stop_event': self}
         if deadline_s is not None:
             options['deadline_s'] = deadline_s
         try:
-            read = observe_wagame_surface(self.client, self.key, **options)
+            if previous_name is None:
+                read = observe_wagame_surface(self.client, self.key, **options)
+            else:
+                read = read_wagame_surface_timestamps(self.client, self.key, previous_name, **options)
         except (OSError, ValueError):
             read = {'status': 'render_query_failed'}
         commands = read.get('command_durations_ns', {})
@@ -209,6 +239,9 @@ class WechatGameFps:
     def _recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings):
         now = time.monotonic()
         if previous is None or not previous[0][-1]:
+            outcome = 'skipped_no_baseline'
+        elif view[0] == 'no_game_surface' and (not previous_read.get('frame_records')
+                                               or time.monotonic_ns() - previous[1] >= _MAX_WINDOW_NS):
             outcome = 'skipped_no_baseline'
         elif now < self.next_recheck:
             outcome = 'skipped_backoff'
@@ -230,8 +263,18 @@ class WechatGameFps:
             self._record_gap(read, view, 'skipped_budget')
             return read, baseline, view, False
         deadline = min(round_deadline, now + _RECHECK_MAX_QUERY_S)
-        retry = self._observe(timings, 'recheck', deadline_s=deadline)
-        rebaseline, revised = _window(previous, retry)
+        direct = view[0] == 'no_game_surface'
+        if direct:
+            remaining = (_MAX_WINDOW_NS - (time.monotonic_ns() - previous[1])) / 1e9
+            if remaining < _RECHECK_MIN_QUERY_S:
+                self._record_gap(read, view, 'skipped_budget')
+                return read, baseline, view, False
+            deadline = min(deadline, now + remaining)
+            retry = self._observe(timings, 'recheck', deadline_s=deadline, previous_name=previous[0][0])
+            rebaseline, revised = None, _timestamp_overlap_window(previous[1], previous_read, retry)
+        else:
+            retry = self._observe(timings, 'recheck', deadline_s=deadline)
+            rebaseline, revised = _window(previous, retry)
         finished = time.monotonic()
         evidence = _read_evidence(retry, revised)
         if self.is_set():
@@ -239,7 +282,7 @@ class WechatGameFps:
             return read, baseline, view, False
         if finished >= deadline or retry['status'] == 'recheck_deadline_elapsed':
             outcome = 'timed_out'
-        elif revised[0] is None and _present_intervals(previous_read, retry, revised) is not None:
+        elif revised[0] is None and (direct or _present_intervals(previous_read, retry, revised) is not None):
             outcome = 'recovered'
         else:
             outcome = 'failed'
@@ -257,12 +300,15 @@ class WechatGameFps:
             if _contradicts_layer(previous, retry):
                 return retry, None, view, False
             return read, baseline, view, False
+        if direct and outcome != 'recovered':
+            return read, baseline, view, False
         return retry, rebaseline, revised, outcome == 'recovered'
 
     def _run(self):
         previous = previous_read = None
         frame_contiguous = False
         retained_after_missing = False
+        direct_cursor = None
         last_start_ns = last_read_ns = last_wait_ns = last_work_ns = None
         while not self.is_set():
             start = time.monotonic()
@@ -279,7 +325,21 @@ class WechatGameFps:
                 retained_after_missing = False
             baseline, view = _window(previous, observed)
             recovered = False
-            if view[0] in _RECHECK_REASONS:
+            reconfirming = direct_cursor is not None and baseline is not None
+            if direct_cursor is not None:
+                verified, direct_read = direct_cursor
+                # The cursor carries no new identity and inherits the original verification's expiry.
+                if time.monotonic_ns() - verified[1] > _MAX_WINDOW_NS:
+                    direct_cursor = None
+                elif reconfirming:
+                    direct_cursor = None
+                    if baseline[0] == verified[0]:
+                        view = _timestamp_overlap_window(direct_read['read_host_monotonic_ns'], direct_read, observed)
+                    else:
+                        view = ('layer_changed', baseline[1], None, None)
+                elif view[0] not in _RETAINED_GAP_REASONS or _contradicts_layer(verified, observed):
+                    direct_cursor = None
+            if view[0] in _RECHECK_REASONS and not reconfirming:
                 observed, baseline, view, recovered = self._recheck(
                     previous, previous_read, observed, baseline, view, start + _PERIOD_S, timings)
             elif view[0] not in (None, 'first_window'):
@@ -290,7 +350,11 @@ class WechatGameFps:
                     self._record_gap(observed, view, 'not_eligible')
             # Recovery establishes a new baseline for subsequent frame intervals.
             # The FPS rate uses the real read interval, with no frame-time point for the interruption.
-            frame = _present_intervals(previous_read, observed, view) if frame_contiguous and not recovered else None
+            frame = (_present_intervals(previous_read, observed, view)
+                     if frame_contiguous and not recovered and not reconfirming else None)
+            if recovered and baseline is None:
+                direct_cursor = (previous[:2], {'read_host_monotonic_ns': view[1],
+                                               'frame_records': observed['frame_records']})
             retained_after_missing = (view[0] in _RETAINED_GAP_REASONS and previous is not None
                                       and bool(previous[0][-1]) and bool(previous_read.get('frame_records'))
                                       and not _contradicts_layer(previous, observed))
@@ -304,7 +368,7 @@ class WechatGameFps:
                 if self.is_set():
                     return
                 self._enqueue(view, frame, active_witness_ns=active_witness_ns)
-            read_ns = baseline[1] if baseline is not None else None
+            read_ns = baseline[1] if baseline is not None else view[1] if recovered else None
             if read_ns is not None:
                 timings['read_interval_ns'] = None if last_read_ns is None else read_ns - last_read_ns
                 last_read_ns = read_ns
