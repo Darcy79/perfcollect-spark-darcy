@@ -237,48 +237,16 @@ def main():
     threading.Thread(target=controls, daemon=True).start()
     sequence = 0
     ipc_lock = threading.Lock()
-    request = None
-    temperature_reader = temperature_cursor = network_reader = network_cursor = None
+    request = None if warmup else bootstrap
     def configure(capture_request):
-        nonlocal request, temperature_reader, temperature_cursor, network_reader, network_cursor
+        nonlocal request
         request = capture_request
-        if request.get('temperature_enabled') is True:
-            from perfcollectios import temperature_sidecar as temperature_reader
-            temperature_cursor = temperature_reader.Cursor()
-        if request.get('network_state_enabled') is True:
-            from perfcollectios import network_state_sidecar as network_reader
-            network_cursor = network_reader.Cursor()
-    if not warmup:
-        configure(bootstrap)
-    def temperatures():
-        nonlocal temperature_cursor
-        if temperature_reader is None:return
-        cursor,points=temperature_reader.read_committed_points(Path(request['output'])/'temperature',temperature_cursor)
-        for point in points:
-            seq=point['point_seq']
-            line=json.dumps({'temperature':point,'seq':seq},ensure_ascii=False,allow_nan=False)
-            if len(line.encode('utf8'))>128*1024:raise ValueError('Temperature IPC byte bound')
-            print(line,flush=True)
-            if acknowledgements.get(timeout=5)!={'temperature_ack':seq}:raise ValueError('Temperature ACK mismatch')
-        temperature_cursor=cursor
-    def networks():
-        nonlocal network_cursor
-        if network_reader is None:return
-        cursor,points=network_reader.read_committed_points(Path(request['output'])/'network-state',network_cursor)
-        for point in points:
-            seq=point['point_seq']
-            line=json.dumps({'network_state':point,'seq':seq},ensure_ascii=False,allow_nan=False)
-            if len(line.encode('utf8'))>4096:raise ValueError('Network IPC byte bound')
-            print(line,flush=True)
-            if acknowledgements.get(timeout=5)!={'network_state_ack':seq}:raise ValueError('Network ACK mismatch')
-        network_cursor=cursor
     def emit(point):
         # Delivery runs in its own executor while sources may still be starting.
         with ipc_lock:
             return emit_locked(point)
-    next_sidecar_check = 0.0
     def emit_locked(point):
-        nonlocal sequence, next_sidecar_check
+        nonlocal sequence
         line = json.dumps({'point': point, 'seq': sequence}, ensure_ascii=False, allow_nan=False)
         if len(line.encode('utf-8')) > 1024**2:
             raise ValueError('IPC point exceeds bound')
@@ -287,12 +255,6 @@ def main():
         if ack != {'ack': sequence}:
             raise ValueError('Public durable ACK mismatch')
         sequence += 1
-        # Sidecars have their own timestamps and terminal drain. Check their
-        # committed prefixes after the primary point is durable, at most 2 Hz.
-        if time.monotonic() >= next_sidecar_check:
-            temperatures()
-            networks()
-            next_sidecar_check = time.monotonic() + 0.5
         return True
     def accept_target(target):
         print(json.dumps({'owned_target':target},ensure_ascii=False,allow_nan=False),flush=True)
@@ -310,18 +272,6 @@ def main():
         print(json.dumps({'warmup_closed': terminal}, ensure_ascii=False), flush=True)
         exiting.set()
         return
-    temperatures()
-    networks()
-    if network_reader is not None:
-        directory=Path(request['output'])/'network-state'
-        if directory.exists():
-            sealed=network_reader.verify_seal(directory)
-            if sealed is None or network_cursor!=sealed[1]:raise ValueError('Network terminal prefix not fully delivered')
-    if temperature_reader is not None:
-        directory=Path(request['output'])/'temperature'
-        if directory.exists():
-            sealed=temperature_reader.verify_seal(directory)
-            if sealed is None or temperature_cursor!=sealed[1]:raise ValueError('Temperature terminal prefix not fully delivered')
     write(request['result_file'], result)
     print(json.dumps({'finished': True}), flush=True)
     exiting.set()

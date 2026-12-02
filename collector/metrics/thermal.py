@@ -15,6 +15,7 @@
 """
 
 import math
+import shlex
 
 BATTERY = "/sys/class/power_supply/battery"
 # sys 节点首次探测失败后的低频重试间隔。既避免不支持的 ROM 每轮多做
@@ -84,18 +85,17 @@ class ThermalCollector:
             return None
         return temp, volt
 
+    def _sample_sys(self, ts):
+        if not self._probe_sys(ts):
+            return None, None, None
+        temp = self._read_sys("temp") if self.base == BATTERY else None
+        return temp, self._read_sys("current_now"), self._read_sys("voltage_now")
+
     def sample(self, ts):
         result = {"temp_c": None, "current_ma": None, "voltage_v": None, "power_w": None}
 
-        temp = cur = vol = None
-        temperature_source = None
-        if self._probe_sys(ts):
-            if self.base == BATTERY:
-                temp = self._read_sys("temp")      # power_supply ABI: 0.1°C
-                if temp is not None:
-                    temperature_source = "battery_sysfs"
-            cur = self._read_sys("current_now")    # uA
-            vol = self._read_sys("voltage_now")    # uV
+        temp, cur, vol = self._sample_sys(ts)
+        temperature_source = "battery_sysfs" if temp is not None else None
 
         # 降级：仅采用单位已知且成功读取的电池温度。
         invalid_temp = temp is not None and not BATTERY_TEMP_MIN_C <= temp / 10 <= BATTERY_TEMP_MAX_C
@@ -126,3 +126,46 @@ class ThermalCollector:
         if result["temp_c"] is None and "error" not in result:
             result["error"] = "read_fail"
         return result
+
+
+BATTERY_SYS_FIELDS = ("temp", "current_now", "voltage_now")
+
+
+def battery_sys_command(base=BATTERY):
+    path = shlex.quote(base)
+    return ["sh", "-c", (
+        "for field in temp current_now voltage_now; do "
+        "  value=; "
+        f'  IFS= read -r value 2>/dev/null < {path}/"$field"; '
+        '  printf "%s=%s\\n" "$field" "$value"; '
+        "done"
+    )]
+
+
+class BatchedThermalCollector(ThermalCollector):
+    """Read battery sysfs in a single shell call, with per-field availability."""
+
+    def _sample_sys(self, ts):
+        if self.sys_unavailable and ts < self._next_sys_probe:
+            return None, None, None
+
+        values = {}
+        try:
+            out = self.adb.shell(battery_sys_command(self.base))
+        except Exception:
+            out = ""
+        for line in (out or "").splitlines():
+            name, _, field = line.partition("=")
+            if name not in BATTERY_SYS_FIELDS:
+                continue
+            try:
+                value = float(field.strip())
+            except ValueError:
+                continue
+            if math.isfinite(value):
+                values[name] = value
+
+        self.sys_unavailable = not values
+        self._next_sys_probe = ts + self.sys_reprobe_interval if self.sys_unavailable else 0.0
+        temp = values.get("temp") if self.base == BATTERY else None
+        return temp, values.get("current_now"), values.get("voltage_now")

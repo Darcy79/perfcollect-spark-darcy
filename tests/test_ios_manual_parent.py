@@ -7,10 +7,12 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from contextlib import nullcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'collector'))
 from ios_backend import IOSWorkerDeadline, run_worker
 from ios_continuous_backend import request_for
+from ios_public_sidecars import SidecarTail
 
 
 CHILD = r'''
@@ -61,7 +63,7 @@ send({'finished': True})
 
 
 class ManualParentTests(unittest.TestCase):
-    def run_case(self, scenario):
+    def run_case(self, scenario, *, lagging_journal=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / 'child.py'
@@ -69,6 +71,21 @@ class ManualParentTests(unittest.TestCase):
             stop = threading.Event()
             points = []
             processes = []
+            reading = threading.Event()
+            release = threading.Event()
+            temperatures = []
+
+            class Reader:
+                Cursor = int
+
+                def read_committed_points(self, directory, cursor, through=None):
+                    reading.set()
+                    if not release.wait(12):
+                        raise TimeoutError('Primary stream failed to release test journal')
+                    return (1, [{'point_seq': 0}]) if cursor == 0 else (1, [])
+
+                def verify_seal(self, directory):
+                    return {}, 1
             policy = request_for('offline-manual', coreprofile=True)
             policy['continuous'].update(startup_timeout_s=1 if scenario == 'startup' else 5, progress_timeout_s=3,
                 stop_grace_s=1, derive_grace_s=1, finalize_grace_s=1, parent_reap_grace_s=1)
@@ -78,6 +95,10 @@ class ManualParentTests(unittest.TestCase):
                 if value['index'] == 0:
                     self.assertEqual(value['pid'], processes[0].pid)
                 if value['index'] == 1:
+                    if lagging_journal:
+                        self.assertTrue(reading.is_set())
+                        self.assertFalse(temperatures)
+                        release.set()
                     stop.set()
                 return True
 
@@ -88,10 +109,18 @@ class ManualParentTests(unittest.TestCase):
                 processes.append(process)
                 return process
 
-            with patch('ios_backend.verify_sources'), patch('ios_backend.subprocess.Popen', side_effect=spawn):
+            def temperature(point):
+                temperatures.append(point['point_seq'])
+                return True
+
+            tails = patch('ios_backend.public_tails', return_value=[
+                SidecarTail('temperature', Reader(), root, temperature)
+            ]) if lagging_journal else nullcontext()
+            with tails, patch('ios_backend.verify_sources'), patch('ios_backend.subprocess.Popen', side_effect=spawn):
                 try:
                     result = run_worker(root, 'offline', 'com.synthetic.app', root / 'capture', stop,
-                        continuous_request=policy, on_point=point, on_selected=lambda _: True)
+                        continuous_request=policy, on_point=point, on_selected=lambda _: True,
+                        on_temperature=temperature if lagging_journal else None)
                 except Exception as exc:
                     diagnostics = root / 'capture' / 'stderr.log'
                     if diagnostics.is_file():
@@ -100,10 +129,12 @@ class ManualParentTests(unittest.TestCase):
                     raise
                 finally:
                     self.assertIsNotNone(processes[0].poll())
+            if lagging_journal:
+                self.assertEqual(temperatures, [0])
             return result, points
 
     def test_ready_and_early_points_preserve_live_progress_until_user_stop(self):
-        receipt, points = self.run_case('running')
+        receipt, points = self.run_case('running', lagging_journal=True)
         self.assertEqual(points, [0, 1])
         self.assertIsNone(receipt['public_owner_error'])
         self.assertEqual(receipt['result']['continuous']['stop_reason'], 'user_requested')

@@ -13,12 +13,18 @@ def create_resolver(adb, package, pattern, fixed_pid=None, fixed_name=None):
                        fixed_pid=fixed_pid, fixed_name=fixed_name)
 
 
-def create_target_collectors(adb, package, pattern, resolver):
-    # resolve() 由调用方先执行；温度属于设备，仍由 main 创建并跨目标保留。
+def create_process_collectors(adb, package, pattern, resolver):
     return {
         "fps": FpsCollector(adb, package, pattern, target_resolver=resolver),
         "cpu": CpuCollector(adb, resolver),
         "mem": MemCollector(adb, resolver, package, min_interval=0),
+    }
+
+
+def create_target_collectors(adb, package, pattern, resolver):
+    """Compatibility factory for callers of the original target-scoped interface."""
+    return {
+        **create_process_collectors(adb, package, pattern, resolver),
         "net": NetworkCollector(adb, resolver),
     }
 

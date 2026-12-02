@@ -5,10 +5,11 @@ from dataclasses import dataclass, field
 
 from adb import Adb, AdbError
 from adb_connection import describe_connection
-from android_backend import create_resolver, create_target_collectors
+from android_backend import create_process_collectors, create_resolver
 from device_info import probe_device_info
 from metrics.cpu import CpuCollector
-from metrics.thermal import ThermalCollector
+from metrics.network import DeviceNetworkCollector
+from metrics.thermal import BatchedThermalCollector
 from .android_network_state import snapshot_network_state
 
 
@@ -55,8 +56,8 @@ class AndroidDeviceMetadata:
 
 class AndroidPreparation:
     def __init__(self, *, adb_factory=Adb, connection_reader=describe_connection,
-                 resolver_factory=create_resolver, collectors_factory=create_target_collectors,
-                 thermal_factory=ThermalCollector, cores_reader=CpuCollector.probe_cores,
+                 resolver_factory=create_resolver, collectors_factory=create_process_collectors,
+                 thermal_factory=BatchedThermalCollector, cores_reader=CpuCollector.probe_cores,
                  device_reader=probe_device_info):
         self.adb_factory = adb_factory
         self.connection_reader = connection_reader
@@ -123,6 +124,7 @@ class AndroidPreparation:
             collectors = dict(self.collectors_factory(
                 connection.adb, package, process_pattern, resolver))
             self._checkpoint(cancelled, "after_collectors", connection)
+            collectors["net"] = DeviceNetworkCollector(connection.adb)
             collectors["therm"] = self.thermal_factory(connection.adb)
             self._checkpoint(cancelled, "after_thermal", connection)
             return PreparedAndroidTarget(package, process_pattern, resolver, pid, collectors)

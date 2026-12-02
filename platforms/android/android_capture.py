@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 
 from adb import AdbError
-from android_backend import configure_sampling
+from android_backend import configure_sampling, create_process_collectors
 from android_preparation import AndroidPreparation, AndroidPreparationCancelled
 from cpu_probe import validate_probe_options
 from android_runtime import AndroidRuntime
@@ -462,10 +462,10 @@ def _run_android_capture(args, on_config_error, cfg, sampler_intervals, package,
                                target_source=("user" if chosen_pid else "auto"))
 
                 # 热切换编排已从 main.py 收口到独立组件；目标相关采集器重建，
-                # therm 保留，切换事件仍在新目标可见前进入唯一 JsonlWriter。
+                # 设备网络和电池随会话保留，切换事件先于新目标可见。
                 target_switcher = TargetSwitcher(
                     adb, cfg, args.config, target_context, metric_mailbox,
-                    jsonl_writer, ui)
+                    jsonl_writer, ui, collectors_factory=create_process_collectors)
                 ui.set_switch_callback(target_switcher.apply)
 
             if session.is_stopping:

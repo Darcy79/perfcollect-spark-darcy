@@ -42,14 +42,19 @@ class SampleRecording:
             return
         try:
             sequence = self._sequence + 1
-            self.writer.write({
+            header = {
                 "event": "metric_sample", "seq": sequence, "metric": metric,
-                "backend": "adb_query", "target": target.package,
+                "backend": recording.get("backend", "adb_query"), "target": target.package,
                 "process_pattern": target.process_pattern,
                 "pid_observed_at_publish": target.pid,
                 "target_generation": target.generation,
-                "data": value, **recording,
-            })
+            }
+            def oversized_record(size):
+                return {**header, "timing": recording.get("timing", {}),
+                        "data": {"error": "sample_evidence_too_large", "bytes": size},
+                        "frames": {"available": False, "reason": "sample_evidence_too_large"}}
+            self.writer.write({**header, "data": value, **recording},
+                              oversized_record=oversized_record)
             self._sequence = sequence
         except Exception as error:
             # The main loop and close both surface this failure. A worker must

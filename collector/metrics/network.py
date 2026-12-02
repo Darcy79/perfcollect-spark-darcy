@@ -13,6 +13,73 @@
 """
 
 
+DEVICE_NETWORK_COMMAND = ("cat", "/proc/net/dev")
+
+
+def parse_interfaces(out):
+    """Parse one complete snapshot. A loopback-only snapshot has no usable interfaces."""
+    counters = {}
+    seen = set()
+    for line in (out or "").splitlines():
+        if ":" not in line:
+            continue
+        name, rest = line.split(":", 1)
+        name = name.strip()
+        fields = rest.split()
+        if not name or name in seen or len(fields) < 9:
+            return None
+        try:
+            rx, tx = int(fields[0]), int(fields[8])
+        except ValueError:
+            return None
+        if rx < 0 or tx < 0:
+            return None
+        seen.add(name)
+        if name != "lo":
+            counters[name] = (rx, tx)
+    return counters if seen else None
+
+
+class DeviceNetworkCollector:
+    """Track device network counters across report target changes."""
+
+    def __init__(self, adb):
+        self.adb = adb
+        self._last = None
+
+    def sample(self, ts):
+        result = {"rx_kbps": None, "tx_kbps": None, "scope": "device"}
+        try:
+            current = parse_interfaces(self.adb.shell(list(DEVICE_NETWORK_COMMAND)))
+        except Exception:
+            current = None
+        if current is None:
+            result["error"] = "read_fail"
+            return result
+
+        previous = self._last
+        if previous is not None and ts <= previous[0]:
+            return result
+        self._last = (ts, current)
+        if not current:
+            result["error"] = "no_interfaces"
+            return result
+        if previous is None:
+            return result
+        last_ts, last = previous
+        if current.keys() != last.keys():
+            result["error"] = "interface_changed"
+            return result
+
+        for index, field in enumerate(("rx_kbps", "tx_kbps")):
+            deltas = [counts[index] - last[name][index] for name, counts in current.items()]
+            if min(deltas) < 0:
+                result["error"] = "counter_reset"
+            else:
+                result[field] = round(sum(deltas) / (ts - last_ts) / 1024, 2)
+        return result
+
+
 class NetworkCollector:
     def __init__(self, adb, pid_resolver):
         self.adb = adb
@@ -25,26 +92,10 @@ class NetworkCollector:
             out = self.adb.shell(["cat", f"/proc/{pid}/net/dev"])
         except Exception:
             return None
-        rx = tx = 0
-        interfaces = 0
-        for line in out.splitlines():
-            if ":" not in line:
-                continue
-            name, rest = line.split(":", 1)
-            if name.strip() == "lo":
-                continue
-            fields = rest.split()
-            if len(fields) >= 9:
-                try:
-                    rx_bytes, tx_bytes = int(fields[0]), int(fields[8])
-                    if rx_bytes < 0 or tx_bytes < 0:
-                        return None
-                    rx += rx_bytes
-                    tx += tx_bytes
-                    interfaces += 1
-                except ValueError:
-                    return None
-        return (rx, tx) if interfaces else None
+        counters = parse_interfaces(out)
+        if not counters:
+            return None
+        return tuple(map(sum, zip(*counters.values())))
 
     def sample(self, ts):
         pid = self.pid_resolver.current_pid(ts)

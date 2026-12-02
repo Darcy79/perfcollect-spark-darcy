@@ -11,10 +11,11 @@ from device_info import parse_device_info, probe_device_info
 
 
 def device_output(sdk_release="13", prop="", bootconfig="", cmdline="", *,
-                  sdk="", framework=""):
+                  sdk="", framework="", hardware="", soc_model="", soc_manufacturer=""):
     return "\n__PDDEV__\n".join((
-        "MODEL-A", "", "test", "", "", "", "", sdk_release,
+        "MODEL-A", "", "test", "", hardware, "", "", sdk_release,
         "MemTotal:       7791532 kB", prop, bootconfig, cmdline, sdk, framework,
+        soc_model, soc_manufacturer,
     ))
 
 
@@ -149,3 +150,60 @@ class AndroidNominalRamTests(unittest.TestCase):
             info = probe_device_info(adb)
         self.assertNotIn("ram_nominal_source", info)
         adb._run.assert_not_called()
+
+
+class AndroidSocInfoTests(unittest.TestCase):
+    def test_soc_property_takes_precedence_in_same_shell(self):
+        adb = Mock()
+        adb.shell.return_value = device_output(
+            prop="8GB", sdk="34", hardware="Hardware: Qualcomm",
+            soc_model="SM8350", soc_manufacturer="Qualcomm",
+        )
+        info = probe_device_info(adb)
+        self.assertEqual(info["cpu_hardware"], "SM8350")
+        self.assertEqual(info["cpu_hardware_source"], "ro.soc.model")
+        self.assertEqual(info["soc_manufacturer"], "Qualcomm")
+        self.assertEqual(info["ram_nominal_gb"], 8)
+        adb.shell.assert_called_once()
+        adb._run.assert_not_called()
+        self.assertTrue(adb.shell.call_args.args[0][-1].endswith(
+            "getprop ro.soc.model; echo __PDDEV__; getprop ro.soc.manufacturer; :",
+        ))
+
+    def test_placeholder_model_falls_back_to_complete_hardware_value(self):
+        for placeholder in ("", " Unknown ", "N/A", "NOT  AVAILABLE", "null", "--"):
+            with self.subTest(value=placeholder):
+                info = parse_device_info(device_output(
+                    hardware="Hardware\t: Qualcomm Technologies, Inc\tSM8250",
+                    soc_model=placeholder, soc_manufacturer="Unavailable",
+                ))
+                self.assertEqual(info["cpu_hardware"], "Qualcomm Technologies, Inc SM8250")
+                self.assertEqual(info["cpu_hardware_source"], "/proc/cpuinfo: Hardware")
+                self.assertIsNone(info["soc_manufacturer"])
+
+    def test_missing_model_does_not_promote_manufacturer_to_model(self):
+        info = parse_device_info(device_output(
+            hardware="Hardware: unknown", soc_model="none", soc_manufacturer="Qualcomm",
+        ))
+        self.assertIsNone(info["cpu_hardware"])
+        self.assertIsNone(info["cpu_hardware_source"])
+        self.assertEqual(info["soc_manufacturer"], "Qualcomm")
+
+    def test_ram_probe_keeps_sdk_and_framework_segments_with_or_without_soc_properties(self):
+        for sdk, framework, source in (("34", "", "system"), ("33", "FRAMEWORK", "miui")):
+            for old_output in (False, True):
+                with self.subTest(sdk=sdk, old_output=old_output):
+                    adb = Mock()
+                    shell_out = device_output(
+                        hardware="Hardware: Qualcomm Technologies, Inc SM8250",
+                        sdk=sdk, framework=framework, soc_model="SM8250", soc_manufacturer="Qualcomm",
+                    )
+                    adb.shell.return_value = shell_out.rsplit("__PDDEV__", 2)[0] if old_output else shell_out
+                    adb._run.return_value = f"PERFCOLLECT_RAM_V1 {source} 8589934592"
+                    info = probe_device_info(adb)
+                    self.assertEqual(info["cpu_hardware"],
+                                     "Qualcomm Technologies, Inc SM8250" if old_output else "SM8250")
+                    self.assertEqual(info["ram_nominal_gb"], 8)
+                    self.assertEqual(info["ram_total_bytes"], 7791532 * 1024)
+                    adb.shell.assert_called_once()
+                    adb._run.assert_called_once()

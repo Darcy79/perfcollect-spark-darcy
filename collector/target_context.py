@@ -34,6 +34,8 @@ class TargetContext:
         self._collectors = dict(collectors)
         self._generation = 0
         self._record_sink = None
+        self._record_order = threading.Condition()
+        self._issued = self._completed = 0
         self._accepting = True
         self._stale_samples = 0
 
@@ -60,7 +62,7 @@ class TargetContext:
             return self._collectors[key], self._generation
 
     def set_record_sink(self, sink):
-        """Register before starting workers; called under the target ordering lock."""
+        """Register before starting workers; evidence follows publication order."""
         with self._lock:
             self._record_sink = sink
 
@@ -68,7 +70,11 @@ class TargetContext:
         """Reject late workers before closing writers, including timed-out reads."""
         with self._lock:
             self._accepting = False
-            return {"stale_samples_rejected": self._stale_samples}
+            issued = self._issued
+            stale = self._stale_samples
+        with self._record_order:
+            self._record_order.wait_for(lambda: self._completed == issued)
+        return {"stale_samples_rejected": stale}
 
     def publish_if_current(self, mailbox, key, value, sampled_at, generation,
                            recording=None, expected_identity=None):
@@ -83,10 +89,23 @@ class TargetContext:
             if expected_identity is not None and (target.pid, target.proc_name) != expected_identity:
                 self._stale_samples += 1
                 return False
-            if self._record_sink is not None:
-                self._record_sink(key, value, target, recording or {})
             mailbox.publish(key, value, sampled_at)
-            return True
+            sink = self._record_sink
+            if sink is None:
+                return True
+            ticket = self._issued
+            self._issued += 1
+        # Each producer owns at most one pending record. The immutable target
+        # snapshot travels with it; slow disk cannot hold the target/state lock.
+        with self._record_order:
+            self._record_order.wait_for(lambda: self._completed == ticket)
+        try:
+            sink(key, value, target, recording or {})
+        finally:
+            with self._record_order:
+                self._completed += 1
+                self._record_order.notify_all()
+        return True
 
     def record_event_if_current(self, writer, event, generation):
         """Order backend transitions with target_switch; reject stale worker events."""

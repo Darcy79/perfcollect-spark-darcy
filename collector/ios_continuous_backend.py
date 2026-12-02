@@ -119,16 +119,25 @@ class IOSContinuousBackend(IOSBackend):
         super().reset()
 
     def prepare(self, serial):
+        connection = getattr(self.adapter.transport, 'connection_type', None)
         with self._warmup_lock:
             lease = self._warmup
-            if lease is not None and (lease.serial != serial or
-                    getattr(self.adapter.transport, 'connection_type', None) != 'USB'):
+            if lease is not None and (lease.serial != serial or connection != 'USB'):
                 lease.cancel()
             else:
                 lease = None
         if lease is not None:
             lease.close()
-        return super().prepare(serial)
+        if connection != 'RemotePairing' or self._continuous_worker is not run_worker or self.execution != 'device_capture':
+            return super().prepare(serial)
+        # Device selection already fixed the UDID and endpoint. Open the existing
+        # capture lease alongside the catalog request; subscriptions begin on Start.
+        self.warmup(serial)
+        try:
+            return super().prepare(serial)
+        except BaseException:
+            self.close_warmup()
+            raise
 
     def _revalidate_owned_connection(self, serial, connection_type):
         with self._warmup_lock:

@@ -77,6 +77,36 @@ class TestTargetContext(unittest.TestCase):
         self.assertEqual(latest["fps"]["value"]["fps"], 60)
         self.assertEqual(state.package, "old.pkg")
 
+    def test_slow_evidence_allows_mailbox_to_advance_in_order(self):
+        entered, release, visible = (threading.Event() for _ in range(3))
+        recorded = []
+        def sink(key, value, target, recording):
+            if key == "fps":
+                entered.set()
+                release.wait(5)
+            recorded.append(key)
+        class Box(MetricMailbox):
+            def publish(self, key, value, sampled_at):
+                super().publish(key, value, sampled_at)
+                if key == "mem":
+                    visible.set()
+        box = Box()
+        self.context.set_record_sink(sink)
+        workers = [threading.Thread(target=self.context.publish_if_current,
+                                    args=(box, key, {}, 1, 0)) for key in ("fps", "mem")]
+        workers[0].start()
+        try:
+            self.assertTrue(entered.wait(2))
+            workers[1].start()
+            self.assertTrue(visible.wait(2))
+            self.assertIn("mem", self.context.snapshot_mailbox(box, ["mem"])[0])
+        finally:
+            release.set()
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(2)
+        self.assertEqual(recorded, ["fps", "mem"])
+
     def test_empty_package_is_rejected_without_state_change(self):
         with self.assertRaises(ValueError):
             self.context.switch_target(

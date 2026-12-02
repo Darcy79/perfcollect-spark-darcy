@@ -1,4 +1,5 @@
 """Shared iOS discovery, source admission and durable worker ownership."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 import hashlib
@@ -11,9 +12,10 @@ import sys
 import threading
 import time
 
-from ios_continuous_contract import MANUAL_READY_FORMAT, SIDECAR_POINT_LIMITS, SOURCES, parent_deadline_seconds, validate_request
+from ios_continuous_contract import MANUAL_READY_FORMAT, SOURCES, parent_deadline_seconds, validate_request
 from ios_continuous_pins import PINS
 from ios_device_specs import nominal_ram
+from ios_public_sidecars import public_tails
 from platform_paths import platform_root, use_backend_source
 
 
@@ -216,7 +218,10 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
     request_file = folder/'request.json'
     request_file.write_text(json.dumps(request,ensure_ascii=False),encoding='utf-8')
     point_limit=policy['limits']['max_points']
-    with _capture_worker(folder, request_file, stop, warmup, wireless_python) as worker:
+    tails = public_tails(root, folder / 'source', on_temperature,
+                        on_network_state if request.get('network_state_enabled') else None)
+    with ThreadPoolExecutor(max_workers=max(1, len(tails)), thread_name_prefix='ios-journal') as pool, \
+            _capture_worker(folder, request_file, stop, warmup, wireless_python) as worker:
         process, messages = worker.process, worker.messages
         started=time.monotonic()
         deadline = None if manual else started + timed_seconds
@@ -225,7 +230,7 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
         forced_stop_reason = None
         deadline_reason = 'worker_deadline'
         ready = finished = stop_sent = target_accepted = False
-        expected = temperature_seq = network_seq = 0
+        expected = 0
         while True:
             now = time.monotonic()
             if deadline is not None and now > deadline:
@@ -239,6 +244,9 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
                 process.stdin.write('{"stop":true}\n');process.stdin.flush();stop_sent=True
                 deadline = min(deadline, now + shutdown_grace) if deadline is not None else now + shutdown_grace
                 deadline_reason = forced_stop_reason or 'worker_stop_timeout'
+            if target_accepted and not finished:
+                for tail in tails:
+                    tail.poll(pool)
             try:message=messages.get(timeout=.1)
             except queue.Empty:continue
             if message is None:break
@@ -259,20 +267,6 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
                 # Let the source idle detector and normal close report first.
                 progress_deadline = time.monotonic() + policy['progress_timeout_s'] + shutdown_grace
                 process.stdin.write('{"ready_ack":true}\n');process.stdin.flush()
-            elif 'network_state' in message:
-                from ios_network_state import validate
-                if on_network_state is None or message.get('seq')!=network_seq:raise ValueError('Invalid network IPC sequence')
-                validate(message['network_state'],network_seq)
-                if on_network_state(message['network_state']) is not True:raise ValueError('Network receiver rejected point')
-                process.stdin.write(json.dumps({'network_state_ack':network_seq})+'\n');process.stdin.flush()
-                network_seq+=1
-            elif 'temperature' in message:
-                if (on_temperature is None or type(message.get('seq')) is not int or
-                        message['seq']!=temperature_seq or temperature_seq>=SIDECAR_POINT_LIMITS['temperature']):
-                    raise ValueError('Invalid temperature IPC sequence')
-                if on_temperature(message['temperature']) is not True:raise ValueError('Temperature receiver rejected point')
-                process.stdin.write(json.dumps({'temperature_ack':temperature_seq})+'\n');process.stdin.flush()
-                temperature_seq+=1
             elif 'point' in message:
                 if not target_accepted:raise ValueError('iOS point before target')
                 if message.get('seq')!=expected or expected>=point_limit:raise ValueError('iOS IPC point sequence')
@@ -293,9 +287,19 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
         except subprocess.TimeoutExpired as exc:
             raise IOSWorkerDeadline(deadline_reason if deadline is not None else 'worker_reap_timeout') from exc
         if process.returncode:raise RuntimeError('iOS worker失败，请查看原始诊断日志')
+        # The device owner has closed its sources. Reconcile every enabled
+        # journal with its seal before reporting success, even after live lag.
+        tail_errors = []
+        for tail in tails:
+            try:
+                tail.finish()
+            except (ValueError, OSError, RuntimeError) as exc:
+                tail_errors.append(f'{tail.name}: {exc}')
     if not (folder/'result.json').is_file():raise ValueError('Missing iOS worker result')
     if (folder/'result.json').stat().st_size>4*1024**2:raise ValueError('Worker result exceeds bound')
     result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
+    if tail_errors:
+        result['public_sidecar_errors'] = tail_errors
     if warmup is not None:
         if warmup.status()['status'] == 'claimed':
             if (result.get('warmup') or {}).get('worker_pid') != process.pid:
@@ -305,6 +309,8 @@ def run_worker(root, serial, app_id, folder, stop, *, continuous_request, on_poi
     watchdog_errors = {'startup_timeout': 'iOS持续多源启动超时',
                        'worker_progress_timeout': 'iOS采集未继续确认新样本'}
     error = watchdog_errors.get(forced_stop_reason) or final_error(result,(folder/'stderr.log').read_text(encoding='utf-8',errors='replace'))
+    if tail_errors:
+        error = error or 'iOS 辅助指标封口核对失败：' + '；'.join(tail_errors)
     if forced_stop_reason:
         result['public_owner_stop_reason'] = forced_stop_reason
     if manual and not ready and not stop_sent and not error and (result.get('result',{}).get('continuous') or {}).get('status') in ('completed','degraded','stopped'):

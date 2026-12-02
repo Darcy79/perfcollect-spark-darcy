@@ -4,9 +4,19 @@
 import json
 import queue
 import threading
+import time
 
 
 _STOP = object()
+
+
+class _WriterQueue(queue.Queue):
+    peak_depth = 0
+
+    def _put(self, item):
+        # Queue calls _put while holding its mutex, before waking the consumer.
+        super()._put(item)
+        self.peak_depth = max(self.peak_depth, self._qsize())
 
 
 class JsonlWriter:
@@ -21,7 +31,7 @@ class JsonlWriter:
         if capacity <= 0 or enqueue_timeout <= 0 or max_record_bytes <= 0:
             raise ValueError("writer budgets must be positive")
         self.path = path
-        self._queue = queue.Queue(maxsize=capacity)
+        self._queue = _WriterQueue(maxsize=capacity)
         self._enqueue_timeout = enqueue_timeout
         self._max_record_bytes = max_record_bytes
         # Never hold the consumer's state lock while waiting for queue space.
@@ -34,6 +44,7 @@ class JsonlWriter:
         self._sequence = 0
         self._written = 0
         self._overflow_count = 0
+        self._full_wait_ns = 0
 
     @property
     def stats(self):
@@ -42,9 +53,16 @@ class JsonlWriter:
                     "queued": self._queue.qsize(),
                     "accepted": self._sequence, "written": self._written,
                     "overflow_count": self._overflow_count,
+                    "peak_queue_depth": self._queue.peak_depth,
+                    "full_queue_wait_ms": round(self._full_wait_ns / 1e6, 3),
                     "max_record_bytes": self._max_record_bytes}
 
     def _enqueue(self, item):
+        try:
+            self._queue.put_nowait(item)
+            return
+        except queue.Full:
+            started = time.monotonic_ns()
         try:
             self._queue.put(item, timeout=self._enqueue_timeout)
         except queue.Full:
@@ -52,6 +70,9 @@ class JsonlWriter:
                 self._overflow_count += 1
                 self._error = self._error or OSError("JSONL queue capacity exceeded")
             self._raise_if_failed()
+        finally:
+            with self._lock:
+                self._full_wait_ns += time.monotonic_ns() - started
 
     @property
     def written_count(self):
@@ -84,10 +105,15 @@ class JsonlWriter:
         if error is not None:
             raise OSError(f"JSONL 写入失败: {error}") from error
 
-    def write(self, record, flush=False):
+    def write(self, record, flush=False, *, oversized_record=None):
         """提交一条记录，返回进程内单调递增的写入序号。"""
         line = json.dumps(record, ensure_ascii=False) + "\n"
-        if len(line.encode("utf-8")) > self._max_record_bytes:
+        size = len(line.encode("utf-8"))
+        if size > self._max_record_bytes and oversized_record is not None:
+            record = oversized_record(size)
+            line = json.dumps(record, ensure_ascii=False) + "\n"
+            size = len(line.encode("utf-8"))
+        if size > self._max_record_bytes:
             with self._lock:
                 self._error = self._error or ValueError("JSONL record exceeds byte budget")
             self._raise_if_failed()

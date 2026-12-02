@@ -122,6 +122,8 @@ class TestJsonlWriter(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "capacity exceeded"):
                     writer.write({"n": 3})
                 self.assertEqual(writer.stats["overflow_count"], 1)
+                self.assertEqual(writer.stats["peak_queue_depth"], 1)
+                self.assertGreater(writer.stats["full_queue_wait_ms"], 0)
                 self.assertEqual(writer.stats["accepted"], 2)
                 self.assertEqual(writer.stats["queued"], 1)
             finally:

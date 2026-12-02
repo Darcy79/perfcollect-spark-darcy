@@ -85,6 +85,7 @@ class TestAndroidBackend(unittest.TestCase):
         resolver.resolve()
         collectors = create_target_collectors(adb, "old.pkg", "", resolver)
         therm = collectors["therm"] = object()
+        network = collectors["net"]
         context = TargetContext("old.pkg", "", resolver, 42, collectors)
         old_cpu, generation = context.capture_sampler("cpu")
         old_cpu.sample(10)
@@ -102,6 +103,7 @@ class TestAndroidBackend(unittest.TestCase):
         self.assertIsNone(new_cpu.sample(12)["cpu_proc_pct"])
         self.assertTrue(context.publish_if_current(mailbox, "cpu", new_cpu.sample(14), 14, new_generation))
         self.assertIs(context.capture_sampler("therm")[0], therm)
+        self.assertIs(context.capture_sampler("net")[0], network)
         context.seal_publication()
         self.assertFalse(context.publish_if_current(mailbox, "cpu", {}, 15, new_generation))
 

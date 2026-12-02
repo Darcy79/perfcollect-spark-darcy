@@ -9,6 +9,20 @@ from workspace_platforms import WorkspacePlatform, PreparationCapabilities
 
 
 class WorkspacePlatformTests(unittest.TestCase):
+    def test_ios_wireless_setup_releases_prepared_lease_if_endpoint_cannot_be_saved(self):
+        from unittest.mock import patch
+        import ios_wireless_workspace as wireless
+        endpoint = {'host': '192.0.2.12', 'port': 50100}
+        with patch.object(wireless, 'wireless_python', return_value=Mock(is_file=lambda: True)), \
+             patch.object(wireless, 'known_endpoints', return_value={'phone': endpoint}), \
+             patch.object(wireless, 'verified_device', return_value={'device_id': 'phone'}), \
+             patch.object(wireless, 'remote_backend') as factory, \
+             patch.object(wireless, 'remember_endpoint', side_effect=OSError('cache')):
+            with self.assertRaisesRegex(OSError, 'cache'):
+                wireless.IOSWirelessWorkspace().setup('phone', 'phone')
+            factory.return_value.prepare.assert_called_once_with('phone')
+            factory.return_value.close_warmup.assert_called_once_with()
+
     def test_usb_attachment_refreshes_ios_once_and_discards_detached_result(self):
         from threading import Event
         from unittest.mock import patch

@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -9,6 +10,7 @@ import types
 import unittest
 
 from perfcollectios.continuous_capture import run_continuous_metrics_owned
+from perfcollectios.continuous_contract import PROJECTION_REF_ENCODING
 from perfcollectios.continuous_storage import ConfirmedFile
 from unittest.mock import patch
 from test_continuous_storage import request,target
@@ -86,13 +88,15 @@ class MultiDvt(DynamicDvt):
 
 
 class MultiSDKTests(unittest.TestCase):
-    def run_case(self,*,slow=0,stop_after=2,no_instance=False,exit_at=None,reuse_at=None,adapters=None,admission=False,freshness=None,count=4,duration_s=3,schema_version=1):
+    def run_case(self,*,slow=0,stop_after=2,no_instance=False,exit_at=None,reuse_at=None,adapters=None,admission=False,freshness=None,count=4,duration_s=3,schema_version=1,delivery_encoding=None):
         async def run():
             with guarded_sdk() as (_,budget),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory)/'capture';dvt=MultiDvt(count=count,no_instance=no_instance,exit_at=exit_at,reuse_at=reuse_at);points=[];stop=asyncio.Event()
                 params=request();params['continuous']['duration_s']=duration_s
                 if schema_version==2:
                     params['continuous'].update(schema_version=2,raw_retention_bytes=32*1024**2)
+                if delivery_encoding is not None:
+                    params['continuous']['delivery_encoding']=delivery_encoding
                 if freshness:params['continuous']['freshness'].update(freshness)
                 for source in ('sysmon','network','graphics'):params['continuous']['sources'][source]['interval_ms']=200
                 config={**configuration(root),**params}
@@ -128,6 +132,78 @@ class MultiSDKTests(unittest.TestCase):
         self.assertEqual(result['native_activity']['metrics']['error_code'],0)
         for state in result['sources'].values():self.assertEqual(state['source_messages_archived'],state['source_messages_fully_derived'])
         self.assertTrue(any(method=='sampleAttributes:forPIDs:' for _,method in requests))
+
+    def test_process_schema_ab_uses_one_sdk_discovery_and_same_stop_protocol(self):
+        attrs=['cpuTotalUser','diskBytesWritten','procAge','pid','vendorExtra','physFootprint',
+               'memAnon','startAbsTime','cpuTotalSystem','uniqueID','cpuUsage','memResidentSize']
+        expected=[name for name in attrs if name!='vendorExtra']
+        env='PERFCOLLECT_IOS_SYSMON_PROC_ATTRS'
+        configs=[]
+
+        async def snapshots(dvt,code):
+            config=dict(dvt.configs[code])
+            configs.append(config)
+            dvt.wire(code,{'k':0})
+            for n in range(1,5):
+                await asyncio.sleep(dvt.interval)
+                if code not in dvt.dtx._channels:return
+                fields={'pid':3040,'uniqueID':999,'startAbsTime':100,'cpuUsage':25 if n<4 else None,
+                        'physFootprint':1050+n,'memResidentSize':1024+n,'memAnon':700+n,'diskBytesWritten':5,
+                        'procAge':n*200_000_000,'cpuTotalUser':n*40_000_000,'cpuTotalSystem':n*10_000_000,
+                        'vendorExtra':-1}
+                dvt.wire(code,{'Processes':{3040:[fields[name] for name in config['procAttrs']]},
+                    'CPUCount':6,'EnabledCPUs':6,'StartMachAbsTime':(n-1)*4_800_000,'EndMachAbsTime':n*4_800_000})
+
+        async def frame_notice_only(dvt,code):
+            dvt.wire(code,notice({'mach_continuous':1000000000000,'since1970':1793676135.,
+                                  'numerator':125,'denominator':3}))
+
+        def run(profile,version,encoding,advertised):
+            with patch.dict(os.environ,{}), patch(__name__+'.ATTRS',advertised), patch.object(
+                    MultiDvt,'memory_on',snapshots), patch.object(MultiDvt,'frames_on',frame_notice_only):
+                if profile is None:
+                    os.environ.pop(env,None)
+                else:
+                    os.environ[env]=profile
+                result,points,calls=self.run_case(schema_version=version,delivery_encoding=encoding)
+            self.assertEqual(result['status'],'stopped',result['error'])
+            self.assertEqual(result['tail_integrity']['status'],'confirmed_drained')
+            self.assertEqual(result['delivery']['locally_confirmed_ACKs'],len(points))
+            self.assertEqual([method for _,method in calls].count('sysmonProcessAttributes'),1)
+            self.assertEqual([method for _,method in calls].count('sysmonSystemAttributes'),1)
+            selection=result['sources']['sysmon']['process_schema_selection']
+            sysmon=[point['sample'] for point in points if point['source']=='sysmon']
+            return selection,sysmon
+
+        a, samples_a=run('full',2,PROJECTION_REF_ENCODING,attrs)
+        b, samples_b=run(None,2,PROJECTION_REF_ENCODING,attrs)
+        self.assertEqual(a,{'mode':'full','advertised_count':len(attrs),'selected_count':len(attrs)})
+        self.assertEqual(b,{'mode':'compact','advertised_count':len(attrs),'selected_count':len(expected)})
+        self.assertEqual(configs[0]['procAttrs'],attrs)
+        self.assertEqual(configs[1]['procAttrs'],expected)
+        self.assertEqual({key for key in configs[0] if configs[0][key]!=configs[1][key]},{'procAttrs'})
+        self.assertEqual(configs[1]['sysAttrs'],SYSTEM_ATTRS)
+        self.assertEqual((configs[1]['ur'],configs[1]['sampleInterval']),(200,200_000_000))
+        cpu='cpu.process_percent_of_core'
+        projected=lambda rows:[(sample['target']['process_instance'],sample['native_window'],
+            sample['metrics'][cpu]['value'],sample['metrics'][cpu].get('measurement_method'),
+            sample['metrics']['memory.resident_bytes']['value']) for sample in rows]
+        self.assertEqual(projected(samples_a),projected(samples_b))
+        self.assertEqual([row[2] for row in projected(samples_b)],[None,25,25,25])
+        self.assertEqual(projected(samples_b)[-1][3],'sysmon_process_counter_delta_v1')
+
+        unknown,_=run('unknown',2,PROJECTION_REF_ENCODING,attrs)
+        self.assertEqual(unknown,a)
+        self.assertEqual(configs[-1]['procAttrs'],attrs)
+        for version in (1,2):
+            selection,_=run(None,version,None,attrs)
+            self.assertEqual(selection['mode'],'full')
+            self.assertEqual(configs[-1]['procAttrs'],attrs)
+        unsupported=[name for name in attrs if name!='startAbsTime']
+        selection,_=run(None,2,PROJECTION_REF_ENCODING,unsupported)
+        self.assertEqual(selection['mode'],'full')
+        self.assertEqual(selection['missing_compact_fields'],['startAbsTime'])
+        self.assertEqual(configs[-1]['procAttrs'],unsupported)
 
     def test_slow_global_ACK_does_not_stop_other_raw_sources(self):
         result,points,_=self.run_case(slow=.15,stop_after=2)

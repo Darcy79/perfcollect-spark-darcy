@@ -3,12 +3,25 @@ import asyncio
 import time
 from . import activity_frame_probe as probe
 from .app_sync_diagnostic import BorrowedDvt
+from .stream_process_fields import ALL_FIELDS
+
+
+# A/B reduction preserves current projections and the reviewed instance and
+# counter evidence. Optional byte fields are kept when the device advertises them.
+_SYSMON_COMPACT_REQUIRED = frozenset({
+    'pid', 'uniqueID', 'startAbsTime', 'cpuUsage', 'procAge',
+    'cpuTotalUser', 'cpuTotalSystem', 'physFootprint',
+})
+_SYSMON_COMPACT_FIELDS = _SYSMON_COMPACT_REQUIRED | {name for name, *_ in ALL_FIELDS}
 
 
 class TapSource:
-    def __init__(self,dvt,source,interval_ms=None,*,read_gate_wait_s=None,backpressure_snapshot=None):
+    def __init__(self,dvt,source,interval_ms=None,*,read_gate_wait_s=None,backpressure_snapshot=None,
+                 compact_process_attrs=False):
         self.read_gate_wait_s=read_gate_wait_s;self.backpressure_snapshot=backpressure_snapshot
         self.dvt=dvt;self.source=source;self.interval_ms=interval_ms;self.session=None;self.process_attrs=[];self.schema=None
+        self.compact_process_attrs=compact_process_attrs
+        self.process_schema_selection=None
     async def start(self):
         self.session=probe._make_sdk_session(BorrowedDvt(self.dvt),probe.Limits(),python_parser=False,
             read_gate_wait_s=self.read_gate_wait_s,backpressure_snapshot=self.backpressure_snapshot)
@@ -17,11 +30,27 @@ class TapSource:
             # this source channel. Obtain the source's own correlated reply.
             self.session.require_stop_reply=True
             from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
-            self.session.tap=await Sysmontap.create(BorrowedDvt(self.dvt),self.interval_ms)
-            # Keep the device's discovered schema in wire order for either archive format.
-            self.session.tap._config['ur']=self.interval_ms
-            self.process_attrs=list(self.session.tap._config['procAttrs'])
-            if not {'pid','physFootprint'}<=set(self.process_attrs):raise ValueError('Required Sysmon fields unavailable')
+            provider=BorrowedDvt(self.dvt)
+            tap=await Sysmontap.create(provider,self.interval_ms)
+            self.session.tap=tap
+            advertised=list(tap._config['procAttrs'])
+            if not {'pid','physFootprint'}<=set(advertised):raise ValueError('Required Sysmon fields unavailable')
+            selected=advertised
+            selection={'mode':'full','advertised_count':len(advertised)}
+            if self.compact_process_attrs:
+                missing=_SYSMON_COMPACT_REQUIRED-set(advertised)
+                if missing:
+                    selection['missing_compact_fields']=sorted(missing)
+                else:
+                    # Rebuild the *unstarted* tap so its SDK row schema and
+                    # device request stay in the same advertised order.
+                    selected=[name for name in advertised if name in _SYSMON_COMPACT_FIELDS]
+                    tap=Sysmontap(provider,selected,list(tap._config['sysAttrs']),interval_ms=self.interval_ms)
+                    selection['mode']='compact'
+            tap._config['ur']=self.interval_ms
+            self.session.tap=tap
+            self.process_attrs=selected
+            self.process_schema_selection={**selection,'selected_count':len(selected)}
         self.schema={'tap_config':self.session.tap._config,'process_attributes':self.process_attrs,
             'read_gate_wait_s':self.session.read_gate_wait_s,'read_gate_clock':'host.perf_counter'}
         await self.session.prepare()

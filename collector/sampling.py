@@ -27,15 +27,18 @@ def sample_metric_once(target_context, mailbox, key, clock=time.time, record_pro
         value = sampler_error(key, error)
     completed_at = clock()
     completed_monotonic_ns = time.monotonic_ns()
-    value = dict(value)
-    recording = {
-        "timing": {"host_started_at": started_at, "host_completed_at": completed_at,
+    timing = {"host_started_at": started_at, "host_completed_at": completed_at,
                    "host_started_monotonic_ns": str(started_monotonic_ns),
                    "host_completed_monotonic_ns": str(completed_monotonic_ns),
-                   "duration_ns": str(completed_monotonic_ns - started_monotonic_ns)},
-    }
-    if record_projector is not None:
-        record_projector(key, value, recording)
+                   "duration_ns": str(completed_monotonic_ns - started_monotonic_ns)}
+    recording = {"timing": timing.copy()}
+    try:
+        value = dict(value)
+        if record_projector is not None:
+            record_projector(key, value, recording)
+    except (TypeError, ValueError, KeyError, AttributeError, IndexError) as error:
+        value = sampler_error(key, error)
+        recording = {"timing": timing}
     published = target_context.publish_if_current(
         mailbox, key, value, completed_at, generation, recording=recording)
     return {

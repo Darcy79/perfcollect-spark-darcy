@@ -1806,7 +1806,10 @@
     var frameVisible = hasData(rows, function (r) { return r.fps ? r.fps.frame_p95_ms : null; });
     var cpuVisible = hasData(rows, function (r) { return r.cpu ? r.cpu.cpu_total_pct : null; });
     var memVisible = hasData(rows, function (r) { return r.mem ? r.mem.pss_kb : null; });
-    var netVisible = hasData(rows, function (r) { return r.net ? r.net.rx_kbps : null; });
+    var netVisible = hasData(rows, function (r) {
+      if (!r.net) return null;
+      return r.net.rx_kbps != null ? r.net.rx_kbps : r.net.tx_kbps;
+    });
     var tempVisible = hasData(rows, function (r) { return r.therm ? r.therm.temp_c : null; });
 
     setCardVisible('chart-fps', fpsVisible);

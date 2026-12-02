@@ -193,3 +193,12 @@ class TestSampleRecording(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "disk full"):
             self.finish()
         self.assertFalse(self.recording.writer._thread.is_alive())
+
+    def test_oversized_detail_records_gap_and_keeps_next_sample(self):
+        self.context.publish_if_current(self.box, "fps", {}, 1, 0,
+                                        recording={"frames": {"test": "x" * 270000}})
+        self.context.publish_if_current(self.box, "mem", {"pss_kb": 256}, 2, 0)
+        self.finish()
+        gap, valid = list(iter_samples(self.path))
+        self.assertEqual(gap["data"]["error"], "sample_evidence_too_large")
+        self.assertEqual((valid["seq"], valid["data"]["pss_kb"]), (2, 256))

@@ -260,7 +260,11 @@ class IOSWirelessWorkspace:
             raise ValueError('未发现这台已配对 iPhone 的无线开发服务，请保持解锁并检查 Wi-Fi。')
         backend = remote_backend(serial, endpoint)
         backend.prepare(serial)
-        remember_endpoint(serial, endpoint)
+        try:
+            remember_endpoint(serial, endpoint)
+        except BaseException:
+            backend.close_warmup()
+            raise
         return serial, backend
 
     def prepare(self, key, identity):

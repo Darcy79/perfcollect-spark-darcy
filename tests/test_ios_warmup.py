@@ -210,6 +210,33 @@ class WarmupTests(unittest.TestCase):
         self.assertEqual({row[2] for row in self.events()}, {pid})
         self.assertEqual(len(self.processes), 1)
 
+    def test_wireless_catalog_overlaps_one_capture_lease_and_releases_it_on_failure(self):
+        endpoint = {'host': '192.0.2.12', 'port': 50100}
+        self.transport.connection_type = 'RemotePairing'
+        self.transport.runner = SimpleNamespace(request_options={'remote_pairing_endpoint': endpoint})
+        lease = Mock(serial='fixture', endpoint=endpoint)
+        lease.status.return_value = {'status': 'warming'}
+        lease.reusable.return_value = True
+        with patch('ios_continuous_backend.IOSWarmupLease', return_value=lease) as spawn:
+            def catalog(serial, stop, timeout):
+                self.assertEqual(spawn.call_count, 1)
+                self.assertEqual(spawn.call_args.kwargs['endpoint'], endpoint)
+                return {'ok': True, 'paired': True, 'device': {'device_id': serial, 'transport': 'remote_pairing'}}
+
+            self.transport.prepare_workspace = Mock(side_effect=catalog)
+            self.assertEqual(self.backend.prepare('fixture'), 'fixture')
+            self.assertEqual(self.backend.warmup('fixture'), {'status': 'warming'})
+            self.assertEqual(spawn.call_count, 1)
+            self.backend.reset()
+            lease.close.assert_called_once_with()
+            lease.reset_mock()
+            self.transport.prepare_workspace.side_effect = TimeoutError('catalog')
+            with self.assertRaisesRegex(TimeoutError, 'catalog'):
+                self.backend.prepare('fixture')
+            lease.cancel.assert_called_once_with()
+            lease.close.assert_called_once_with()
+            self.assertEqual(self.backend.warmup_status()['status'], 'idle')
+
     def test_expired_lease_closes_and_capture_falls_back_to_fresh_owner(self):
         with patch.dict(os.environ, {'FAKE_IOS_EXPIRE': '1'}):
             self.backend.warmup('fixture')

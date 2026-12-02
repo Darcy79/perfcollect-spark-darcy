@@ -1,6 +1,7 @@
 """Explicit continuous multi-source capture on the caller-owned SDK/DVT."""
 import asyncio
 from collections import deque
+import os
 import time
 import types
 import importlib
@@ -165,6 +166,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
     binding=Binding(target,network_recheck_s=network_recheck_s)
     delivery=DeliveryArchive(archive,emit);projectors={};owners={};adapters={}
     source_tasks={}
+    compact_sysmon_attrs=(lean and delivery.reference_delivery
+                          and os.environ.get('PERFCOLLECT_IOS_SYSMON_PROC_ATTRS','compact')=='compact')
     formal_compact=manual and lean and policy.get('stop_policy')=='manual' and delivery.reference_delivery
     compact_watch=_CompactFreshnessWatch(policy['freshness']) if formal_compact else None
     statuses={s:{'required':policy['sources'][s]['required'] and not (coreprofile_enabled and s=='app_frames'),
@@ -620,8 +623,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 # Allow a bounded consumer/host scheduling pause inside the
                 # existing freshness budget, retaining both two-slot queues.
                 wait_s=min(2,policy['freshness']['max_oldest_pending_age_s'],policy['freshness']['max_observation_to_ack_s'])
+                tap_options={'compact_process_attrs':True} if source=='sysmon' and compact_sysmon_attrs else {}
                 adapter=TapSource(dvt,source,policy_source['interval_ms'],read_gate_wait_s=wait_s,
-                    backpressure_snapshot=lambda:backpressure_snapshot(source))
+                    backpressure_snapshot=lambda:backpressure_snapshot(source),**tap_options)
             else:adapter=ServiceSource(dvt,source,config['pid'],policy_source['interval_ms'],
                 preserve_network_cadence=source=='network' and network_recheck_s>0)
         adapters[source]=adapter
@@ -636,6 +640,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 raise
             statuses[source]['status']='running'
             archive.sources[source].schema=getattr(adapter,'schema',None)
+            selection=getattr(adapter,'process_schema_selection',None)
+            if source=='sysmon' and selection is not None:
+                statuses[source]['process_schema_selection']=selection
             startup_timing['source_tap_started_host_perf_ns'][source]=time.perf_counter_ns()
             return True
 

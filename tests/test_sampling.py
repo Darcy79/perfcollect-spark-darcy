@@ -169,6 +169,15 @@ class _TargetContext:
 
 
 class TestSampleMetricOnce(unittest.TestCase):
+    def test_malformed_sample_is_local_and_next_read_recovers(self):
+        sampler = _Sampler(None)
+        box = MetricMailbox()
+        context = _TargetContext(sampler)
+        self.assertEqual(sample_metric_once(context, box, "therm")["value"]["error"],
+                         "therm_exception")
+        sampler.value = {"temp_c": 36}
+        self.assertEqual(sample_metric_once(context, box, "therm")["value"], sampler.value)
+
     def test_collector_receives_start_but_mailbox_uses_completion_time(self):
         sampler = _Sampler({"fps": 60})
         clock = iter((10.0, 10.25)).__next__

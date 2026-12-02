@@ -7,7 +7,7 @@
 
 import time
 
-from android_backend import create_resolver, create_target_collectors
+from android_backend import create_process_collectors, create_resolver
 from runtime_config import persist_runtime_target
 
 
@@ -16,7 +16,7 @@ class TargetSwitcher:
 
     def __init__(self, adb, config, config_path, target_context, mailbox,
                  writer, web, resolver_factory=create_resolver,
-                 collectors_factory=create_target_collectors, clock=time.time,
+                 collectors_factory=create_process_collectors, clock=time.time,
                  log=print):
         self.adb = adb
         self.config = config

@@ -55,12 +55,23 @@ def parse_wm_size(out):
     return None
 
 
-def _parse_hardware(raw):
-    """'Hardware\t: TEST-SOC' → 'TEST-SOC'（/proc/cpuinfo Hardware 行）。"""
-    if not raw:
+_UNKNOWN_SOC_VALUES = {
+    "-", "--", "0", "n/a", "na", "none", "null", "unknown", "undefined",
+    "unavailable", "unsupported", "unspecified", "not available", "not applicable",
+}
+
+
+def _usable_soc_value(raw):
+    value = (raw or "").strip().replace("\t", " ")
+    if not value or not value.isprintable() or " ".join(value.casefold().split()) in _UNKNOWN_SOC_VALUES:
         return None
-    m = re.search(r"Hardware\s*[:：]\s*(\S+)", raw)
-    return m.group(1) if m else raw.strip().split()[-1] if raw.strip() else None
+    return value
+
+
+def _parse_hardware(raw):
+    """Read the full Hardware value, including spaces in the SoC name."""
+    value = re.sub(r"^\s*Hardware\s*[:：]\s*", "", raw or "", count=1, flags=re.IGNORECASE)
+    return _usable_soc_value(value)
 
 
 def _nominal_ddr_ram(prop, bootconfig, cmdline):
@@ -90,11 +101,10 @@ def _nominal_ddr_ram(prop, bootconfig, cmdline):
 def parse_device_info(out):
     """解析 probe_device_info 的合并 shell 输出（标记分隔），返回 device dict。
 
-    依次取型号、市场名、产品名、平台、硬件、屏幕、频率、系统版本、MemTotal 和 DDR 声明。
-    字段缺失/解析失败置 None。
+    SoC 型号和厂商在现有设备与运存字段末尾。字段缺失或解析失败时保留缺数。
     """
     seg = (out or "").split("__PDDEV__")
-    seg += [""] * (12 - len(seg))
+    seg += [""] * (16 - len(seg))
 
     def _s(i):
         return seg[i].strip() or None
@@ -103,7 +113,12 @@ def parse_device_info(out):
     marketname = _s(1)
     name = _s(2)
     board = _s(3)
-    hardware = _parse_hardware(_s(4))
+    soc_model = _usable_soc_value(_s(14))
+    soc_manufacturer = _usable_soc_value(_s(15))
+    hardware = soc_model or _parse_hardware(_s(4))
+    hardware_source = None
+    if hardware:
+        hardware_source = "ro.soc.model" if soc_model else "/proc/cpuinfo: Hardware"
     resolution = parse_wm_size(_s(5))
     ram = re.search(r"^MemTotal:\s+(\d+) kB", _s(8) or "", re.M)
     cpu_freq_mhz = _mhz_from_khz(_s(6))
@@ -114,7 +129,9 @@ def parse_device_info(out):
         "model_code": name or model,        # ro.product.name 作型号代码兜底
         "market_name": _market_name(model, marketname),
         "board_platform": board,            # 平台代号（test-board 等）
-        "cpu_hardware": hardware,           # TEST-SOC 等
+        "cpu_hardware": hardware,
+        "cpu_hardware_source": hardware_source,
+        "soc_manufacturer": soc_manufacturer,
         "cpu_max_freq_mhz": cpu_freq_mhz,
         "screen_resolution": resolution,
         "ram_total_bytes": int(ram[1])*1024 if ram else None,
@@ -129,7 +146,7 @@ def probe_device_info(adb):
         "getprop ro.product.marketname; echo __PDDEV__; "
         "getprop ro.product.name; echo __PDDEV__; "
         "getprop ro.board.platform; echo __PDDEV__; "
-        "cat /proc/cpuinfo | grep -i hardware | head -1; echo __PDDEV__; "
+        "grep -i '^[[:space:]]*Hardware[[:space:]]*:' /proc/cpuinfo | head -1; echo __PDDEV__; "
         "wm size; echo __PDDEV__; "
         "cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq; echo __PDDEV__; "
         "getprop ro.build.version.release; echo __PDDEV__; "
@@ -147,7 +164,8 @@ def probe_device_info(adb):
         'case ":$BOOTCLASSPATH:" in '
         '  */miui-framework.jar:*|*/miui.jar:*) echo FRAMEWORK ;; '
         '  *) getprop ro.miui.ui.version.name ;; '
-        'esac; :'
+        'esac; echo __PDDEV__; '
+        'getprop ro.soc.model; echo __PDDEV__; getprop ro.soc.manufacturer; :'
     )
     try:
         out = adb.shell(["sh", "-c", cmd])
@@ -160,8 +178,8 @@ def probe_device_info(adb):
         }
 
     if "ram_nominal_gb" not in info:
-        segments = (out or "").split("__PDDEV__", 13)
-        if len(segments) == 14:
+        segments = (out or "").split("__PDDEV__", 15)
+        if len(segments) >= 14:
             sdk, framework = (value.strip() for value in segments[12:14])
             has_system_api = re.fullmatch(r"[0-9]{1,3}", sdk) and int(sdk) >= 34
             has_xiaomi_framework = framework == "FRAMEWORK" or re.fullmatch(
