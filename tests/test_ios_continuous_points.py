@@ -44,6 +44,27 @@ class ContinuousPointTests(unittest.TestCase):
         self.assertEqual(self.live.latest[key]['value'],127.5/6)
         self.assertEqual(self.live.latest[key]['scope'],'process')
 
+    def test_process_activity_scope_and_units_reach_live_samples(self):
+        point=copy.deepcopy(self.points[0])
+        metrics=point['point']['sample']['metrics']
+        base=metrics['memory.resident_bytes']
+        fields={'io.process_disk_read_bytes_per_second':(0,'bytes/s','process'),
+                'io.process_disk_write_bytes_per_second':(None,'bytes/s','process'),
+                'process.thread_count':(178,'count','process'),
+                'cpu.system_total_pct':(45.1,'%','device')}
+        for key,(value,unit,scope) in fields.items():
+            metrics[key]={**base,'value':value,'unit':unit,'scope':scope,'reason':'fixture observation'}
+        for key,overrides in [('cpu.system_total_pct',{'value':101}),('cpu.system_total_pct',{'scope':'process'}),
+                              ('process.thread_count',{'value':1.5}),
+                              ('io.process_disk_read_bytes_per_second',{'unit':'bytes'})]:
+            bad=copy.deepcopy(point)
+            bad['point']['sample']['metrics'][key].update(overrides)
+            with self.subTest(key=key,overrides=overrides),self.assertRaises(ValueError):
+                self.admission.admit(bad,self.persist)
+        self.admission.admit(point,self.persist)
+        for key,(value,unit,scope) in fields.items():
+            self.assertEqual(self.live.latest[key]['value'],value)
+
     def test_compact_points_remain_live_without_rolling_raw_references(self):
         from ios_continuous_points import DERIVED_FILE
         self.request['continuous'].update(schema_version=2,raw_retention_bytes=32<<20)

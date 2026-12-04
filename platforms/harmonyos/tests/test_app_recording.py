@@ -53,6 +53,8 @@ class LocalRecording:
             limits=limits, include_temperature=True, include_fps=True, include_network=True,
             include_gpu=True)
         self.adapter.client.shell = Mock(side_effect=self.shell)
+        self.adapter.client.stream_process_disk_io = Mock(return_value=CommandResult(
+            ('synthetic',), 1, '', 'Permission denied'))
 
     def shell(self, key, command, *, timeout_s):
         self.calls.append(command)

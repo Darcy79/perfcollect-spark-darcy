@@ -8,11 +8,62 @@ import unittest
 from perfcollectios import IOSAdapter,CaptureRequest
 from perfcollectios.stream_transport import PersistentSysmonTransport
 from perfcollectios.stream_cpu import CPU_KEY
-from perfcollectios.stream_process_fields import MEMORY_FIELDS,IO_FIELDS,process_metrics
+from perfcollectios.stream_process_fields import MEMORY_FIELDS,IO_FIELDS,ProcessActivity,process_metrics
 from perfcollectios.stream_archive import verify_stream_archive
 
 ROOT=Path(__file__).resolve().parents[1]
 FIXTURE=json.loads((ROOT/"fixtures/synthetic/process_fields.json").read_text(encoding="utf-8"))
+
+class ProcessActivityTests(unittest.TestCase):
+    read_key = "io.process_disk_read_bytes_per_second"
+    write_key = "io.process_disk_write_bytes_per_second"
+
+    def setUp(self):
+        self.activity = ProcessActivity()
+
+    def observe(self, age, start, end, read, write, *, missing=False, instance=100, threads=9):
+        return self.activity.observe(
+            {"pid": 42, "diskBytesRead": read, "diskBytesWritten": write, "threadCount": threads},
+            {"process_age_ns": age, "native_window": {"start": start, "end": end}},
+            {"native_ref": {"source_seq": end}}, {"startAbsTime": instance}, 1000, missing=missing)
+
+    def test_rates_use_device_dt_and_reset_only_the_affected_direction(self):
+        points = [
+            self.observe(1_000_000_000, 0, 50, 10, 100),
+            self.observe(2_250_000_000, 51, 100, 135, 100),
+            self.observe(3_000_000_000, 101, 150, 1, 175, threads=True),
+            self.observe(4_000_000_000, 151, 200, 11, None),
+            self.observe(5_000_000_000, 201, 250, 21, 200),
+        ]
+        self.assertEqual([(row[self.read_key]["value"], row[self.write_key]["value"]) for row, _ in points],
+                         [(None, None), (100, 0), (None, 100), (10, None), (10, None)])
+        second, prior = points[1]
+        self.assertEqual(second[self.read_key]["measurement_window"]["value"], 1.25)
+        self.assertEqual(prior, {"source_seq": 50})
+        self.assertEqual((second["process.thread_count"]["value"], second["process.thread_count"]["unit"]), (9, "count"))
+        bad_thread = points[2][0]["process.thread_count"]
+        self.assertEqual((bad_thread["value"], bad_thread["availability"]), (None, "unknown"))
+
+    def test_gap_window_discontinuity_late_snapshot_and_new_instance_keep_null(self):
+        self.observe(1_000_000_000, 0, 50, 10, 100)
+        for age, start, end, gap, instance in (
+            (2_000_000_000, 51, 100, True, 100),
+            (3_000_000_000, 110, 150, False, 100),
+            (6_000_000_000, 151, 200, False, 100),
+            (7_000_000_000, 201, 250, False, 101),
+        ):
+            point, prior = self.observe(age, start, end, age, age, missing=gap, instance=instance)
+            self.assertIsNone(point[self.read_key]["value"])
+            self.assertIsNone(point[self.write_key]["value"])
+            self.assertIsNone(prior)
+            self.assertEqual(point["process.thread_count"]["value"], 9)
+
+    def test_older_device_without_optional_fields_reports_unsupported(self):
+        point, prior = self.activity.observe({"pid": 42}, {"process_age_ns": None, "native_window": {
+            "start": None, "end": None}}, {"native_ref": {}}, None, 1000)
+        self.assertTrue(all(metric["availability"] == "unsupported" for metric in point.values()))
+        self.assertIsNone(prior)
+
 
 class ProcessFieldTests(unittest.TestCase):
     def capture(self,mode="normal",*,memory=True,io=True,cpu=True,stop_after=None,public=False):

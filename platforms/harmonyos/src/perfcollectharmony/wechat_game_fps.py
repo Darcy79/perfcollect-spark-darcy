@@ -40,7 +40,7 @@ def _contradicts_layer(previous, read):
     return identity[:3] != expected[:3] or (identity[3] is not None and identity[3] != expected[3])
 
 
-def _window(previous, current):
+def _window(previous, current, *, previous_read=None):
     """Count only a new leading run followed by the surviving prefix of the prior buffer."""
     if current['status'] != 'observed':
         return None, (current['status'], None, None, None)
@@ -65,6 +65,12 @@ def _window(previous, current):
     if remaining != before[:len(remaining)]:
         return baseline, ('buffer_discontinuity', stamp, None, None)
     if not first_shared:
+        raw = current.get('frame_records')
+        if (identity[-1] and previous_read and previous_read.get('frame_records_complete') is True
+                and current.get('frame_records_complete') is True and raw and raw == previous_read.get('frame_records')
+                and all(0 < column < _TIMESTAMP_LIMIT for pair in raw for column in pair)
+                and all(a[0] >= b[0] and a[1] >= b[1] for a, b in zip(raw, raw[1:]))):
+            return baseline, (None, stamp, elapsed, 0)
         return baseline, ('no_new_records', stamp, None, None)
     return baseline, (None, stamp, elapsed, first_shared)
 
@@ -98,7 +104,7 @@ def _present_overlap(before, after):
 
 
 def _present_intervals(previous, current, view):
-    if previous is None or view[0] is not None:
+    if previous is None or view[0] is not None or view[3] == 0:
         return None
     queue = current.get('buffer_queue_id')
     if queue is None or queue != previous.get('buffer_queue_id'):
@@ -165,7 +171,7 @@ def _read_evidence(read, view):
             'unknown_visibility_layers': enumeration.get('unknown_visibility_layers'),
             'queue_reported': bool(read.get('buffer_queue_id')),
             'timestamp_records': len(read.get('timestamp_pairs', ())),
-            'advanced': True if reason is None else False if reason == 'no_new_records' else None}
+            'advanced': bool(view[3]) if reason is None else False if reason == 'no_new_records' else None}
 
 
 def _keep_slowest(records, timing, score):
@@ -323,7 +329,8 @@ class WechatGameFps:
             if retained_after_missing and time.monotonic_ns() - previous[1] > _MAX_WINDOW_NS:
                 previous = previous_read = None
                 retained_after_missing = False
-            baseline, view = _window(previous, observed)
+            baseline, view = _window(previous, observed,
+                                     previous_read=None if retained_after_missing else previous_read)
             recovered = False
             reconfirming = direct_cursor is not None and baseline is not None
             if direct_cursor is not None:
@@ -361,7 +368,7 @@ class WechatGameFps:
             if not retained_after_missing:
                 previous = baseline
                 previous_read = observed if baseline is not None else None
-            frame_contiguous = baseline is not None and view[0] not in (
+            frame_contiguous = baseline is not None and view[3] != 0 and view[0] not in (
                 'no_new_records', 'recheck_continuity_unverified', 'gap_continuity_unverified')
             with self.lock:
                 active_witness_ns = time.monotonic_ns()

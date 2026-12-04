@@ -23,6 +23,12 @@ from typing import Callable, Iterable, Mapping, Sequence
 from .observability import CURRENT_OBSERVATION
 
 
+PROCESS_DISK_CMDLINE_MAX_BYTES = 256
+PROCESS_DISK_SEGMENT_WINDOWS = 30
+PROCESS_DISK_WINDOW_BYTES = 8192
+PROCESS_DISK_PERIOD_S = 2
+
+
 # 文本级失败标记。设备调试中观察到三种"退出码为 0 但其实是失败"
 # 的情形：HDC 的 "[Fail]" 系列、"option pid missed"（`hidumper --help` 参数被拒）、
 # "no such process"（`hidumper --net/--mem/--cpuusage/--storage` 传入不存在的 PID）。
@@ -798,6 +804,47 @@ class HdcClient:
             raise ValueError('positive numeric PID required')
         return self._render_query(connect_key, f'cat /proc/{pid}/stat', stop_event,
                                   timeout_s=2, output_budget_bytes=4096)
+
+    def stream_process_disk_io(self, connect_key, pid, *, cmdline_bytes, on_chunk, stop_event):
+        """A finite read-only stream on the selected device, with stat bracketing each window."""
+        if not isinstance(connect_key, str) or not connect_key.strip() or type(pid) is not int or not 0 < pid < 2**31:
+            raise ValueError('explicit connect key and numeric PID required')
+        if type(cmdline_bytes) is not int or not 2 <= cmdline_bytes <= PROCESS_DISK_CMDLINE_MAX_BYTES:
+            raise ValueError('bounded numeric cmdline byte count required')
+        proc = f'/proc/{pid}'
+        select_sources = (
+            'read_ok() { case "$1" in ""|*[Pp]ermission\\ denied*|*[Aa]ccess\\ denied*) return 1;; esac; }; '
+            'read_io() { '
+            f'if [ -z "$io_source" ]; then if io=$(cat {proc}/io 2>&1) && read_ok "$io"; '
+            'then io_source=procfs; else io_source=hidumper_storage; fi; '
+            f'elif [ "$io_source" = procfs ]; then io=$(cat {proc}/io 2>&1) && read_ok "$io" '
+            '|| { printf "%s\\n" "$io" >&2; return 1; }; fi; '
+            f'if [ "$io_source" = hidumper_storage ]; then io=$(hidumper --storage {pid} 2>&1) && read_ok "$io" '
+            '|| { printf "%s\\n" "$io" >&2; return 1; }; fi; '
+            '}; '
+            'read_clock() { '
+            'if [ -z "$clock_source" ]; then if stamp=$(cat /proc/uptime 2>&1) && read_ok "$stamp"; '
+            'then clock_source=uptime; else clock_source=wall_ns; fi; '
+            'elif [ "$clock_source" = uptime ]; then stamp=$(cat /proc/uptime 2>&1) && read_ok "$stamp" '
+            '|| { printf "%s\\n" "$stamp" >&2; return 1; }; fi; '
+            'if [ "$clock_source" = wall_ns ]; then stamp=$(date +%s%N 2>&1) && read_ok "$stamp" '
+            '|| { printf "%s\\n" "$stamp" >&2; return 1; }; fi; '
+            '}; '
+        )
+        # Keep the final sleep so the next healthy segment does not take an extra immediate sample.
+        command = (f'{select_sources}io_source=; clock_source=; '
+                   f'i=0; while [ "$i" -lt {PROCESS_DISK_SEGMENT_WINDOWS} ]; do '
+                   f'before=$(cat {proc}/stat) && argv0=$(od -An -v -tx1 -N {cmdline_bytes} {proc}/cmdline)'
+                   f' && read_io && read_clock && after=$(cat {proc}/stat)'
+                   ' && printf "%s\\n__pc_cmdline__\\n%s\\n__pc_io__\\n%s\\n%s\\n'
+                   '__pc_clock__\\n%s\\n%s\\n__pc_stat__\\n%s\\n__pc_window__\\n"'
+                   ' "$before" "$argv0" "$io_source" "$io" "$clock_source" "$stamp" "$after" || exit 1; '
+                   f'i=$((i+1)); sleep {PROCESS_DISK_PERIOD_S} || exit 1; done; '
+                   'printf "__pc_segment_end__\\n"')
+        budget = PROCESS_DISK_SEGMENT_WINDOWS * PROCESS_DISK_WINDOW_BYTES
+        return bounded_runner((self.executable, '-t', connect_key, 'shell', command), 70,
+                              min(self.output_budget_bytes or budget, budget),
+                              on_chunk=on_chunk, stop_event=stop_event, idle_timeout_s=5)
 
     def wechat_candidate_stats(self, connect_key, pids, *, stop_event, timeout_s=2):
         if not 0 < timeout_s <= 2:

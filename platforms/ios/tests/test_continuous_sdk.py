@@ -135,7 +135,7 @@ class MultiSDKTests(unittest.TestCase):
 
     def test_process_schema_ab_uses_one_sdk_discovery_and_same_stop_protocol(self):
         attrs=['cpuTotalUser','diskBytesWritten','procAge','pid','vendorExtra','physFootprint',
-               'memAnon','startAbsTime','cpuTotalSystem','uniqueID','cpuUsage','memResidentSize']
+               'memAnon','startAbsTime','cpuTotalSystem','uniqueID','cpuUsage','memResidentSize','threadCount']
         expected=[name for name in attrs if name!='vendorExtra']
         env='PERFCOLLECT_IOS_SYSMON_PROC_ATTRS'
         configs=[]
@@ -150,7 +150,7 @@ class MultiSDKTests(unittest.TestCase):
                 fields={'pid':3040,'uniqueID':999,'startAbsTime':100,'cpuUsage':25 if n<4 else None,
                         'physFootprint':1050+n,'memResidentSize':1024+n,'memAnon':700+n,'diskBytesWritten':5,
                         'procAge':n*200_000_000,'cpuTotalUser':n*40_000_000,'cpuTotalSystem':n*10_000_000,
-                        'vendorExtra':-1}
+                        'vendorExtra':-1,'threadCount':8+n}
                 dvt.wire(code,{'Processes':{3040:[fields[name] for name in config['procAttrs']]},
                     'CPUCount':6,'EnabledCPUs':6,'StartMachAbsTime':(n-1)*4_800_000,'EndMachAbsTime':n*4_800_000})
 
@@ -172,6 +172,7 @@ class MultiSDKTests(unittest.TestCase):
             self.assertEqual([method for _,method in calls].count('sysmonProcessAttributes'),1)
             self.assertEqual([method for _,method in calls].count('sysmonSystemAttributes'),1)
             selection=result['sources']['sysmon']['process_schema_selection']
+            self.assertTrue({'sysmon','graphics','network'} <= {point['source'] for point in points})
             sysmon=[point['sample'] for point in points if point['source']=='sysmon']
             return selection,sysmon
 
@@ -189,6 +190,7 @@ class MultiSDKTests(unittest.TestCase):
             sample['metrics'][cpu]['value'],sample['metrics'][cpu].get('measurement_method'),
             sample['metrics']['memory.resident_bytes']['value']) for sample in rows]
         self.assertEqual(projected(samples_a),projected(samples_b))
+        self.assertEqual([p['metrics']['process.thread_count']['value'] for p in samples_b],[9,10,11,12])
         self.assertEqual([row[2] for row in projected(samples_b)],[None,25,25,25])
         self.assertEqual(projected(samples_b)[-1][3],'sysmon_process_counter_delta_v1')
 

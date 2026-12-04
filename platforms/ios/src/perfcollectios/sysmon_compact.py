@@ -6,7 +6,7 @@ import struct
 
 ABI = 1
 DLL = Path(__file__).resolve().parents[2] / 'native/sysmon_compact/build/sysmon_compact.dll'
-DLL_SHA256 = 'c9d4913f2b4ac3b4bac0c1fc89daef9a6735032d3a1de34be5338af6323eb4ea'
+DLL_SHA256 = 'febb08b2643fd70babc41dda425411d87b9daefb0463e4fe342eaeae0fa54383'
 RECORDS = 16384
 MAX_BYTES = 4 * 1024**2
 NULL, BOOL, INT, NEG, REAL32, REAL64, DATA, ASCII, UTF16, LIST, MUTABLE_LIST, DICT = range(12)

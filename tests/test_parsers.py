@@ -297,12 +297,12 @@ class TestFpsSparseSegment(unittest.TestCase):
         self.assertEqual(r["jank_total"], 127)
 
     def test_main_segment_only_isolated_frame(self):
-        """缓冲内每帧间隔都 >0.5s → 每段仅 1 帧 → 无可测节奏，FPS=0。"""
+        """缓冲内每帧间隔都 >0.5s → 每段仅 1 帧 → 无可测节奏，首窗留空。"""
         tss = [0, 1_000_000_000, 2_000_000_000]   # 间隔 1s
         adb = SfMockAdb(self.L, self._latency_from_ts(tss))
         c = self._collector(adb)
         r = c.sample(1.0)
-        self.assertEqual(r["fps"], 0.0)
+        self.assertIsNone(r["fps"])
 
     def test_stale_semantics_preserved(self):
         """静止判断不受切段影响：缓冲无新帧推进 → fps=0 + stale=True。"""

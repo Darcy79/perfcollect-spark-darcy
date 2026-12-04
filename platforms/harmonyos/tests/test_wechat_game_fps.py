@@ -93,15 +93,16 @@ class WechatGameFpsTests(unittest.TestCase):
         return worker.gap_recheck_summary(), calls, metrics
 
     @staticmethod
-    def _ring(*times, queue='17'):
+    def _ring(*times, queue='17', complete=True):
         pairs = [(stamp, stamp * 10) for stamp in times]
-        return {**read(pairs), 'buffer_queue_id': queue, 'frame_records': pairs}
+        return {**read(pairs), 'buffer_queue_id': queue, 'frame_records': pairs, 'frame_records_complete': complete}
 
     def test_same_round_recovers_each_transient_gap_once_using_actual_read_interval(self):
         for reason in ('no_game_surface', 'no_new_records'):
             with self.subTest(reason=reason):
                 baseline = self._ring(20, 10)
-                first = read([], status=reason) if reason == 'no_game_surface' else baseline
+                first = read([], status=reason) if reason == 'no_game_surface' else {
+                    **baseline, 'frame_records_complete': False}
                 summary, calls, (initial, recovered, regular) = self._drive_rechecks((
                     baseline, first, self._ring(30, 20, 10), self._ring(40, 30, 20)))
                 self.assertEqual('first_window', initial['reason_code'])
@@ -169,7 +170,7 @@ class WechatGameFpsTests(unittest.TestCase):
                 self.assertIsNone(rejected['value'])
 
     def test_persistent_no_new_records_back_off_and_keep_gaps(self):
-        baseline = self._ring(20, 10)
+        baseline = self._ring(20, 10, complete=False)
         summary, calls, metrics = self._drive_rechecks((baseline,) * 7 + (self._ring(30, 20, 10),))
         counts = summary['counts']['no_new_records']
         self.assertEqual(1, counts['failed'])
@@ -179,6 +180,48 @@ class WechatGameFpsTests(unittest.TestCase):
                          [metric['reason_code'] for metric in metrics])
         self.assertTrue(all(metric['value'] is None for metric in metrics[:-1]))
         self.assertNotIn('frame_interval_observation', metrics[-1])
+
+    def test_equal_complete_queue_windows_emit_zero_without_retry_and_resume_frame_tail(self):
+        same = self._ring(20, 10)
+        with patch('perfcollectharmony.wechat_game_fps._MAX_AGE_NS', 5 * NS):
+            summary, calls, (first, zero, again, resumed, normal) = self._drive_rechecks(
+                (same, same, same, self._ring(30, 20, 10), self._ring(40, 30, 20)))
+        self.assertEqual('first_window', first['reason_code'])
+        self.assertEqual([None] * 5, [deadline for _, deadline in calls])
+        self.assertEqual([], summary['recent_gaps'])
+        for metric in (zero, again):
+            self.assertEqual(0, metric['value'])
+            self.assertIsNone(metric['reason_code'])
+            self.assertEqual(0, metric['native_window']['new_records'])
+            self.assertEqual(NS, metric['native_window']['duration_ns'])
+            self.assertEqual(1, metric['aggregation']['weight'])
+            self.assertNotIn('frame_interval_observation', metric)
+        self.assertEqual(1, resumed['value'])
+        self.assertNotIn('frame_interval_observation', resumed)
+        self.assertEqual([100], normal['frame_interval_observation']['intervals'])
+
+    def test_zero_requires_verified_unchanged_full_buffer_and_adjacent_reads(self):
+        prior = self._ring(20, 10)
+        for before, after in (
+                (self._ring(20, 10, queue=None), self._ring(20, 10, queue=None)),
+                (prior, self._ring(20)),
+                (prior, {**prior, 'frame_records': None}),
+                (prior, {**prior, 'frame_records_complete': False}),
+                (prior, {**prior, 'layer': {**prior['layer'], 'node_id': 3}}),
+                (prior, {**prior, 'layer': {**prior['layer'], 'layer_id': 3}}),
+                (prior, self._ring(20, 10, queue='18')),
+                (self._ring(10, 20), self._ring(10, 20)),
+                (prior, prior)):
+            baseline, _ = _window(None, before)
+            stamp = NS if before is after else 2 * NS
+            _, view = _window(baseline, {**after, 'read_host_monotonic_ns': stamp}, previous_read=before)
+            self.assertIsNone(_fps_metric(*view)['value'])
+        _, calls, (_, missing, unproven, zero) = self._drive_rechecks(
+            (prior, read([], status='timing_query_failed'), prior, prior, prior))
+        self.assertEqual('timing_query_failed', missing['reason_code'])
+        self.assertIsNone(unproven['value'])
+        self.assertEqual(0, zero['value'])
+        self.assertEqual(1, sum(deadline is not None for _, deadline in calls))
 
     def test_missing_surface_keeps_gaps_then_recovers_only_the_verified_interval(self):
         empty = {**read([], status='no_game_surface'), 'enumeration': {'empty_output': True}}
@@ -279,7 +322,7 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertAlmostEqual(1.5 * NS, successful['work_ns'], delta=1)
 
     def test_retry_rejects_changed_queue_missing_queue_or_unproved_raw_overlap(self):
-        baseline = self._ring(20, 10)
+        baseline = self._ring(20, 10, complete=False)
         for alternative, reason in (
                 (self._ring(30, 20, queue='18'), 'layer_changed'),
                 (self._ring(30, 20, queue=None), 'layer_changed'),
@@ -293,7 +336,7 @@ class WechatGameFpsTests(unittest.TestCase):
                 self.assertEqual(1, summary['counts']['no_new_records']['failed'])
 
     def test_no_retry_when_stopped_out_of_time_or_reading_normally(self):
-        baseline, good = self._ring(20, 10), self._ring(30, 20, 10)
+        baseline, good = self._ring(20, 10, complete=False), self._ring(30, 20, 10)
         summary, calls, metrics = self._drive_rechecks((baseline, baseline, good), stop_during_wait=True)
         self.assertEqual(2, len(calls))
         self.assertEqual(1, len(metrics))
@@ -527,11 +570,11 @@ class WechatGameFpsTests(unittest.TestCase):
             self.assertIn('spool_archive', recording.terminal)
 
 
-    def _record_with_two_fps_windows(self, points):
+    def _record_with_two_fps_windows(self, points, *, zero=False):
         release = threading.Event()
         third = threading.Event()
         before = [(42, 100), (41, 84)]
-        after = [(44, 132), (43, 116), (42, 100), (41, 84)]
+        after = list(before) if zero else [(44, 132), (43, 116), (42, 100), (41, 84)]
         snapshots = iter((before, after))
 
         def observe(client, key, *, stop_event):
@@ -539,7 +582,8 @@ class WechatGameFpsTests(unittest.TestCase):
             records = next(snapshots, None)
             if records is not None:
                 stamp = time.monotonic_ns() - (NS if records is before else 0)
-                return {**read(records, stamp), 'buffer_queue_id': '17', 'frame_records': records}
+                return {**read(records, stamp), 'buffer_queue_id': '17', 'frame_records': records,
+                        'frame_records_complete': True}
             third.set()
             stop_event.closed.wait(2)
             return read([], status='cancelled')
@@ -556,8 +600,10 @@ class WechatGameFpsTests(unittest.TestCase):
                 called.append(True)
 
             with (patch('perfcollectharmony.wechat_game_fps.observe_wagame_surface', side_effect=observe),
-                  patch('perfcollectharmony.wechat_game_fps._PERIOD_S', 0.001)):
+                  patch('perfcollectharmony.wechat_game_fps._PERIOD_S', 0.001),
+                  patch('perfcollectharmony.wechat_game_fps.read_wagame_surface_timestamps') as direct):
                 recording.collect(data, points=points, on_sample=on_sample)
+                direct.assert_not_called()
             samples = [event['payload']['samples'][0] for event in recording.events
                        if event['event'] == 'sample_batch']
             return samples, recording.terminal
@@ -577,6 +623,19 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertEqual(2, terminal['fps_window_delivery']['delivered'])
         self.assertEqual([], terminal['fps_gap_rechecks']['recent_gaps'])
         self.assertEqual('host_monotonic_ns', terminal['fps_gap_rechecks']['window_timing']['clock'])
+
+    def test_formal_sample_publishes_observed_zero_without_frame_tail(self):
+        (first, baseline, current), terminal = self._record_with_two_fps_windows(3, zero=True)
+        self.assertNotIn('fps', first['metrics'])
+        self.assertIsNone(baseline['metrics']['fps']['value'])
+        metric = current['metrics']['fps']
+        self.assertEqual(0, metric['value'])
+        self.assertEqual('observed', metric['quality']['status'])
+        self.assertEqual(0, metric['native_window']['new_records'])
+        self.assertGreater(metric['aggregation']['weight'], 0)
+        self.assertNotIn('frame_intervals_ns', current)
+        self.assertNotIn('frame_interval_observation', current)
+        self.assertEqual([], terminal['fps_gap_rechecks']['recent_gaps'])
 
     def test_last_pre_stop_window_is_archived_without_reusing_resource_sample(self):
         samples, terminal = self._record_with_two_fps_windows(2)

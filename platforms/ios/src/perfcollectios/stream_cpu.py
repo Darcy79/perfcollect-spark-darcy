@@ -120,3 +120,52 @@ def cpu_metric(observation,*,synthetic,source_version,timing):
         "availability":availability,"semantic_status":"synthetic_only" if synthetic else "source_defined_unverified",
         "quality":("synthetic" if synthetic else "unverified") if present else "missing","reason":observation["reason"],
         "sampling":timing,"scale":SCALE,"native_observation":observation}
+
+
+def system_cpu_metric(row, process_window, last_end, *, first_window=False):
+    """Normalize aggregate single-core loads only with corroborating per-core data."""
+    metric = {"value": None, "display_name": "Device CPU utilization", "unit": "%", "scope": "device",
+              "source": "pymobiledevice3.sysmontap.SystemCPUUsage.CPU_TotalLoad",
+              "source_version": "pymobiledevice3/11.32.0", "statistic": "source_interval_average",
+              "availability": "temporarily_unavailable", "semantic_status": "source_defined_unverified",
+              "quality": "missing"}
+
+    def missing(reason):
+        return {**metric, "reason": reason}
+
+    if row is None:
+        return missing("No system CPU window paired in this Sysmon packet")
+    start, end = row.get("StartMachAbsTime"), row.get("EndMachAbsTime")
+    proc_start, proc_end = process_window["start"], process_window["end"]
+    if first_window:
+        if type(start) is int and type(end) is int and 0 <= start < end < 2**64:
+            metric["native_window"] = {"clock_domain": "device.mach_absolute_time", "start": start,
+                                       "end": end, "unit": "ticks", "timebase": None}
+        return missing("First system CPU window is warm-up")
+    if type(start) is not int or type(end) is not int or not 0 <= start < end < 2**64:
+        return missing("Invalid system CPU native window")
+    if last_end is not None and start < last_end:
+        return missing("System CPU window repeats or overlaps a previous window")
+    if proc_start is None or proc_end is None or proc_start >= proc_end:
+        return missing("No valid process window to align with system CPU")
+    overlap = min(end, proc_end) - max(start, proc_start)
+    if 2*overlap < max(end-start, proc_end-proc_start):
+        return missing("System CPU window does not sufficiently overlap the current process window")
+    metric["native_window"] = {"clock_domain": "device.mach_absolute_time", "start": start,
+                               "end": end, "unit": "ticks", "timebase": None}
+    count = row.get("CPUCount")
+    cores = row.get("PerCPUUsage")
+    usage = row.get("SystemCPUUsage")
+    if (type(count) is not int or not 1 <= count <= 4096 or not isinstance(cores, list)
+            or len(cores) != count or not isinstance(usage, dict)):
+        return missing("System CPU load lacks a complete advertised per-core breakdown")
+    total = usage.get("CPU_TotalLoad")
+    loads = [core.get("CPU_TotalLoad") if isinstance(core, dict) else None for core in cores]
+    if not valid_cpu(total) or total > 100*count or any(not valid_cpu(load) or load > 100 for load in loads):
+        return missing("System CPU aggregate or per-core load is outside its native range")
+    if not math.isclose(total, math.fsum(loads), rel_tol=0, abs_tol=.01):
+        return missing("System CPU aggregate disagrees with the sum of per-core loads")
+    return {**metric, "value": total / count, "availability": "supported", "quality": "unverified",
+            "reason": "Native total agrees with the sum of all advertised per-core percentages",
+            "native_observation": {"CPU_TotalLoad": total, "CPUCount": count,
+                                   "per_cpu_total_load": loads, "formula": "CPU_TotalLoad / CPUCount"}}

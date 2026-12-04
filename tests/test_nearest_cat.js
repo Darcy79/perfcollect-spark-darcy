@@ -1208,6 +1208,53 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(network.yAxis.name,'bytes','小额网络累计量不缩为看似零的MiB');
     eq(network.series[0].data[0][1],512,'网络累计字节原值绘图不生成速率');
 
+    const readKey='io.process_disk_read_bytes_per_second',writeKey='io.process_disk_write_bytes_per_second';
+    const resources={
+      [readKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},
+      [writeKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},
+      'process.thread_count':{unit:'count',scope:'process',statistic:'gauge'},
+      'cpu.system_total_pct':{unit:'%',scope:'device',statistic:'gauge'}
+    };
+    const resourcePoints=[{time:1,values:{[readKey]:null,[writeKey]:0}},{time:3,values:{[readKey]:4096,[writeKey]:2048,'process.thread_count':12,'cpu.system_total_pct':36}}];
+    for(const platform of ['ios','harmonyos']){
+      for(const history of [false,true]){
+        window.PerfPlatformCards.dispose(root);
+        window.PerfPlatformCards.render(root,resources,resourcePoints,1,'s',[],history,'process-resources',platform);
+        const diskOption=option('io_process_disk_read_bytes_per_second');
+        eq(diskOption.yAxis.name,'MB/s',platform+' 进程磁盘速率单位');
+        eq(JSON.stringify(diskOption.series.map(s=>s.data.map(p=>p[1]))),'[[null,0.004096],[0,0.002048]]',platform+' 磁盘速率仅换算单位，保留缺口与真实零');
+        eq(diskOption.series.map(s=>s.name).join('/'),'磁盘读取/磁盘写入',platform+' 磁盘速率标签');
+      }
+    }
+    const smallDisk=option('io_process_disk_read_bytes_per_second');
+    eq(smallDisk.tooltip.formatter([{seriesIndex:0,dataIndex:1,value:[2,0.004096],axisValue:2}]).includes('0.004096 MB/s'),true,'悬停保留小流量的有效数字与十进制单位');
+    const lastDisk=charts.findLast(c=>c.id.endsWith('io_process_disk_read_bytes_per_second-plot'));
+    eq(lastDisk.__rangeSource.lines(2,2)[0].includes('平均 0.004096 MB/s'),true,'区间统计保留小流量');
+    eq(window.PerfPlatformCards.displayText(1,resources[readKey],readKey),'0.000001 MB/s','单字节每秒的锁定读数');
+    eq(window.PerfPlatformCards.displayText(1000000,resources[readKey],readKey),'1 MB/s','百万字节每秒的锁定读数');
+    eq(option('process_thread_count').yAxis.name,'个','线程数保留瞬时数量单位');
+    eq(option('cpu_system_total_pct').series[0].name,'整机 CPU','整机占用独立于进程占整机容量');
+
+    const diskDescriptors=Object.fromEntries([readKey,writeKey].map(k=>[k,{...resources[k],
+      reason_code:'permission_denied',reason:['no_independent_accuracy_or_ownership_confirmation'],
+      quality:{status:'missing',reason:'permission_denied'},view:{version:1,label:k===readKey?'磁盘读取':'磁盘写入',group:'磁盘',color:'#abcdef',summary:[]}}]));
+    const diskSamples=[null,1.5,1.7].map((duration,i)=>({source_timestamp:{value:i+1,unit:'s'},
+      metrics:Object.fromEntries([readKey,writeKey].map(k=>[k,{...diskDescriptors[k],window:{value:duration,unit:'s',clock_domain:i?'device_proc_uptime':null,counter_source:[null,'proc_io','hidumper_storage'][i],...(i?{clock_validation:'device_monotonic'}:{})},value:i&&k===writeKey?2048:null}]))}));
+    eq(window.PerfReportModel.fromSamples(diskSamples).changed.length,0,'磁盘速率实际窗口时长变化仍可比较');
+    diskSamples[2].metrics[writeKey].window.unit='ms';
+    eq(window.PerfReportModel.fromSamples(diskSamples).changed.join(','),writeKey,'磁盘窗口单位变化保留口径告警');
+    window.PerfPlatformCards.dispose(root);
+    window.PerfPlatformCards.render(root,diskDescriptors,[{time:1,values:{[readKey]:null,[writeKey]:null}}],1,'s',[],false,'disk-state','harmonyos');
+    const emptyNote=nodes.findLast(n=>n.className==='platform-chart-note');
+    eq(emptyNote.textContent,'读写均无数据 · 设备拒绝读取进程磁盘计数','两方向相同缺数原因合并展示');
+    eq(emptyNote.parentNode.hidden,false,'全空保留磁盘图卡');
+    eq(nodes.findLast(n=>n.className==='platform-unavailable').hidden,true,'缺数原因只在磁盘卡内显示');
+    window.PerfPlatformCards.render(root,diskDescriptors,[{time:2,values:{[readKey]:0,[writeKey]:null}}],1,'s',[],false,'disk-state','harmonyos');
+    eq(option('io_process_disk_read_bytes_per_second').series.length,1,'读计数恢复后在原图绘制真实零值');
+    eq(emptyNote.textContent,'磁盘写入无数据 · 设备拒绝读取进程磁盘计数','单向缺数保留对应原因');
+    window.PerfPlatformCards.render(root,diskDescriptors,[{time:3,values:{[readKey]:1,[writeKey]:2}}],1,'s',[],false,'disk-state','harmonyos');
+    eq(emptyNote.hidden,true,'两方向恢复后移除缺数说明');
+
     window.PerfPlatformCards.dispose(root);
     const temperature={'temperature.battery_c':{unit:'c',scope:'device',source:'pymobiledevice3.diagnostics.get_battery'}};
     window.PerfPlatformCards.render(root,temperature,[

@@ -64,7 +64,7 @@ class HarmonyBackend:
         if self.capture_profile == 'app_recording':
             limits = self.adapter.app_recording_limits()
             self.default_capture_window = {'mode':'manual', 'rounds':None, 'timeout_s':None,
-                'metrics':['CPU','PSS内存']+[labels[k] for k,v in options.items() if v],
+                'metrics':['CPU','PSS内存','进程磁盘读写速率']+[labels[k] for k,v in options.items() if v],
                 'start_label':'▶ 开始采集', **{key: limits[key] for key in (
                     'max_duration_s', 'max_samples', 'max_raw_bytes', 'max_segments', 'max_index_bytes')}}
             self.capture_notice = None

@@ -21,6 +21,15 @@ FILES = {
 MEMORY = {'memory.'+name+'_bytes' for name in ('phys_footprint','resident','virtual','compressed',
           'anonymous','resident_private','resident_shared','purgeable','anonymous_peak','wired')}
 DISK = {'io.process_disk_read_bytes','io.process_disk_written_bytes'}
+SYSMON_METRICS = {
+    **dict.fromkeys(MEMORY | DISK, ('bytes', 'process')),
+    'cpu.process_percent_of_core': ('%', 'process'),
+    'cpu.process_percent_of_device_capacity': ('%', 'process'),
+    'cpu.system_total_pct': ('%', 'device'),
+    'process.thread_count': ('count', 'process'),
+    'io.process_disk_read_bytes_per_second': ('bytes/s', 'process'),
+    'io.process_disk_write_bytes_per_second': ('bytes/s', 'process'),
+}
 NETWORK = {'network.process_rx_bytes','network.process_tx_bytes'}
 GPU = {'gpu.device_utilization','gpu.renderer_utilization','gpu.tiler_utilization'}
 DERIVED_FILE = {'app_frames':'frame-windows.jsonl','sysmon':'process-observations.jsonl',
@@ -199,8 +208,8 @@ class PointAdmission:
                         raise ValueError('invalid process FPS object')
                     new_objects.add(key);unit,scope='fps','process'
             elif source=='sysmon':
-                if key not in MEMORY|DISK|{'cpu.process_percent_of_core','cpu.process_percent_of_device_capacity'}:raise ValueError('invalid Sysmon metric')
-                unit,scope=('%' if key.startswith('cpu.') else 'bytes'),'process'
+                if key not in SYSMON_METRICS:raise ValueError('invalid Sysmon metric')
+                unit,scope=SYSMON_METRICS[key]
             elif source=='network':
                 if key not in NETWORK or metric.get('statistic')!='cumulative_counter':raise ValueError('invalid network metric/counter')
                 unit,scope='bytes','process'
@@ -212,7 +221,8 @@ class PointAdmission:
             if number is None:
                 if not isinstance(metric.get('reason'),str) or not metric['reason']:raise ValueError('missing metric reason')
             elif (type(number) not in (int,float) or not 0<=number<2**64 or not math.isfinite(number) or
-                  (unit=='bytes' and type(number) is not int) or (key in GPU and number>100)):
+                  (unit in ('bytes','count') and type(number) is not int) or
+                  ((key in GPU or key=='cpu.system_total_pct') and number>100)):
                 raise ValueError('invalid metric value; missing values must be explicit')
         if len(new_objects)>64:raise ValueError('FPS object residency exceeded')
         try:

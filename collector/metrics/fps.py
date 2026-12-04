@@ -32,7 +32,7 @@
 容错冗余（2026-08-12 自查优化）：
   - 游戏不在前台 → 渲染层销毁 → 报 no_layer，5s 节流重试 --list
   - --latency 读取失败 → 层已失效，立即重匹配
-  - 0 帧/静止 = 游戏确实没在渲染，是合法结果，不误换层
+  - 同一层的连续有效观测确认无新增帧才报 0；空缓冲仍保留缺口
   - --list 本身读失败/输出为空 → 报 probe_fail（2026-09-11 新增）：此前与
     no_layer 混用，主机 adb 链路瞬时失败被误报成"游戏不在前台"，
     事后完全不可判读（run 20260911_162353：51/63 点误报 no_layer，
@@ -145,7 +145,8 @@ class FpsCollector:
         self.layer = None
         self.refresh_ns = DEFAULT_REFRESH_NS
         self._next_resolve = 0.0
-        self._last_max_ts = None   # 上次缓冲最新帧时间戳（用于静止判断）
+        self._zero_observation = None
+        self._last_max_ts = None   # 上次缓冲最新帧时间戳（判断主段是否更新）
         self._last_seen_ts = None  # 上次缓冲最大有效帧时间戳（用于"只算新帧"）
         # 最近一次由新帧算出的帧时间分布（无新帧时沿用；层切换时随基准一并重置）
         self._last_frame_stats = None
@@ -172,6 +173,7 @@ class FpsCollector:
         # PID 生命周期由主循环确认；只发信号，实际状态重置在 FPS worker 自己的
         # sample() 开头执行，避免跨线程直接改 layer/基准造成竞态。
         self._process_reset_requested = threading.Event()
+        self._process_at_sample = None
 
     def resolve_layer(self):
         """旧签名兼容：只返回层名（可能 None）。错误码区分见 resolve_layer_ex()。"""
@@ -265,6 +267,7 @@ class FpsCollector:
         只动帧统计三件套，不碰 mode / _ever_surfaceview / _gfx_* ——
         "SF 层短暂丢失时保留 sf 通道重匹配"的记忆逻辑依赖后者。
         """
+        self._zero_observation = None
         self._last_max_ts = None
         self._last_seen_ts = None
         self._last_frame_stats = None
@@ -302,6 +305,14 @@ class FpsCollector:
     def notify_process_changed(self):
         """目标进程退出/重启后请求下一次采样失效旧 Surface 图层。"""
         self._process_reset_requested.set()
+
+    def _process_identity(self):
+        return (getattr(self.target_resolver, "pid", None),
+                getattr(self.target_resolver, "proc_name", None))
+
+    def _process_changed(self, identity):
+        return (self._process_reset_requested.is_set() or identity != self._process_identity()
+                or (self.target_resolver is not None and not identity[0]))
 
     def _apply_process_reset(self):
         if not self._process_reset_requested.is_set():
@@ -354,7 +365,7 @@ class FpsCollector:
             out = self.adb.shell(["dumpsys", "gfxinfo", self.package])
         except Exception:
             return None
-        return self._parse_gfxinfo(out)
+        return self._parse_gfxinfo(out) if isinstance(out, str) else None
 
     def _switch_to_gfx(self, ts):
         """切到 gfx 通道并返回首个样本（首轮执行 reset）。
@@ -364,11 +375,13 @@ class FpsCollector:
         更多有效数据，只会增加 ADB 往返和切换延迟。
         """
         self.mode = "gfx"
+        self._zero_observation = None
         self._gfx_inited = False
         self._gfx_last = None
         return self._sample_gfx(ts)
 
     def _sample_gfx(self, ts):
+        identity = self._process_identity()
         if not self._gfx_inited:
             try:
                 self.adb.shell(["dumpsys", "gfxinfo", self.package, "reset"])
@@ -378,6 +391,10 @@ class FpsCollector:
             self._gfx_last = None
 
         cur = self._gfx_read()
+        if self._process_changed(identity):
+            self.notify_process_changed()
+            return {"layer": None, "total_frames": None, "fps": None,
+                    "jank_rate": None, "error": "process_changed_during_query"}
         if cur is None:
             # gfxinfo 无数据（如微信 WebGL）→ 回退 SurfaceFlinger 通道
             self.mode = "sf"
@@ -420,23 +437,30 @@ class FpsCollector:
                     result["jank_rate"] = round(result["jank_count"] / df, 4)
                 elif df == 0 and total > 0:
                     result["fps"] = 0.0   # 已有累计帧，本窗无新帧才是静止。
+                    result["window_duration_ns"] = round(dt * 1e9)
         self._gfx_last = (ts, total, janky)
         return result
 
     @staticmethod
     def _parse_latency(out):
-        """解析 --latency 输出。
+        refresh, stamps, _ = FpsCollector._decode_latency(out)
+        return refresh, stamps
 
-        返回 (refresh_ns, frame_timestamps)。刷新周期取**首个非空行**（旧实现按
+    @staticmethod
+    def _decode_latency(out):
+        """解析 --latency，并判断回包是否完整到足以证明静止。
+
+        刷新周期取**首个非空行**（旧实现按
         "物理第 0 行"判定，输出带前导空行时刷新周期会被误当帧时间戳）；该行须为
         纯数字且落在物理窗口 [FPS_REFRESH_NS_MIN, FPS_REFRESH_NS_MAX] 才采用，
         保证落盘 refresh_hz 恒为正数。帧时间戳取第二列（actualPresentTime），
         单列格式直接取值；0 与哨兵值（>3 年）丢弃。
         """
-        lines = out.splitlines()
+        lines = out.splitlines() if isinstance(out, str) else ()
         refresh = DEFAULT_REFRESH_NS
         timestamps = []
         first_seen = False
+        complete = False
         for line in lines:
             s = line.strip()
             if not s:
@@ -449,8 +473,12 @@ class FpsCollector:
                     v = int(m.group(1))
                     if FPS_REFRESH_NS_MIN <= v <= FPS_REFRESH_NS_MAX:
                         refresh = v
+                        complete = True
                     continue
                 # 非纯数字（坏首行）→ 保持旧行为：按帧数据解析（通常被 isdigit 过滤）
+            fields = s.split()
+            if len(fields) not in (1, 3) or any(not part.isascii() or not part.isdigit() for part in fields):
+                complete = False
             if "\t" in s:
                 cols = s.split("\t")
                 t = cols[1] if len(cols) >= 2 else cols[0]
@@ -463,7 +491,7 @@ class FpsCollector:
                 v = int(t)
                 if 0 < v <= MAX_VALID_TS:
                     timestamps.append(v)
-        return refresh, timestamps
+        return refresh, timestamps, complete
 
     def _jank_threshold_ns(self, new_ts):
         """按实际呈现节奏校准 Jank 阈值（2026-08-27 修复假 Jank）。
@@ -543,16 +571,52 @@ class FpsCollector:
                 "intervals_ns": intervals, "coverage_flags": flags,
                 "omitted_frames": omitted}
 
+    def _confirm_static_window(self, ts, stamps, frames, complete, probe_recording):
+        previous, self._zero_observation = self._zero_observation, None
+        if (not complete or not stamps or "timestamp_regression" in frames["coverage_flags"]
+                or not re.search(r"#\d+(?:\(BLAST\))?$", frames["layer"] or "")):
+            return False
+
+        # Prefer the device observation time and stream identity for autonomous queries.
+        clock, instant, seq = ("host_sample_clock", round(ts * 1e9), None)
+        if isinstance(probe_recording, dict):
+            probe = probe_recording["probe"]
+            clock = ("device_probe", probe["token"])
+            instant, seq = int(probe_recording["device_completed_ns"]), probe["seq"]
+        signature = (frames["layer"], frames["layer_generation"], tuple(sorted(set(stamps))))
+        self._zero_observation = (signature, clock, instant, seq)
+        if previous is None or frames["timestamps_ns"]:
+            return False
+        prev_signature, prev_clock, prev_instant, prev_seq = previous
+        if clock == prev_clock and instant <= prev_instant:
+            self._zero_observation = None
+            return False
+        if (signature != prev_signature or clock != prev_clock
+                or (seq is not None and seq != prev_seq + 1)):
+            return False
+        frames["window_duration_ns"] = instant - prev_instant
+        frames["window_clock_domain"] = "device_probe" if seq is not None else clock
+        return True
+
     def sample(self, ts):
+        queried_process = self._process_identity()
+        missing_pid = self.target_resolver is not None and not queried_process[0]
+        previous_process = self._process_at_sample
+        if previous_process != queried_process and (previous_process is not None or missing_pid):
+            self.notify_process_changed()
+        self._process_at_sample = queried_process
         if getattr(self.adb, "fps_query_mode", None) == "probe":
             if (getattr(self.adb, "_fps_probe_owner", None) is not self
-                    or self._process_reset_requested.is_set()):
+                    or self._process_reset_requested.is_set()
+                    or (not missing_pid and (not self.layer or self.mode == "gfx"))):
                 self.adb.close_fps_probe()
                 self.adb._fps_probe_owner = self
-            # Pause autonomous device work when no SF layer/gfxinfo is selected.
-            if not self.layer or self.mode == "gfx":
-                self.adb.close_fps_probe()
         self._apply_process_reset()
+        if missing_pid:
+            # A retained SF layer or package counter cannot identify a live process.
+            self._raw_last_ts = None
+            return {"layer": None, "total_frames": None, "fps": None,
+                    "jank_rate": None, "error": "no_pid"}
         if (self.layer and self.target_resolver is not None
                 and not self._layer_component(parse_layer_name(self.layer))):
             self._set_layer(None)
@@ -585,7 +649,6 @@ class FpsCollector:
                         "hint": hint or "应用未在前台或无渲染层"}
 
         queried_layer = self.layer
-        queried_process = getattr(self.target_resolver, "proc_name", None)
         try:
             out = (getattr(self.adb, "fps_shell", None) or self.adb.shell)(["dumpsys", "SurfaceFlinger", "--latency", self.layer])
         except Exception as e:
@@ -594,7 +657,7 @@ class FpsCollector:
             return {"layer": None, "total_frames": None, "fps": None,
                     "jank_rate": None, "error": "layer_read_fail", "detail": str(e)}
 
-        refresh, timestamps = self._parse_latency(out)
+        refresh, timestamps, complete = self._decode_latency(out)
         self.refresh_ns = refresh
         n = len(timestamps)
 
@@ -606,28 +669,26 @@ class FpsCollector:
         # 层与稀疏缓冲适配（2026-08-27）：窗口层 total_frames 可能为 1（无统计意义），
         # 且游戏启动初期 SurfaceView 渲染层尚未创建时不能死等——先主动重匹配
         # （5s 节流内不动作），SurfaceView 出现即换层；仍无帧再试 gfxinfo。
-        if n <= 1 and self.layer and not self.layer_is_surfaceview:
+        allow_gfx_fallback = n <= 1 and self.layer and not self.layer_is_surfaceview
+        if allow_gfx_fallback:
             self._try_resolve(ts)
             if self.layer and self.layer_is_surfaceview:
                 try:
                     out = (getattr(self.adb, "fps_shell", None) or self.adb.shell)(["dumpsys", "SurfaceFlinger", "--latency", self.layer])
-                    refresh, timestamps = self._parse_latency(out)
+                    refresh, timestamps, complete = self._decode_latency(out)
                     self.refresh_ns = refresh
                     n = len(timestamps)
                     queried_layer = self.layer
                 except Exception:
                     n = 0
+                    complete = False
                     queried_layer = None
-            if (n <= 1 and not self._is_wechat_minigame and self._last_probe_err != "ambiguous_layer"
-                    and self._gfx_read() is not None):
-                return self._switch_to_gfx(ts)
 
         if self._last_probe_err == "ambiguous_layer":
             return {"layer": None, "total_frames": None, "fps": None,
                     "jank_rate": None, "error": "ambiguous_layer", "hint": "多个渲染层，无法确认采集目标"}
 
-        if (self._process_reset_requested.is_set()
-                or queried_process != getattr(self.target_resolver, "proc_name", None)):
+        if self._process_changed(queried_process):
             self.notify_process_changed()
             return {"layer": None, "total_frames": None, "fps": None,
                     "jank_rate": None, "error": "process_changed_during_query"}
@@ -648,20 +709,32 @@ class FpsCollector:
             self._raw_frames(timestamps) if queried_layer == self.layer else
             {"available": False, "reason": "layer_changed_during_query"})
 
-        if not result["_raw_frames"]["available"]:
+        frames = result["_raw_frames"]
+        static = False
+        if frames["available"]:
+            static = self._confirm_static_window(ts, timestamps, frames, complete, probe_recording)
+        if (allow_gfx_fallback and n <= 1 and not static and not self._is_wechat_minigame
+                and not self.layer_is_surfaceview and self._gfx_read() is not None):
+            if self._process_changed(queried_process):
+                self.notify_process_changed()
+                return {"layer": None, "total_frames": None, "fps": None,
+                        "jank_rate": None, "error": "process_changed_during_query"}
+            return self._switch_to_gfx(ts)
+        if not frames["available"]:
+            self._zero_observation = None
             result.update(fps=None, total_frames=None, error="layer_changed_during_query")
             return result
 
         # 新鲜度：以"缓冲最新帧时间戳是否推进"判断（帧时间戳与 uptime 基准不同，
         # 不能直接比较；持续渲染则最新帧单调前移，静止/暂停则不变）
-        cur_max = timestamps[-1] if timestamps else None
+        cur_max = max(timestamps, default=None)
         advancing = bool(cur_max is not None and self._last_max_ts is not None
                          and cur_max > self._last_max_ts)
 
         # FPS：按大 gap 切段，取帧数最多的主段用跨度算（2026-09-01 OPPO 修复）。
         # 背景：OPPO 的 SF 缓冲 128 帧时间戳稀疏分布在约 35 分钟里，旧版全缓冲
         # 首尾跨度算出病态低值（127/2108s ≈ 0.06 → 显示 0.01）；荣耀等连续缓冲
-        # 全缓冲即单段，行为与旧版一致。静止判断（advancing/stale）语义不变。
+        # 全缓冲即单段；有可测主段时保持原有跨度口径。
         #
         # 【口径说明 / 2026-09-11】FPS 与 Jank/P95 的时间窗不同，是有意保留的设计，
         # 勿"顺手统一"：
@@ -671,7 +744,13 @@ class FpsCollector:
         #     滞留 30-60s、期间重复污染每个采样点（2026-08-21 修复）。
         #   因此同一点位可能出现"FPS 正常但 Jank 偏高"：FPS 是均值（被非卡顿帧
         #   稀释），Jank 是短窗瞬时值。解读以持续段为准，勿用单点互相对质。
-        if n >= 2 and (self._last_max_ts is None or advancing):
+        if "timestamp_regression" in frames["coverage_flags"]:
+            result["error"] = "timestamp_regression"
+        elif not timestamps:
+            result["error"] = "no_frame_timestamps"
+        elif static:
+            result.update(fps=0.0, stale=True)
+        elif n >= 2 and (self._last_max_ts is None or advancing):
             main_seg = _main_segment(timestamps)
             if len(main_seg) >= 2:
                 span_s = (main_seg[-1] - main_seg[0]) / 1e9
@@ -688,18 +767,9 @@ class FpsCollector:
                     if len(main_seg) < FPS_MIN_SEGMENT_FRAMES:
                         # 主段帧数过少 → 读数统计上不可靠（低置信），数值仍落盘
                         result["fps_warn"] = "low_frames"
-            else:
-                result["fps"] = 0.0   # 缓冲内仅孤立帧，无可测渲染节奏
-        else:
-            if n >= 2 or not self._is_wechat_minigame:
-                result["fps"] = 0.0
-            if n >= 2 and cur_max is not None and self._last_max_ts is not None \
-                    and cur_max <= self._last_max_ts:
-                result["stale"] = True
         self._last_max_ts = cur_max
 
         # 节奏阈值仍由本窗新增帧定义；已证明重叠的首个间隔也计入统计。
-        frames = result["_raw_frames"]
         new_ts = [int(stamp) for stamp in frames["timestamps_ns"]]
         self._last_seen_ts = self._raw_last_ts
         if "timestamp_regression" in frames["coverage_flags"]:

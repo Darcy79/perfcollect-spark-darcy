@@ -10,6 +10,10 @@ from uuid import uuid4
 from frame_tails import FrameTails
 
 
+_DISK_RATE_KEYS = {'io.process_disk_read_bytes_per_second', 'io.process_disk_write_bytes_per_second'}
+_DISK_WINDOW_OBSERVATIONS = {'reason', 'value', 'clock_domain', 'clock_validation', 'counter_source'}
+
+
 class LiveSeriesWindow:
     """Immutable-by-publication arrival window shared with the HTTP status snapshot."""
 
@@ -87,7 +91,10 @@ class LiveBatchProjection:
             for key, metric in sample['metrics'].items():
                 window = metric.get('window')
                 if isinstance(window,dict):
-                    window = {k:v for k,v in window.items() if k != 'reason'}
+                    # Disk rates use the observed interval and clock evidence of each pair of counters.
+                    measured_disk_rate = key in _DISK_RATE_KEYS and metric.get('unit') == 'bytes/s'
+                    ignored = _DISK_WINDOW_OBSERVATIONS if measured_disk_rate else {'reason'}
+                    window = {k:v for k,v in window.items() if k not in ignored}
                 scope = metric.get('scope')
                 target_instance = (sample.get('target') or {}).get('recording_process_instance')
                 if isinstance(target_instance, str) and target_instance and scope in (

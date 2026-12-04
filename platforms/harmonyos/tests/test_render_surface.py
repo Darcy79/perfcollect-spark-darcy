@@ -42,6 +42,20 @@ def adapter_for(surfaces, timestamps, *, stop_after=None):
 
 
 class RenderSurfaceTests(unittest.TestCase):
+    def test_complete_frame_records_require_a_unique_cleanly_terminated_section(self):
+        clean = timing(GAME)
+        for response, complete in (
+                (clean, True),
+                (clean + 'surface [composer]:\n11:21\n', True),
+                (clean + timing(GAME), False),
+                (clean.rstrip(), False),
+                (timing(GAME, '90:91\n80:bad\n'), False),
+                (CommandResult(('fake',), 0, clean, '', output_complete=False), False)):
+            with self.subTest(response=response):
+                adapter, _ = adapter_for(surface(GAME), response)
+                snapshot = adapter.observe_wagame_surface('PHONE')
+                self.assertEqual(complete, snapshot.get('frame_records_complete', False))
+
     def test_direct_timing_reads_one_exact_name_and_returns_no_identity(self):
         for output, status in ((timing(GAME), 'observed'),
                                (timing(OTHER), 'layer_section_missing'),

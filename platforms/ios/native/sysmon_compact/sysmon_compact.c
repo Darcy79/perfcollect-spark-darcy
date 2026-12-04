@@ -260,7 +260,8 @@ static int walk(Parser *p, Node n, uint32_t depth, enum mode mode, int emit) {
             if (mode == PACKET || mode == ROW) {
                 if (!text) return 0;
                 if (named(p, key, "Processes")) nested = PROCESSES;
-                else if (!named(p, key, "SystemCPUUsage") && !named(p, key, "CPUCount") &&
+                else if (!named(p, key, "SystemCPUUsage") && !named(p, key, "PerCPUUsage") &&
+                         !named(p, key, "CPUCount") &&
                          !named(p, key, "EnabledCPUs") && !named(p, key, "StartMachAbsTime") &&
                          !named(p, key, "EndMachAbsTime")) keep = 0;
             }

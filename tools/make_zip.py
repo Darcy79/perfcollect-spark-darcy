@@ -86,7 +86,7 @@ IOS_DECODERS = {
     "activity_decoder/build/activity_decoder.dll": "ff3b1fe6b7e38ff81055e101bca28914aa53b7b2ed411fdd29afae42274f7a27",
     "activity_decoder_continuous/build/activity_decoder.dll": "8732f020086a7e0c2bd38494c99deb60c511659716d1b85b6ddad5ee85caaab7",
     "activity_decoder_stream/build/activity_decoder.dll": "0f0937853274eafa71ede86d9d9f8646dd1f0aeb3f84248f68e875c7fcebdf3a",
-    "sysmon_compact/build/sysmon_compact.dll": "c9d4913f2b4ac3b4bac0c1fc89daef9a6735032d3a1de34be5338af6323eb4ea",
+    "sysmon_compact/build/sysmon_compact.dll": "febb08b2643fd70babc41dda425411d87b9daefb0463e4fe342eaeae0fa54383",
     "coreprofile_graphics/build/graphics_filter.dll": "4db2e3be800e1101d7f29bdc421216780a2dbc09f62f384261d834dd50328da4",
 }
 

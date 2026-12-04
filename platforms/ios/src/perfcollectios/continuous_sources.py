@@ -12,7 +12,7 @@ _SYSMON_COMPACT_REQUIRED = frozenset({
     'pid', 'uniqueID', 'startAbsTime', 'cpuUsage', 'procAge',
     'cpuTotalUser', 'cpuTotalSystem', 'physFootprint',
 })
-_SYSMON_COMPACT_FIELDS = _SYSMON_COMPACT_REQUIRED | {name for name, *_ in ALL_FIELDS}
+_SYSMON_COMPACT_FIELDS = _SYSMON_COMPACT_REQUIRED | {'threadCount'} | {name for name, *_ in ALL_FIELDS}
 
 
 class TapSource:

@@ -82,6 +82,7 @@ def _timestamp_pairs(stdout, name):
     active = False
     pairs = {}
     raw_pairs = []
+    clean_end = stdout.endswith(('\n', '\r'))
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
         if active:
@@ -92,10 +93,14 @@ def _timestamp_pairs(stdout, name):
                 raw_pairs.append(item)
                 continue
             active = False
+            if line and not (line.startswith('surface [') or line.startswith('-----')):
+                clean_end = False
         if line == heading:
             sections += 1
             active = True
-    return bool(sections), [list(pair) for pair in pairs], raw_pairs if sections == 1 else None
+    unique = sections == 1
+    return bool(sections), [list(pair) for pair in pairs], raw_pairs if unique else None, (
+        unique and bool(raw_pairs) and clean_end)
 
 
 def _boundary(previous, connect_key, layer):
@@ -132,9 +137,9 @@ def _read_timestamps(client, connect_key, layer_name, *, stop_event, deadline_s,
         return {'status': 'recheck_deadline_elapsed'}
     if not timing.ok:
         return {'status': 'timing_query_failed'}
-    found, pairs, frame_records = _timestamp_pairs(timing.stdout, layer_name)
+    found, pairs, frame_records, complete = _timestamp_pairs(timing.stdout, layer_name)
     return {'timestamp_pairs': pairs, 'read_host_monotonic_ns': timing.received_host_monotonic_ns,
-            'frame_records': frame_records,
+            'frame_records': frame_records, 'frame_records_complete': complete,
             'status': 'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing'}
 
 

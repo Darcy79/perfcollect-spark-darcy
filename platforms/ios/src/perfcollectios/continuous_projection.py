@@ -9,9 +9,9 @@ from .continuous_codec import decode,encode,packed,validate_native
 from .continuous_native import ContinuousDecoder
 from .continuous_storage import DERIVED
 from . import native_activity_decoder as native,frame_presented_stats as stats,activity_frame_probe as probe
-from .stream_cpu import CpuCounterContinuity,cpu_observation,cpu_metric
+from .stream_cpu import CpuCounterContinuity,cpu_observation,cpu_metric,system_cpu_metric
 from .projection import sysmon_cpu_count_field
-from .stream_process_fields import process_observation,process_metrics
+from .stream_process_fields import ProcessActivity,process_observation,process_metrics
 from .graphics_source import graphics_observation
 from .graphics_gpu import utilization_metrics
 from .network_source import _counter_state,_native_time,_source_deltas
@@ -113,7 +113,10 @@ class Projector:
                 'format','status','scope','coverage','host_total_available','miniapp_attribution')}
             self.network_deltas=MainProcessDeltas()
         self.sysmon_cpu_context=None
+        self.system_cpu_end=None
+        self.system_cpu_seen=False
         self.cpu_counter=CpuCounterContinuity() if source.source=='sysmon' else None
+        self.process_activity=ProcessActivity() if source.source=='sysmon' else None
         self.sysmon_missing_count=0;self.sysmon_missing_since=None
         self.sysmon_decoder=None
         if native_sysmon and source.source=='sysmon':
@@ -192,6 +195,7 @@ class Projector:
     def sysmon(self,packet,entry):
         rows=packet if isinstance(packet,list) else [packet]
         if len(rows)>128:raise ValueError('Sysmon batch bound')
+        system_row=None
         for row in rows:
             if type(row) is not dict:raise ValueError('Sysmon native row type')
             if self.overhead and ('Processes' in row or 'SystemCPUUsage' in row):
@@ -214,7 +218,10 @@ class Projector:
                     'core_count_source':'pymobiledevice3.sysmontap.CPUCount',
                     'observed_host_perf_ns':entry['observed_host_perf_ns'],'native_ref':entry['native_ref'],
                     'reason':'Raw system load scale is unverified; CPUCount is the device-reported denominator'}
+            if 'SystemCPUUsage' in row:
+                system_row=row
             if 'Processes' not in row:continue
+            current_system_row,system_row=system_row,None
             processes=row['Processes'];pid=self.binding.target['process_id']
             if type(processes) is not dict:raise ValueError('Sysmon Processes schema')
             if pid in processes and str(pid) in processes:raise ValueError('Ambiguous selected PID')
@@ -282,9 +289,20 @@ class Projector:
                 capacity['counter_delta']=recovery
             metrics.update(process_metrics(process_observation(decoded,cpu['native_window']),include_memory=True,include_io=False,
                 synthetic=self.synthetic,source_version='pymobiledevice3/11.32.0',timing=timing))
-            ref=self.source.append_derived(DERIVED['sysmon'],{'decoded_process':encode(decoded),'CPU':cpu,'native_window':cpu['native_window']},entry['source_seq'])
+            activity, disk_prior=self.process_activity.observe(
+                decoded,cpu,entry,self.binding.native_instance,timing['requested_interval_ms'],missing=bool(missing_snapshots))
+            metrics.update(activity)
+            system_cpu=system_cpu_metric(current_system_row,cpu['native_window'],self.system_cpu_end,
+                                         first_window=not self.system_cpu_seen)
+            if current_system_row is not None:
+                self.system_cpu_seen=True
+            if 'native_window' in system_cpu:
+                self.system_cpu_end=system_cpu['native_window']['end']
+            metrics['cpu.system_total_pct']=system_cpu
+            ref=self.source.append_derived(DERIVED['sysmon'],{'decoded_process':encode(decoded),'CPU':cpu,
+                'native_window':cpu['native_window'],'process_activity':activity,'system_cpu':system_cpu},entry['source_seq'])
             self.publish(metrics,entry,cpu['native_window'],derived_ref=ref,
-                prior_observation_ref=recovery['begin_ref'] if recovery is not None else None)
+                prior_observation_ref=recovery['begin_ref'] if recovery is not None else disk_prior)
     def network(self,packet,entry):
         if not self.binding.identity_gate or not self.binding.native_instance:raise ValueError('Network identity gate unavailable')
         pid=self.binding.target['process_id']

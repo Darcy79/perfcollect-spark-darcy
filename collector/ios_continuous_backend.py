@@ -214,7 +214,8 @@ class IOSContinuousBackend(IOSBackend):
         self._continuous_profile=profile
         self.default_capture_window={'rounds':request_for('planning',seconds)['continuous']['limits']['max_points'],
             'duration_s':seconds,'timeout_s':seconds,'mode':'manual' if seconds is None else 'duration',
-            'metrics':['CoreProfile FPS','Jank','BigJank','Stutter','进程CPU','进程内存','进程上下行 KB/s','设备GPU'],
+            'metrics':['CoreProfile FPS','Jank','BigJank','Stutter','进程CPU','进程内存',
+                       '进程线程数','进程磁盘读写速率','整机CPU','进程上下行 KB/s','设备GPU'],
             'start_label':'▶ 开始采集'}
         if seconds is None:
             self.default_capture_window['stop_policy']='manual'

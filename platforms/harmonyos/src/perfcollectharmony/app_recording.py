@@ -10,7 +10,7 @@ import threading
 import time
 
 from . import __version__
-from .adapter import ADAPTER_CONTRACT, ADAPTER_ID, _target
+from .adapter import ADAPTER_CONTRACT, ADAPTER_ID, _metric, _target
 from .app_owned import select_app_metrics
 from .core import CaptureResult
 from .frame_jank import frame_interval_fields
@@ -18,6 +18,7 @@ from .hdc import HdcError, _RecordingStartupTiming, build_pid_recording_command,
 from .hosted_target import host_process_snapshot, select_host_binding
 from .incremental import IncrementalRounds
 from .metrics import map_round, reported_logical_cpu_count
+from .process_disk_io import ProcessDiskIo, bound_start_ticks, process_start_ticks as _start_ticks
 from .raw_spool import owned_spool_archive
 from .recording_lifecycle import APP_RECORDING_LIMITS, RecordingLimits
 from .sampling_rates import metric_timing
@@ -124,16 +125,6 @@ def _processes(output):
 def _collectors(output):
     return {pid for pid, name in _processes(output)
             if name.rsplit('/', 1)[-1].strip('[]') == 'SP_daemon'}
-
-
-def _start_ticks(text, pid):
-    match = re.fullmatch(r'([0-9]+) \(.*\) ([^\r\n]+)', text.strip())
-    if match is None or int(match[1]) != pid:
-        return None
-    tail = match[2].split()
-    if len(tail) < 20 or not re.fullmatch(r'[0-9]{1,24}', tail[19]):
-        return None
-    return int(tail[19]) or None
 
 
 def _observe_collector(client, key, command, *, deadline, local_running=None):
@@ -277,6 +268,9 @@ class _Recording:
         self.wechat_game = preparation.get('wechat_game', False)
         self.game_fps = (WechatGameFps(client, self.key, self.close, stop)
                          if preparation.get('wechat_game_fps') else None)
+        disk_start_ticks = bound_start_ticks(binding, self.request.pid)
+        self.process_disk = ProcessDiskIo(client, self.key, self.request.pid, self.request.expected_name,
+                                         self.close, stop, start_ticks=disk_start_ticks)
         self.path = path
         self.transport = transport
         self.injected = injected
@@ -403,6 +397,19 @@ class _Recording:
                     status='partial', reason='same_connection_pid_start_ticks',
                     coverage='same_recording_only',
                     binding_at_sample_time='recent_same_connection_recheck')
+        disk_observation = self.process_disk.next_observation()
+        if disk_observation is None:
+            sample['observation_mode'] = 'metric_update'
+        else:
+            disk_metrics, disk_timing = disk_observation
+            if identity_reason is not None:
+                for key, metric in disk_metrics.items():
+                    metric.update(value=None, raw=None, reason_code=identity_reason,
+                                  window={'value': None, 'unit': 's', 'reason': identity_reason})
+                    disk_timing[key]['observation'] = 'missing_no_interpolation'
+            native['metrics'].update(disk_metrics)
+            metrics.update({key: _metric(item, key) for key, item in disk_metrics.items()})
+            sample['metric_timing'].update(disk_timing)
         if self.game_fps is not None:
             fps = self.game_fps.next_metric()
             if fps is None:
@@ -571,6 +578,7 @@ class _Recording:
             transport.pop('stdout_prefix')
             transport.pop('stderr_prefix')
         timing = {}
+        timing['process_disk_delivery'] = self.process_disk.summary()
         if self.startup_timing is not None:
             timing['startup_timing'] = {
                 **asdict(self.startup_timing),
@@ -683,6 +691,7 @@ class _Recording:
                     on_chunk_state=self.chunk.update, drain_on_stop=True, **launch_options)
             finally:
                 self.binding_closed.set()
+                self.process_disk.close()
                 self.settle_identity()
                 if self.binding_thread is not None:
                     self.binding_thread.join(timeout=3)

@@ -19,6 +19,7 @@ from .observability import CURRENT_OBSERVATION, ObservedStop
 from .device_info import OPTIONAL_METADATA_FIELDS, network_state_from_netsys, resolve_metadata, target_metadata
 from .app_labels import label_projection, diagnose_label_response
 from .sampling_rates import metric_timing
+from .process_disk_io import disk_descriptions
 from .battery_power import chip_power_capability
 from .label_evidence import label_query_record, LABEL_QUERY_CONTRACT
 from .metric_assurance import metric_assurance_catalog
@@ -32,7 +33,7 @@ def _metric(item, key):
     value = item.get('value')
     reasons = [item.get(field) for field in ('source_version_reason','scope_reason',
                'normalization_reason','reliability_reason') if item.get(field)]
-    return {**deepcopy(item), 'key':key, 'display_name':key,
+    return {**deepcopy(item), 'key':key, 'display_name':item.get('display_name', key),
             'statistic':item.get('statistic','raw_reported_value'),
             'window':item.get('window',{'value':None,'unit':None,'reason':'source_window_unconfirmed'}),
             'availability':'supported' if value is not None else 'unknown',
@@ -254,6 +255,7 @@ class HarmonyAdapter:
                                     'source_version':'unknown','reason_code':'preflight_required'},key))
         metrics.append(_metric({'value':None,'unit':'ns','scope':'unknown','source':'SP_daemon.fpsJitters',
                                 'source_version':'unknown','reason_code':'preflight_required'},'frame_intervals_ns'))
+        metrics.extend(_metric(item, item['key']) for item in disk_descriptions())
         return {'adapter_id':ADAPTER_ID,'adapter_version':__version__,'contract_version':ADAPTER_CONTRACT,
             'platform':'harmonyos','native_contract_version':CONTRACT_VERSION,'mode':'batch',
             'batch_limit':10,'expected_source_period_ms':{'value':None,'reason':'current_device_not_probed'},
@@ -268,6 +270,7 @@ class HarmonyAdapter:
                 'controlled_app_preparation':'prepare_app_owned','controlled_app_acquisition':'collect_app_owned',
                 'controlled_app_device_qualification':'probe_required',
                 'manual_recording_plan':'plan_manual_recording','manual_recording_execution':'probe_required',
+                'app_recording_process_disk':'optional_permission_dependent_procfs_storage_counters',
                 'device_capture': 'unknown_until_current_complete_batch',
                 'failure_codes': list(FAILURE_CODES),
                 'source_semantics': 'per_metric; unverified unless independently evidenced'},

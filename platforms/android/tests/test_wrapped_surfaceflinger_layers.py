@@ -66,7 +66,7 @@ class WrappedSurfaceFlingerTests(unittest.TestCase):
         self.assertEqual((prepared["recommended_pid"], prepared["recommend_reason"]), (12, "layer_match"))
         self.assertEqual(prepared["layer"], {"name": LAYER, "appbrand_index": 1})
         collectors = create_target_collectors(
-            adb, PACKAGE, "appbrand", SimpleNamespace(proc_name=PACKAGE + ":appbrand1"))
+            adb, PACKAGE, "appbrand", SimpleNamespace(pid=12, proc_name=PACKAGE + ":appbrand1"))
         result = collectors["fps"].sample(0)
         adb.fps_shell.assert_called_once_with(ARGS)
         self.assertEqual((result["fps"], result["layer"], result["jank_total"]), (60, LAYER, 2))

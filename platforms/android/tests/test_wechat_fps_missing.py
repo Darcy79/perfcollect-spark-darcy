@@ -35,7 +35,7 @@ class FakeRenderAdb:
 
 def fps_collector(adb, package="com.tencent.mm", pattern="appbrand"):
     proc = package + ":appbrand1" if pattern else package
-    collector = create_target_collectors(adb, package, pattern, SimpleNamespace(proc_name=proc))["fps"]
+    collector = create_target_collectors(adb, package, pattern, SimpleNamespace(pid=12, proc_name=proc))["fps"]
     adb.calls.clear()
     return collector
 

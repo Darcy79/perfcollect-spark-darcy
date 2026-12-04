@@ -28,7 +28,7 @@ SERVICE_IDENTITY = {'uniqueID': 601, 'startAbsTime': 120}
 PROCESS_ATTRIBUTES = ('pid', 'uniqueID', 'startAbsTime', 'cpuUsage', 'physFootprint', 'memResidentSize',
                       'cpuTotalUser', 'cpuTotalSystem', 'procAge', 'fixtureFlag', 'fixtureText', 'fixtureData')
 NULL_PLACEHOLDER = '<synthetic Foundation NSNull>'
-FIELDS = {'Processes', 'SystemCPUUsage', 'CPUCount', 'EnabledCPUs', 'StartMachAbsTime', 'EndMachAbsTime'}
+FIELDS = {'Processes', 'SystemCPUUsage', 'PerCPUUsage', 'CPUCount', 'EnabledCPUs', 'StartMachAbsTime', 'EndMachAbsTime'}
 
 
 def reduced(packet, pids):
@@ -164,6 +164,91 @@ class NativeSysmonTests(unittest.TestCase):
                         self.assertEqual(projector.sysmon_decoder.receipt()['native_packets'], 2)
                 finally:
                     source.close_files()
+                    archive.close()
+        self.assertEqual(*results)
+
+    def test_system_cpu_requires_complete_per_core_proof_and_an_overlapping_fresh_window(self):
+        from perfcollectios.stream_cpu import system_cpu_metric
+
+        window = {'start': 100, 'end': 200}
+        system = {'CPUCount': 2, 'EnabledCPUs': 1, 'StartMachAbsTime': 90, 'EndMachAbsTime': 175,
+                  'SystemCPUUsage': {'CPU_TotalLoad': 95, 'CPU_UserLoad': -1, 'CPU_SystemLoad': -1},
+                  'PerCPUUsage': [{'CPU_TotalLoad': 65}, {'CPU_TotalLoad': 30}]}
+        point = system_cpu_metric(system, window, None)
+        self.assertEqual((point['value'], point['scope']), (47.5, 'device'))
+        self.assertEqual((point['native_window']['start'], point['native_window']['end']), (90, 175))
+        for candidate, last_end, first, reason in (
+            (None, None, False, 'No system CPU window'),
+            (system, None, True, 'warm-up'),
+            (system, 175, False, 'repeats or overlaps'),
+        ):
+            metric = system_cpu_metric(candidate, window, last_end, first_window=first)
+            self.assertIsNone(metric['value'])
+            self.assertIn(reason, metric['reason'])
+        for overrides, reason in (
+            ({'PerCPUUsage': []}, 'complete advertised per-core breakdown'),
+            ({'CPUCount': 3}, 'complete advertised per-core breakdown'),
+            ({'PerCPUUsage': [{'CPU_TotalLoad': -1}, {'CPU_TotalLoad': 96}]}, 'outside its native range'),
+            ({'SystemCPUUsage': {'CPU_TotalLoad': 80, 'CPU_UserLoad': 15}}, 'disagrees'),
+            ({'StartMachAbsTime': 20, 'EndMachAbsTime': 40}, 'does not sufficiently overlap'),
+            ({'StartMachAbsTime': 106, 'EndMachAbsTime': 107}, 'does not sufficiently overlap'),
+        ):
+            with self.subTest(overrides=overrides):
+                metric = system_cpu_metric(system | overrides, window, None)
+                self.assertIsNone(metric['value'])
+                self.assertIn(reason, metric['reason'])
+
+    def test_real_disk_thread_projection_and_sealed_replay_match_for_sdk_and_c(self):
+        from perfcollectios.continuous_storage import DeliveryArchive
+        from perfcollectios.continuous_verify import iter_delivery_points, verify_archive
+
+        fixture = json.loads((ROOT / 'fixtures/sysmon-three-snapshot-large-20261106.json').read_bytes())
+        wire = base64.b64decode(fixture['batch_DATA_base64'], validate=True)
+        results = []
+        for native in (False, True):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as directory:
+                archive = LeanArchive(Path(directory) / 'capture', compact_request())
+                source = archive.sources['sysmon']
+                projector = Projector(source, synthetic_binding(fixture['pid']), process_attrs=fixture['attributes'],
+                                      native_sysmon=native)
+                delivered = []
+                delivery = DeliveryArchive(archive, lambda p: delivered.append(p) or True)
+                try:
+                    projector.process(source.append_native('data', wire, 1_000_000_000))
+                    while delivery.deliver_next():
+                        pass
+                    source.finish_raw()
+                    projector.finish()
+                    delivery.seal()
+                    archive.final_manifest({'run_id':archive.config['run_id'], 'status':'stopped',
+                        'tail_integrity': {'status': 'confirmed_drained'},
+                        'sources': {name:{'source_messages_archived':state.confirmed_seq,
+                                          'source_observations':state.observations}
+                                    for name,state in archive.sources.items()},
+                        'delivery':{'confirmed_points':delivery.count,'locally_confirmed_ACKs':delivery.ACKs}})
+                    verified = verify_archive(archive.root)
+                    self.assertEqual(verified['ACKs'], 3)
+                    self.assertEqual(delivered, [row['point'] for row in iter_delivery_points(archive.root)])
+                    metrics = [point['sample']['metrics'] for point in delivered]
+                    results.append(metrics)
+                    self.assertEqual([m['process.thread_count']['value'] for m in metrics], [65, 65, 66])
+                    for key in ('io.process_disk_read_bytes_per_second', 'io.process_disk_write_bytes_per_second'):
+                        self.assertEqual([m[key]['value'] for m in metrics], [None, 0, 0])
+                        self.assertAlmostEqual(metrics[1][key]['measurement_window']['value'], 1.00616225)
+                        self.assertAlmostEqual(metrics[2][key]['measurement_window']['value'], 1.0145505)
+                    first = metrics[0]['cpu.system_total_pct']
+                    self.assertIsNone(first['value'])
+                    self.assertIn('warm-up', first['reason'])
+                    second = metrics[1]['cpu.system_total_pct']
+                    self.assertAlmostEqual(second['value'], 194.9999693846936 / 6)
+                    self.assertAlmostEqual(metrics[2]['cpu.system_total_pct']['value'], 253.80344156864666 / 6)
+                    self.assertEqual((second['scope'], second['unit']), ('device', '%'))
+                    self.assertNotEqual(second['native_window']['end'], delivered[1]['sample']['native_window']['end'])
+                    if native:
+                        self.assertEqual(projector.sysmon_decoder.receipt()['native_packets'], 1)
+                finally:
+                    source.close_files()
+                    delivery.close_files()
                     archive.close()
         self.assertEqual(*results)
 

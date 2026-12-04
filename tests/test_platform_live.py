@@ -148,3 +148,26 @@ class LiveProjectionTests(unittest.TestCase):
         self.assertEqual(live.accept([second],1)['platform_changed_metrics'],[])
         second['source_timestamp']['value']=2000;second['metrics']['custom']['scale']='changed'
         self.assertEqual(live.accept([second],2)['platform_changed_metrics'],['custom'])
+
+    def test_process_disk_rates_accept_measured_windows_and_reject_definition_changes(self):
+        for field in ('read', 'write'):
+            key = f'io.process_disk_{field}_bytes_per_second'
+            for change in ('scope', 'unit', 'source', 'window_unit'):
+                with self.subTest(field=field, change=change):
+                    live = LiveBatchProjection()
+                    metric = {'unit': 'bytes/s', 'scope': 'process', 'source': f'/proc/<pid>/io:{field}_bytes'}
+                    for t, seconds, value in ((0, None, None), (2004, 2.004, 0), (4010, 2.006, 4096)):
+                        window = {'unit': 's', 'value': seconds, 'clock_domain': 'device_wall_epoch_ns' if t else None,
+                                  'counter_source': 'hidumper_storage' if t else None,
+                                  'clock_validation': 'host_monotonic_delta' if t else None}
+                        row = {'source_timestamp': {'value': t, 'unit': 'ms'},
+                               'metrics': {key: dict(metric, window=window, value=value)}}
+                        state = live.accept([row], 0)
+                    self.assertEqual(state['platform_changed_metrics'], [])
+                    self.assertEqual([p['values'][key] for p in state['platform_series']], [None, 0, 4096])
+                    self.assertEqual(state['platform_latest'][key]['window'], window)
+                    if change == 'window_unit':
+                        row['metrics'][key]['window']['unit'] = 'ms'
+                    else:
+                        row['metrics'][key][change] = 'different'
+                    self.assertEqual(live.accept([row], 1)['platform_changed_metrics'], [key])
