@@ -23,6 +23,8 @@ from pymobiledevice3.dtx.ns_types import NSMutableArray
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_REPLAY = 'PERFCOLLECT_IOS_LOCAL_SYSMON_FIXTURE'
+# 真机快照，仅本机保留；CI 没有该文件时跳过，不当作失败。
+PRIVATE_BATCH = ROOT / 'fixtures/sysmon-three-snapshot-large-20261106.json'
 SELECTED_PID, SERVICE_PID = 42, 84
 SERVICE_IDENTITY = {'uniqueID': 601, 'startAbsTime': 120}
 PROCESS_ATTRIBUTES = ('pid', 'uniqueID', 'startAbsTime', 'cpuUsage', 'physFootprint', 'memResidentSize',
@@ -198,6 +200,7 @@ class NativeSysmonTests(unittest.TestCase):
                 self.assertIsNone(metric['value'])
                 self.assertIn(reason, metric['reason'])
 
+    @unittest.skipUnless(PRIVATE_BATCH.is_file(), '需要本机真机快照夹具')
     def test_real_disk_thread_projection_and_sealed_replay_match_for_sdk_and_c(self):
         from perfcollectios.continuous_storage import DeliveryArchive
         from perfcollectios.continuous_verify import iter_delivery_points, verify_archive
