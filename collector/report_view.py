@@ -29,8 +29,10 @@ _ADDON_STYLE = """
 </style>
 """
 
-_ADDON_SCRIPT = """
-<script src="/assets/report_actions.js?v=89"></script>
+_ACTIONS_MARKER = 'data-report-actions="zip-token-v1"'
+_ACTIONS_ASSET = f'<script {_ACTIONS_MARKER} src="/assets/report_actions.js?v=zip-token-v1"></script>\n'
+
+_ADDON_SCRIPT = _ACTIONS_ASSET + """
 <script>
 (function () {
   var name = window.PerfReportActions.reportNameFromLocation(window.location);
@@ -39,9 +41,23 @@ _ADDON_SCRIPT = """
   document.getElementById('open-report-folder').addEventListener('click', function () {
     window.PerfReportActions.run('folder', name, notify);
   });
-  document.getElementById('download-report-zip').addEventListener('click', function () {
-    window.PerfReportActions.run('zip', name, notify);
-  });
+  window.PerfReportActions.bindZip(document.getElementById('download-report-zip'), name, notify);
+})();
+</script>
+"""
+
+# Older standalone exports already attached click handlers to this button.
+# Replace only the served button, leaving its caption and the offline file intact.
+_UPGRADE_ZIP = _ACTIONS_ASSET + """
+<script>
+(function () {
+  var old = document.getElementById('download-report-zip');
+  var button = old.cloneNode(true);
+  button.removeAttribute('onclick');
+  old.replaceWith(button);
+  var message = document.getElementById('report-action-message');
+  window.PerfReportActions.bindZip(button, window.PerfReportActions.reportNameFromLocation(window.location),
+    function (text) { if (message) message.textContent = text; });
 })();
 </script>
 """
@@ -142,13 +158,16 @@ def read_report_facts(jsonl_path, html_path):
 
 
 def enhance_served_report(html_text, jsonl_path, html_path):
-    """只增强服务响应；已有按钮的报告仅补动效，避免重复组件。"""
+    """只增强服务响应，复用已有操作区，旧导出升级 ZIP 入口。"""
     # 图表库脚本中可能含有字符串 '</body>'。只有文档终止标签可作为注入点；
     # 若旧报告结构不完整，宁可原样返回，也不能破坏原有图表脚本。
     if not re.search(r"</body\s*>\s*</html\s*>\s*\Z", html_text, flags=re.I):
         return html_text
     html_text = _set_report_title(html_text, html_path, jsonl_path)
     if 'id="open-report-folder"' in html_text:
+        if 'id="download-report-zip"' in html_text and _ACTIONS_MARKER not in html_text:
+            closing = re.search(r"</body\s*>\s*</html\s*>\s*\Z", html_text, flags=re.I)
+            html_text = html_text[:closing.start()] + _UPGRADE_ZIP + html_text[closing.start():]
         if "report-page-reveal" in html_text or "report_page_motion.js" in html_text:
             return html_text
         if not re.search(r"</head>", html_text, flags=re.I):

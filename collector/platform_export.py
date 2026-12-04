@@ -237,6 +237,8 @@ def write_platform_csv(rows, stream):
                            for metric in sample['metrics'].values())
     _csv_header(writer, has_scope_reason)
     for sample in model['samples']:
+        if model['meta'].get('platform') == 'harmonyos':
+            sample = _with_game_frame_jank(sample)
         _csv_sample(writer, sample, has_scope_reason)
 
 
@@ -286,8 +288,22 @@ def export_model(rows):
                                   if isinstance(r.get('payload'), dict) and r['payload'].get('hosted_target')), None)}
 
 
-def chart_sample(sample):
+def _with_game_frame_jank(sample):
+    """Older Harmony captures archived verified frame intervals before publishing counts."""
+    metrics = sample['metrics']
+    if (metrics.get('fps', {}).get('source') != 'RenderService.wagame_buffer'
+            or ('jank.game_frame_intervals' in metrics and 'jank.game_frame_intervals_big' in metrics)):
+        return sample
+    from platform_paths import import_builtin_module
+    frame_jank = import_builtin_module('harmonyos.src.perfcollectharmony.frame_jank')
+    derived = frame_jank.game_frame_jank_metrics(sample)
+    return {**sample, 'metrics': {**metrics, **derived}} if derived else sample
+
+
+def chart_sample(sample, platform=None):
     """Fields used by the live-style charts, scope checks and historical quality table."""
+    if platform == 'harmonyos':
+        sample = _with_game_frame_jank(sample)
     projected = {k: sample[k] for k in ('sample_id', 'source_timestamp', 'observation_mode',
                  'observation_source', 'frame_intervals_ns', 'frame_interval_observation') if k in sample}
     if 'frame_intervals_ns' not in projected and 'frame_intervals_ns' in (sample.get('payload') or {}):
@@ -383,7 +399,7 @@ def _chart_rows(rows, compact):
                 device = harmony_cpu_device(meta.get('device_info'), samples)
                 if device is not None:
                     meta['device_info'] = device
-            projected = (chart_sample(s) for s in samples)
+            projected = (chart_sample(s, meta.get('platform')) for s in samples)
             body = {'samples': [packer.pack(s) for s in projected] if packer else list(projected)}
             if kind == 'diagnostic':
                 body['kind'] = payload['kind']
@@ -406,7 +422,7 @@ def render_platform_html(rows, assets_dir=None):
     # The standalone viewer consumes normalized metrics and frame intervals.
     # Per-metric native evidence remains in the original session JSONL.
     packer = ChartMetricPacker()
-    model['samples'] = [packer.pack(chart_sample(sample)) for sample in model['samples']]
+    model['samples'] = [packer.pack(chart_sample(sample, model['meta'].get('platform'))) for sample in model['samples']]
     return _platform_html(model, packer.templates, assets_dir)
 
 
@@ -427,7 +443,7 @@ def _platform_html(model, templates, assets_dir):
     return '''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>PerfCollect 离线性能报告</title>
 <style>''' + style + '''
-body{padding:20px;box-sizing:border-box}main{max-width:1600px;margin:auto}h1{font-size:24px;margin-bottom:12px}p{line-height:1.7;overflow-wrap:anywhere}
+body{padding:20px;box-sizing:border-box}main{width:100%;max-width:1600px;margin:auto}h1{font-size:24px;margin-bottom:12px}p{line-height:1.7;overflow-wrap:anywhere}
 </style></head><body><main><h1 id="title"></h1><p id="context"></p><p id="outcome"></p>
 <p id="scope"></p><p>内嵌标准化观测与终态；完整原始命令证据请同时保存原始 ZIP。人工场景备注不证明独立小程序归属。</p>
 <div id="quality"></div><div id="cards"></div><p id="empty"></p></main>

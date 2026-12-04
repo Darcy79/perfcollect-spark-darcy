@@ -18,7 +18,7 @@ PINS = {'src/perfcollectios/remote_pairing_discovery.py': 'd88b2a0e40e8a0a4d5d7f
  'src/perfcollectios/continuous_projection.py': 'b068bc64e770cf71dfbad91fab2bc47aa497e5e7efc412954940541cb6c9380f',
  'src/perfcollectios/continuous_sources.py': '50226ff6189756c51044be4d9509c3092f5d991c36fd5ea27a0b091d03dfea1e',
  'src/perfcollectios/continuous_storage.py': 'ab58e259e53b11765bcf790a676582ba9c6398330ce9e3b24d6fe5b58d4a468b',
- 'src/perfcollectios/continuous_verify.py': 'a716fc41d5657ba3fed3140bd4b0cb43827ae66790e3a2b34ca78081f4ea7211',
+ 'src/perfcollectios/continuous_verify.py': '4afd869841c53cd48afe5ece11af6b7eee2afd666b2fd3fae916c401f350fea5',
  'src/perfcollectios/dtx_budget.py': '5c97fa0a862f917adc4672138a3bc5e54d9672bba043830c9588a627e8ba5b33',
  'src/perfcollectios/dvt_api.py': '16d43405dc076448b77cb36844aea87db9fad942acf9d9e26526c9a4599da3c4',
  'src/perfcollectios/frame_trace_source.py': 'de903b1d99c5a6f0fd0398e2878f6cfd4962d9ec0c8147bbc602e9b0d2fa527c',

@@ -70,7 +70,8 @@ class HistoryServer(WebServer):
                         self._send(200, '{"ok":true}')
                     except ValueError:
                         self._send(400, '{"ok":false}')
-                elif parsed.path in ('/api/rename', '/api/delete-report', '/api/annotations', '/api/open-folder'):
+                elif parsed.path in ('/api/rename', '/api/delete-report', '/api/report-favorite', '/api/prepare-zip',
+                                     '/api/annotations', '/api/open-folder'):
                     super().do_POST()
                 else:
                     self._send(404, '{"error":"history only"}')

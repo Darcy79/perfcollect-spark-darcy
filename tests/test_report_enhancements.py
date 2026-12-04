@@ -78,6 +78,16 @@ class TestReportEnhancements(unittest.TestCase):
         self.assertEqual(enhanced.count('id="open-report-folder"'), 1)
         self.assertNotIn("report_page_motion.js", enhanced)
 
+    def test_served_embedded_zip_upgrades_once_without_second_toolbar(self):
+        page = ('<html><head><title>历史</title></head><body>'
+                '<button id="open-report-folder"></button><button id="download-report-zip">ZIP</button>'
+                '<script>document.body.classList.add("report-page-reveal")</script></body></html>')
+        upgraded = enhance_served_report(page, 'missing.jsonl', 'report.html')
+        self.assertIn('old.replaceWith(button)', upgraded)
+        self.assertIn('window.PerfReportActions.bindZip(button', upgraded)
+        self.assertEqual(upgraded.count('id="download-report-zip"'), 1)
+        self.assertEqual(enhance_served_report(upgraded, 'missing.jsonl', 'report.html'), upgraded)
+
     def test_legacy_chart_script_with_body_string_stays_intact(self):
         chart_script = (
             '<script>var preview = "<body><img src=\"x\"></body>";'

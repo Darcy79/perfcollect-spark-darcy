@@ -24,6 +24,72 @@ from run_lock import CaptureRunLock  # noqa: E402
 
 
 class TestWebHttp(unittest.TestCase):
+    def test_favorite_follows_rename_and_delete_without_changing_report(self):
+        from pathlib import Path
+        name, filename = self.make_timestamp_run("20261201_093657", "harmonyos/20261201_093657")
+        report = Path(filename)
+        before = report.read_bytes(), report.stat().st_mtime_ns
+
+        def favorite(target, value):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                body = json.dumps({"file": target, "favorite": value})
+                conn.request("POST", "/api/report-favorite", body, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                return response.status, json.load(response)
+            finally:
+                conn.close()
+
+        self.assertFalse(self.request_json("GET", "/api/runs")[1][0]["favorite"])
+        for state in (True, True, False, False, True):
+            self.assertEqual(favorite(name, state), (200, {"ok": True, "favorite": state}))
+            self.assertEqual(self.request_json("GET", "/api/runs")[1][0]["favorite"], state)
+        self.assertEqual((report.read_bytes(), report.stat().st_mtime_ns), before)
+        for target, value in ((name, 1), ("../old.jsonl", True), ("a.samples.jsonl", True), ("a\x00.jsonl", True)):
+            self.assertEqual(favorite(target, value)[0], 400)
+        self.assertEqual(favorite("missing.jsonl", True)[0], 404)
+        _, renamed = self.rename_run(name, "团竞")
+        self.assertTrue(self.request_json("GET", "/api/runs")[1][0]["favorite"])
+        url = "/api/delete-report?" + urlencode({"name": renamed["name"]})
+        self.assertEqual(self.request_json("POST", url)[0], 200)
+        self.assertFalse((Path(self.tempdir.name) / renamed["name"]).parent.exists())
+
+    def test_harmony_history_refresh_reuses_versioned_projection(self):
+        from owned_evidence_fixture import write_owned_report
+        import platform_export
+        report, _ = write_owned_report(os.path.join(self.tempdir.name, "history-case"))
+        url = "/api/report?" + urlencode({"name": "history-case/" + os.path.basename(report),
+                                           "view": "charts", "compact": "1"})
+        with patch("history_chart_cache.MIN_REPORT", 1), patch(
+                "history_chart_cache.tempfile.gettempdir", return_value=self.tempdir.name), patch(
+                "platform_export.harmony_history_body", wraps=platform_export.harmony_history_body) as build:
+            first = self.request_json("GET", url)
+            self.assertIsInstance(first[1], list)
+            self.assertEqual(self.request_json("GET", url), first)
+            self.assertEqual(build.call_count, 1)
+
+    def test_prepared_zip_download_consumes_verified_file_once(self):
+        name, _ = self.make_timestamp_run("20261201_101010")
+        query = urlencode({"name": name})
+        from report_zip import build_report_zip
+        with patch("web.build_report_zip", wraps=build_report_zip) as build:
+            code, prepared = self.request_json("POST", "/api/prepare-zip?" + query)
+            self.assertEqual(code, 200, prepared)
+            path = "/api/zip?token=" + prepared["token"]
+            code, mime, data = self.request("GET", path)
+            self.assertEqual((code, mime), (200, "application/zip"))
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.namelist(), [name])
+                self.assertIsNone(archive.testzip())
+            self.assertEqual(self.request("GET", path)[0], 410)
+            self.assertEqual(build.call_count, 1)
+        with patch("web.build_report_zip", side_effect=ValueError("测试校验失败")):
+            code, result = self.request_json("POST", "/api/prepare-zip?" + query)
+            self.assertEqual(code, 500)
+            self.assertFalse(result["ok"])
+            self.assertNotIn("token", result)
+        self.assertEqual(self.request_json("POST", "/api/prepare-zip?name=../x.jsonl")[0], 400)
+
     def test_delete_report_uses_session_ownership_and_protects_active_runs(self):
         from pathlib import Path
         root = Path(self.tempdir.name)
@@ -483,7 +549,7 @@ class TestWebHttp(unittest.TestCase):
         invalid, _, _ = self.request("GET", "/api/zip?name=../outside.jsonl")
         missing, _, _ = self.request("GET", "/api/zip?name=missing.jsonl")
         self.assertEqual((invalid, missing), (400, 404))
-        with patch("web.zipfile.ZipFile", side_effect=OSError("压缩失败")):
+        with patch("report_zip.zipfile.ZipFile", side_effect=OSError("压缩失败")):
             failed, _, body = self.request(
                 "GET", "/api/zip?" + urlencode({"name": name}))
         self.assertEqual(failed, 500)

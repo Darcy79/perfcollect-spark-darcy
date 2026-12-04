@@ -17,6 +17,30 @@ def report():
 
 
 class PlatformExportTests(unittest.TestCase):
+    def test_legacy_game_frame_jank_reuses_evidence_across_chart_and_exports(self):
+        import csv
+        import io
+        from platform_export import render_platform_csv, render_report_csv
+        jank, big = 'jank.game_frame_intervals', 'jank.game_frame_intervals_big'
+        sample = {'sample_id':'game', 'source_timestamp':{'unit':'ms','value':2000},
+                  'metrics':{'fps':{'value':12,'source':'RenderService.wagame_buffer','scope':'game_render_layer','unit':'fps'}},
+                  'frame_intervals_ns':[10_000_000, 100_000_000, 300_000_000],
+                  'frame_interval_observation':{'source':'RenderService.wagame_buffer.presentTime','scope':'game_render_layer',
+                      'source_timestamp':{'unit':'ns','value':2_000_000_000,'clock_domain':'RenderService_present'},
+                      'window_end_host_monotonic_ns':3_000_000_000,'window_duration_ns':1_000_000_000}}
+        rows = report()
+        rows.insert(1, {'event':'sample_batch','payload':{'samples':[sample]}})
+        values = chart_report_rows(rows)[1]['payload']['samples'][0]['metrics']
+        self.assertEqual([values[k]['value'] for k in (jank,big)], [2,1])
+        long_form = {r['metric']:r['value'] for r in csv.DictReader(io.StringIO(render_platform_csv(rows).lstrip('\ufeff')))}
+        self.assertEqual((long_form[jank],long_form[big]), ('2','1'))
+        self.assertIn(jank, render_report_csv(rows))
+        self.assertEqual(set(sample['metrics']), {'fps'})
+        sample['metrics'][jank] = {**values[jank], 'value':None, 'reason':'recorded_gap'}
+        partial = chart_report_rows(rows)[1]['payload']['samples'][0]['metrics']
+        self.assertIsNone(partial[jank]['value'])
+        self.assertEqual(partial[big]['value'], 1)
+
     def test_chart_projection_preserves_frames_and_attribution_without_native_dump(self):
         old = {'value':[100,200], 'raw':'100;;200', 'source':'SP_daemon.fpsJitters', 'unit':'ns'}
         metric = {'value':None, 'unit':'fps', 'reason_code':'waiting_for_window',

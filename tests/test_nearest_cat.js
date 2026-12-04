@@ -479,7 +479,7 @@ if (typeof computeCompleteness !== 'function') {
     return {
       setOptionCalls: 0,
       resizeCalls: 0,
-      setOption() { this.setOptionCalls++; },
+      setOption(o) { this.option=o; this.setOptionCalls++; },
       resize() { this.resizeCalls++; },
     };
   }
@@ -507,6 +507,10 @@ if (typeof computeCompleteness !== 'function') {
   eq(charts.mem.setOptionCalls > 0, true, 'FPS 全缺时内存仍正常渲染');
   eq(charts.net.setOptionCalls > 0, true, 'FPS 全缺时网络仍正常渲染');
   eq(charts.temp.setOptionCalls > 0, true, 'FPS 全缺时温度仍正常渲染');
+  window.PerfCharts.renderAll(charts,[{t_ms:0,fps:{fps:59.763,jank_rate:.0345}}],{zoom:true});
+  const tooltip=charts.fps.option.tooltip.formatter([{dataIndex:0,axisValue:0}]);
+  eq(tooltip.includes('>59.8<') && tooltip.includes('>3.45<'),true,'Android 悬浮帧率一位，卡顿率沿用百分比精度');
+  eq(charts.fps.option.series[0].data[0],59.763,'帧率曲线保留完整采样精度');
   globalThis.document = oldDocument;
 
   eq(window.PerfCharts._reasonText('gfx_unavailable'),
@@ -636,7 +640,7 @@ const actionChecks = [];
 {
   const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'assets',
                                            'report_actions.js'), 'utf8');
-  new Function(source)();
+  new Function('document',source)({querySelectorAll:()=>[]});
   const actions = window.PerfReportActions;
   const loc = (protocol, hostname, pathname, search) =>
     ({protocol, hostname, pathname, search});
@@ -664,6 +668,31 @@ const actionChecks = [];
       eq(ok, false, '看板服务关闭时操作失败但不抛出');
       eq(notice.indexOf('服务已关闭') >= 0, true, '服务不可达有可读提示');
     }));
+  actionChecks.push((async function () {
+    const requests=[], downloads=[], notes=[];
+    const notify=text=>notes.push(text);
+    const prepare=(url,opts)=>new Promise(resolve=>requests.push({url,opts,resolve}));
+    const download=url=>downloads.push(url);
+    const first=actions.run('zip','目录/a.html',notify,prepare,download);
+    const again=actions.run('zip','目录/a.jsonl',notify,prepare,download);
+    eq(again===first,true,'同报告两种入口共享准备 Promise');
+    eq(notes.join(','),'正在准备 ZIP…','点击后立即提示，不等后端返回');
+    const second=actions.run('zip','b.jsonl',notify,prepare,download);
+    await Promise.resolve();
+    eq(requests.length,2,'两份报告可分别准备，同份只发一次请求');
+    eq([requests[0].opts.method,decodeURIComponent(requests[0].url)].join(' '),'POST /api/prepare-zip?name=目录/a.jsonl','ZIP 准备使用 JSONL 标识');
+    requests[0].resolve({ok:true,json:()=>Promise.resolve({ok:true,token:'ready-a'})});
+    eq(await first,true,'准备就绪后成功交接原生下载');
+    eq(downloads.join(','),'/api/zip?token=ready-a','两次触发只消费一次返回凭据');
+    requests[1].resolve({ok:false,json:()=>Promise.resolve({ok:false,error:'归档校验失败'})});
+    eq(await second,false,'服务端归档校验失败不下载');
+    eq(notes.at(-1).includes('归档校验失败'),true,'准备的失败原因可见');
+    const retry=actions.run('zip','b.jsonl',notify,prepare,download);
+    await Promise.resolve();
+    requests[2].resolve({ok:true,json:()=>Promise.resolve({ok:true,token:'ready-b'})});
+    eq(await retry,true,'失败后允许重试新的归档');
+    eq(downloads.join(','),'/api/zip?token=ready-a,/api/zip?token=ready-b','重试只下载成功的归档');
+  })());
 }
 
 // Deterministic live receive/paint batching, with no DOM or real timers.
@@ -1334,6 +1363,8 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(charts.length-countBeforeObjects,2,'进程FPS多个对象分别创建公共主图');
     eq(option('fps_object_aaaaaaaaaaaa').series[0].data.length,2,'另一对象的观测不制造本对象缺数');
     eq(option('fps_object_bbbbbbbbbbbb').series[0].data[0][1],30,'独立对象原值不相加');
+    const objectChart=option('fps_object_bbbbbbbbbbbb');
+    eq(objectChart.tooltip.formatter([{dataIndex:0,value:objectChart.series[0].data[0]}]).includes('>30.0<'),true,'iOS 对象悬浮帧率保留一位小数');
     eq(option('fps_object_aaaaaaaaaaaa').series[0].name,'对象A','对象标签进入共同图表');
     eq(option('fps_object_aaaaaaaaaaaa').series.length,1,'对象FPS不绘制全程P95水平线');
     eq(option('fps_object_aaaaaaaaaaaa').xAxis.splitLine.show,false,'公共图表关闭固定竖向网格');
@@ -1348,7 +1379,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     const objectSummary=window.PerfPlatformCards.summaryItems(objects,objectPoints);
     eq(objectSummary.length,4,'各对象分别生成平均和最低统计卡而非混合');
     eq(objectSummary[0].value,'59.5','对象A平均值不混入对象B');
-    eq(objectSummary[2].value,'30','对象B独立平均值');
+    eq(objectSummary[2].value,'30.0','对象B独立平均值');
     const mixedSummary=window.PerfPlatformCards.summaryItems({...objects,fps:{unit:'fps',scope:'display'}},
       objectPoints.concat([{time:2.1,values:{fps:58}}]));
     eq(mixedSummary[0].label,'对象A · 平均','混合来源概览优先进程对象FPS');
@@ -1461,8 +1492,8 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   const p=[{time:0,values:{fps:0,cpu_process_pct:10,mem_pss_kb:300}},
     {time:1,values:{fps:60,cpu_process_pct:null,mem_pss_kb:100}}];
   const items=cards.summaryItems(d,p,[]);
-  eq(items.find(i=>i.label==='平均帧率').value,'30','概览使用平均而非最新FPS');
-  eq(items.find(i=>i.label==='最低帧率（观测）').value,'0','零帧率保留在概览');
+  eq(items.find(i=>i.label==='平均帧率').value,'30.0','概览使用平均而非最新FPS');
+  eq(items.find(i=>i.label==='最低帧率（观测）').value,'0.0','零帧率保留在概览');
   eq(items.find(i=>i.label==='平均进程CPU').value,'10','概览不把缺数补零');
   eq(items.find(i=>i.label==='峰值内存（PSS）').value,'300','峰值内存不显示为最后一点');
   const wx={mem_pss_kb:{unit:'kB',scope:'wechat_host_process_unattributed'},
@@ -1602,17 +1633,30 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
  eq(html.includes('0.00'),false,'缺测P95不绘制为零或复制FPS');
 }
 {
-  const source=fs.readFileSync(path.join(__dirname,'../web/assets/app.js'),'utf8');
-  const start=source.indexOf('  var keys = Object.keys(titles), owners = new Map();');
-  const end=source.indexOf('  // Views travel with metric observations:',start);
-  const handlers={},doc={addEventListener(name,fn){handlers[name]=fn;}};
-  const owners=new Function('document','titles',source.slice(start,end)+'return owners;')(doc,{});
-  const button={},card={},blank={},state={help:{open:true},helpButton:{contains:t=>t===button},helpCard:{contains:t=>t===card}};
-  owners.set({},state);
-  handlers.pointerdown({target:card});eq(state.help.open,true,'问号说明内点击不收起');
-  handlers.pointerdown({target:button});eq(state.help.open,true,'问号按钮保留原生切换行为');
-  handlers.pointerdown({target:blank});eq(state.help.open,false,'问号说明点击空白处收起');
-  state.help.open=true;handlers.keydown({key:'Escape'});eq(state.help.open,false,'Escape收起问号说明');
+  const handlers=new Map();
+  const doc={documentElement:{clientHeight:600},
+    addEventListener(k,fn){handlers.set(k,fn);},
+    removeEventListener(k,fn){if(handlers.get(k)===fn)handlers.delete(k);},
+    createElement(){return {attrs:{},setAttribute(k,v){this.attrs[k]=v;},contains(t){return t===this;},
+      getBoundingClientRect(){return {top:300,bottom:316};},style:{setProperty(){}},classList:{toggle(){}},
+      focus(){doc.activeElement=this;}};}};
+  const root={ownerDocument:doc,children:[],appendChild(e){this.children.push(e);}};
+  const close=window.PerfMetricHelp.mount(root,'android','history');
+  const [button,card]=root.children;
+  eq(card.innerHTML.includes('严格超过 125 ms') && card.innerHTML.includes('全部有效呈现间隔'),true,'Android 帮助说明 BigJank 阈值及 Stutter 分母');
+  eq(button.type,'button','问号支持原生 Enter 和空格激活');
+  eq(card.inert,true,'关闭的问号说明不参与焦点导航');
+  button.onclick();handlers.get('pointerdown')({target:card});
+  eq(button.attrs['aria-expanded'],'true','问号说明内点击不收起');
+  button.onclick();button.onclick();
+  eq(handlers.size,3,'快速开关后每种关闭事件仅注册一次');
+  handlers.get('pointerdown')({target:{}});
+  eq(button.attrs['aria-expanded'],'false','问号说明点击空白处收起');
+  button.onclick();handlers.get('keydown')({key:'Escape',preventDefault(){},stopPropagation(){}});
+  eq(doc.activeElement,button,'Escape 收起问号说明并将键盘焦点还给按钮');
+  button.onclick();close();
+  eq(handlers.size,0,'退出图表时释放浮层监听');
+  eq(card.innerHTML.includes('SurfaceFlinger')&&card.innerHTML.includes('新鲜度'),true,'Android 帮助保留来源和新旧报告统计差异');
 }
 {
   const state={platform_capture_route:'ios_continuous',platform_capture_window:{mode:'manual'},platform_samples:120,running:true};
@@ -1641,9 +1685,10 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   const summarize=window.PerfCharts.rangeStatsLine;
   eq(summarize('Jank',[null,0,2,1],'次','sum'),'Jank　合计 3 次','区间事件累计忽略缺测');
   eq(summarize('Jank',[null],'次','sum'),'Jank　—','全缺区间不计作零');
-  eq(summarize('FPS',[30,60],'fps','weighted_mean',[3,1]),'FPS　时长加权平均 37.5 fps　最高 60 fps　最低 30 fps','区间 FPS 遵循时长权重');
-  eq(summarize('FPS',[0,60],'fps'),'FPS　平均 30 fps　最高 60 fps　最低 0 fps','合法零帧参与观测极值');
-  eq(summarize('FPS',[30,60],'fps','weighted_mean',[1,null]),'FPS　时长加权平均 —　最高 60 fps　最低 30 fps','缺权重保留有效极值');
+  eq(summarize('FPS',[30,60],'fps','weighted_mean',[3,1]),'FPS　时长加权平均 37.5 fps　最高 60.0 fps　最低 30.0 fps','区间 FPS 遵循时长权重');
+  eq(summarize('FPS',[0,60],'fps'),'FPS　平均 30.0 fps　最高 60.0 fps　最低 0.0 fps','合法零帧参与观测极值');
+  eq(summarize('FPS',[30,60],'fps','weighted_mean',[1,null]),'FPS　时长加权平均 —　最高 60.0 fps　最低 30.0 fps','缺权重保留有效极值');
+  eq(window.PerfPlatformCards.displayText(59.783,{unit:'fps'},'fps'),'59.8 fps','锁定帧率四舍五入到一位小数');
 }
 {
   const network = window.PerfCharts.metricOption({series:[
@@ -1652,6 +1697,133 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(JSON.stringify(network.yAxis.map(a=>[a.name,a.position,a.axisLabel.color])),JSON.stringify([['下行 KB/s','left','#4cd'],['上行 KB/s','right','#f62']]),'网络双轴颜色及方向固定');
   eq(JSON.stringify(network.grid), JSON.stringify(window.PerfCharts.metricOption({series:[]}).grid), '网络双轴与单轴图共用绘图区');
   eq(network.series.map(s=>s.yAxisIndex).join(','),'1,0','按方向绑定左右轴，不依赖图例顺序');
+}
+{
+  const cards=window.PerfPlatformCards;
+  const gameFps={unit:'fps',scope:'game_render_layer',source:'RenderService.wagame_buffer',
+    statistic:'new_records_per_host_second',view:{version:1,label:'游戏图层观测 FPS',group:'帧率',color:'#4fc3f7',summary:[]}};
+  const samples=[[0,3],[null,null],[60,1]].map(([value,seconds],index)=>({
+    source_timestamp:{value:index+1,unit:'s'},metrics:{fps:{...gameFps,value,
+      aggregation:seconds===null?undefined:{weight:seconds}}}
+  }));
+  const model=window.PerfReportModel.fromSamples(samples,{platform:'harmonyos'});
+  const history=cards.overviewItems(model.descriptors,model.points,[],true);
+  const means=history.filter(item=>item.key==='fps' && item.field==='weighted_mean');
+  eq(means.length,1,'旧小游戏帧率视图只出一张时长加权均值卡');
+  eq(means[0]?.label,'平均帧率（游戏图层）','顶部小游戏均值标明游戏图层归属');
+  eq(means[0]?.value,'15.0','游戏图层有效零持续三秒、60帧一秒，缺测窗不计入分母');
+  const noWeight=[{...model.points[0],weights:{}},...model.points.slice(1)];
+  eq(cards.overviewItems(model.descriptors,noWeight,[],true).some(i=>i.key==='fps' &&
+    (i.field==='mean'||i.field==='weighted_mean') && i.value!=='—'),false,'有效零帧缺时长时不能生成伪均值');
+  const session={fps:{count:2,sum:60,weight:4,weighted_sum:60,missing_weights:false}};
+  const latest=model.points.slice(-1);
+  const live=cards.overviewItems(model.descriptors,latest,[],false,session);
+  eq(live.some(i=>i.unit==='fps' && i.value==='60.0'),true,'实时顶部保留游戏图层的当前帧率');
+  eq(live.filter(i=>i.label==='平均帧率（游戏图层）' && i.value==='15.0').length,1,'实时均值来自全会话累计，滚动窗口仅剩末尾60帧');
+  eq(cards.overviewItems(model.descriptors,latest,[],false,{fps:{...session.fps,missing_weights:true}})
+    .some(i=>i.label==='平均帧率（游戏图层）' && i.value!=='—'),false,'会话累计缺权重不能改用滚动均值');
+  const ordinary={fps:{unit:'fps',scope:'unknown',source:'SP_daemon.fps',value:60}};
+  eq(cards.overviewItems(ordinary,model.points,[],true).find(i=>i.key==='fps' && i.field==='mean')?.value,
+    '30.0','普通鸿蒙 SmartPerf 帧率继续使用原有观测均值');
+}
+{
+  const cards=window.PerfPlatformCards;
+  const counts={'jank.game_frame_intervals':2,'jank.game_frame_intervals_big':0};
+  const descriptors={},aggregates={};
+  Object.keys(counts).forEach(function(key){
+    descriptors[key]={unit:'count',scope:'game_render_layer',source:'perfcollect.harmony.game_frame_intervals',
+      value:null,view:{version:1,label:key.endsWith('_big')?'BigJank':'Jank',group:'卡顿',color:'#cc6231',summary:['sum']}};
+    aggregates[key]={sum:counts[key],count:1};
+  });
+  const live=cards.overviewItems(descriptors,[],[],false,aggregates);
+  eq(JSON.stringify(live.map(i=>[i.key,i.value])),JSON.stringify(Object.entries(counts).map(([k,v])=>[k,String(v)])),
+    '鸿蒙游戏层累计卡顿复用会话计数，保留真实零次');
+  eq(cards.overviewItems(descriptors,[],[],false,{}).every(i=>i.value==='—'),true,'未收到可靠游戏帧间隔不显示为零次');
+  for(const [source,scope,prefix] of [
+    ['RenderService.wagame_buffer','game_render_layer','jank.game_frame_intervals'],
+    ['SP_daemon.fps','unknown','jank.sp_frame_intervals']
+  ]){
+    const fps={unit:'fps',source,scope,value:60};
+    const keys=[prefix,prefix+'_big'];
+    const desc={fps,[prefix]:{...descriptors['jank.game_frame_intervals'],value:0}};
+    const points=[{values:{fps:60,[prefix]:0},weights:{fps:1}}];
+    const totals={[prefix]:{sum:0,count:1}};
+    for(const history of [false,true]){
+      const items=cards.overviewItems(desc,points,[],history,totals,'harmonyos');
+      eq(JSON.stringify(items.filter(i=>keys.includes(i.key)).map(i=>[i.key,i.value,i.unit])),
+        JSON.stringify(history?[[prefix,'0','次']]:[[prefix,'0','次'],[prefix+'_big','—','次']]),'鸿蒙 '+source+' 有效零保留，历史跳过缺失的 BigJank');
+      const archived=cards.overviewItems({fps},points,[],history,{},'harmonyos').filter(i=>keys.includes(i.key));
+      eq(archived.length=== (history?0:2) && archived.every(i=>i.value==='—'&&i.note==='无有效计数'),true,
+        '旧鸿蒙 '+source+' 历史省略无有效计数的两项，实时可继续等数');
+    }
+  }
+}
+{
+  const cards=window.PerfPlatformCards;
+  for(const [platform,process,system,battery] of [
+    ['harmonyos','cpu_process_pct','cpu_total_pct','therm_battery_c'],
+    ['ios','cpu.process_percent_of_core','cpu.system_total_pct','temperature.battery_c']
+  ]) {
+    const other={[system]:{unit:'%',scope:'device',value:80},therm_soc_c:{unit:'C',value:70},
+      therm_shell_front_c:{unit:'C',value:45},therm_shell_back_c:{unit:'C',value:43}};
+    const chosen={[process]:{unit:'%',scope:platform==='harmonyos'?'wechat_host_process_unattributed':'process',value:12},
+      [battery]:{unit:'C',scope:'device',value:32}};
+    const descriptors={...other,...chosen};
+    const points=[{time:0,values:Object.fromEntries(Object.entries(descriptors).map(([k,m])=>[k,m.value]))}];
+    for(const history of [false,true]) {
+      const mode=platform+(history?'历史':'实时');
+      const items=cards.overviewItems(descriptors,points,[],history);
+      const cpu=items.find(i=>i.key===process);
+      eq(cpu?.value,'12',mode+'顶部CPU读取进程');
+      if(platform==='harmonyos')eq(cpu?.label.includes('微信主进程'),true,mode+'顶部进程CPU保留微信宿主范围');
+      eq(items.some(i=>i.key===battery && i.value==='32'),true,mode+'顶部温度读取电池');
+      eq(JSON.stringify(items.filter(i=>i.key===battery).map(i=>i.label)),
+        JSON.stringify([history?'平均温度':'温度']),mode+'只显示一个温度项目，电池名称保留给明细');
+      const onlyOthers=cards.overviewItems(other,points,[],history);
+      eq([...items,...onlyOthers].some(i=>Object.hasOwn(other,i.key)),false,mode+'整机CPU、SoC、机身不会进入顶部或充当替代源');
+    }
+    for(const key of Object.keys(other))eq(cards.data(points,key,0,'s')[0]?.[1],other[key].value,
+      platform+' '+key+' 仍有独立可绘制的观测');
+  }
+}
+// Three report adapters order by metric identity and keep genuine zeros.
+{
+  const pc=window.PerfCharts, previous=globalThis.document, el={};
+  const single={target:'game',t_ms:1000,fps_windows:[{seq:1,data:{layer:'Surface#1',jank_total:1,jank_count:1}}],
+    frame_intervals_ns:[160000000],fps_window_summary:{jank_count:1,jank_total:1}};
+  const switched=pc.prepareRows([single,{event:'target_switch',to:'game',process_pattern:'second'}]);
+  eq(pc.computeStats(switched.rows,switched.targetSwitched).big_jank_count,null,'同一包名切换进程时历史总览跳过 BigJank');
+  eq(pc.computeStats(switched.rows,switched.targetSwitched).stutter_pct,null,'同一包名切换进程时历史总览跳过 Stutter');
+  eq(pc.computeStats([single]).big_jank_count,1,'同一有效目标通过正式总览统计获得 BigJank');
+  globalThis.document={getElementById:()=>el};
+  try {
+    const summaryKeys=()=>Array.from(el.innerHTML.matchAll(/data-metric="([^"]+)"/g),m=>m[1]).join(',');
+    const all={fps_avg:58,fps_min_active:12,jank_count:0,big_jank_count:0,jank_avg:0,stutter_pct:0,frame_tails:{p95_ms:20,low1:10,low5:14},
+      cpu_avg:4,pss_peak:200,pss_avg:120,temp_avg:35};
+    pc.renderSummary('summary',all);
+    eq(summaryKeys(),'fps,fps,jank,big_jank,jank_rate,stutter,frame_p95_ms,low1,low5,cpu_process_pct,mem_pss_kb,mem_pss_kb,therm_temp_c','Android 总览帧数与时长卡顿数据顺序，保留两个有效零值');
+    pc.renderSummary('summary',{fps_avg:0,jank_count:0,frame_tails:{}});
+    eq(summaryKeys(),'fps,jank','Android 跳过无有效观测的指标，保留零帧与零次卡顿');
+    pc.renderSummary('summary',{frame_tails:{}});
+    eq(el.hidden && el.innerHTML==='',true,'Android 总览全缺不展示空条');
+  } finally { globalThis.document=previous; }
+  for(const [platform,jank,cpu,mem,temp] of [
+    ['ios','jank.coreprofile_system_graphics','cpu.process_percent_of_core','memory.phys_footprint_bytes','temperature.battery_c'],
+    ['harmonyos','jank.game_frame_intervals','cpu_process_pct','mem_pss_kb','therm_battery_c']
+  ]) {
+    const registered=(unit,label,summary)=>({unit,view:{version:1,label,group:'图表',color:'#33aacc',summary}});
+    const fps=platform==='ios'?'fps.coreprofile_system_graphics':'fps';
+    const descriptors={[temp]:{unit:'C'},[mem]:{unit:'bytes'},[cpu]:{unit:'%'},[jank+'_big']:registered('count','任意旧标签',['sum']),
+      [jank]:registered('count','卡顿',['sum']),[fps]:registered('fps','平均帧率',['weighted_mean'])};
+    const points=[{values:Object.fromEntries(Object.keys(descriptors).map(key=>[key,0])),weights:{[fps]:1},frame_intervals_ns:Array(100).fill(16666667)}];
+    const ordered=[fps,jank,jank+'_big','frame_p95_ms','low1','low5',cpu,mem,mem,temp];
+    for(const entries of [Object.entries(descriptors),Object.entries(descriptors).reverse()]) {
+      const items=window.PerfPlatformCards.overviewItems(Object.fromEntries(entries),points,[],true,null,platform);
+      eq(items.map(i=>i.key).join(','),ordered.join(','),platform+' 旧报告字段顺序与名称不影响总览排序');
+      eq(items.filter(i=>i.key===mem).map(i=>i.field).join(','),'max,mean',platform+' 内存峰值优先');
+    }
+    eq(window.PerfPlatformCards.overviewItems(descriptors,[],[],true,null,platform).length,0,platform+' 总览全缺时不补空项');
+  }
 }
 // The capture timeline uses elapsed time independently of platform cadence.
 {
@@ -1714,4 +1886,64 @@ Promise.all(actionChecks).then(() => {
  eq(d.ram_total_bytes,null,'内存展示不修改原始设备证据');
  eq(info({ram_total_bytes:7978528768}).find(x=>x.label==='运行内存').value,'标称容量未确认','仅凭系统可见字节数不推算物理运存');
  eq(info(d,null,{sys_mem_total_kb:{...m.sys_mem_total_kb,source:'unknown'}}).find(x=>x.label==='运行内存').value,'标称容量未确认','未知来源不冒充设备运存');
+}
+
+
+// Android BigJank and Stutter use only the projected SurfaceFlinger windows.
+{
+  const summarize = window.PerfCharts.androidJankDurations;
+  const layer = 'SurfaceView[com.tencent.mm/com.tencent.mm.plugin.appbrand.ui.AppBrandUI1](BLAST)#42';
+  const ns = ms => ms * 1000000;
+  const short = (seq, total, count, extra = {}) => ({
+    seq, data: {layer, jank_total: total, jank_count: count, ...extra},
+  });
+  const sample = (windows, intervals, extra = {}) => ({
+    target: 'com.tencent.mm', fps_windows: windows,
+    ...(intervals === undefined ? {} : {frame_intervals_ns: intervals}), ...extra,
+  });
+  function expected(rows, big, pct, name) {
+    const result = summarize(rows);
+    eq(result.bigJankCount, big, name + ' BigJank');
+    eq(result.stutterPct === null || pct === null ? result.stutterPct : Math.abs(result.stutterPct - pct) < 1e-9,
+       pct === null ? null : true, name + ' Stutter');
+  }
+
+  const weighted = [sample(
+    [short(1, 3, 2), short(2, 2, 0), short(3, 1, 1), short(4, 0, 0, {fps: 0})],
+    [50, 125, 130, 150, 140, 25].map(ns),
+  )];
+  const initial = JSON.stringify(weighted);
+  expected(weighted, 1, 280 / 620 * 100, '按窗选取原 Jank 并累计时长，125ms 不进 BigJank');
+  eq(JSON.stringify(weighted), initial, 'Android 卡顿统计保留原始间隔顺序');
+  expected([sample([short(1, 2, 0)], [ns(12), ns(16)])], 0, 0, '有效间隔没有卡顿');
+  expected([sample([short(1, 1, 1, {source: 'surfaceflinger_latency'})], [ns(126)]),
+    sample([{seq: 3, data: {error: 'no_layer', fps: null}}], undefined, {fps_windows_dropped: 1})],
+    1, 100, '无观测和序号缺口不拼接虚构时长');
+  expected([sample([short(1, 0, 0, {fps: 0})])], null, null, '纯静止不提供分母');
+  expected([], null, null, '空报告缺数');
+
+  const healthy = sample([short(1, 2, 1)], [ns(16), ns(140)]);
+  const badRows = [
+    ['原计数有值但间隔缺失', [healthy, sample([short(2, 1, 1)])]],
+    ['间隔数量过多', [sample([short(1, 1, 1)], [ns(16), ns(140)])]],
+    ['间隔含非正或非安全整数', [sample([short(1, 2, 1)], [0, Number.MAX_SAFE_INTEGER + 1])]],
+    ['间隔边界等时长使计数不可判定', [sample([short(1, 2, 1)], [ns(130), ns(130)])]],
+    ['卡顿计数超出窗口', [sample([short(1, 1, 2)], [ns(160)])]],
+    ['非整数计数', [sample([short(1, 1, 0.5)], [ns(160)])]],
+    ['gfxinfo 帧数不能参与 SF 总览', [healthy, sample([short(2, 1, 0, {source: 'gfxinfo'})])]],
+    ['旧 GFXINFO 层不能作为 SF', [healthy, sample([short(2, 0, 0, {layer: 'GFXINFO:game#42', fps: 60})])]],
+    ['其它帧源活跃不能汇混', [healthy, sample([short(2, 0, 0, {source: 'other', fps: 60})])]],
+    ['坏的活动值不能视为无观测', [healthy, sample([short(2, 0, 0, {fps: NaN})])]],
+    ['无完整图层的间隔不可验证', [sample([short(1, 1, 1, {layer: 'SurfaceView[game]'})], [ns(140)])]],
+    ['重复短窗序号', [healthy, healthy]],
+    ['同一行出现其它目标代次', [sample([{...short(1, 1, 1), target_generation: 3}],
+      [ns(140)], {target_generation: 2})]],
+    ['多个采集目标', [healthy, sample([short(2, 1, 1)], [ns(140)], {target: 'other.app'})]],
+    ['原始事件提供切换证据', [healthy, {event: 'target_switch', to: 'com.tencent.mm'}]],
+    ['旧汇总禁止反推', [healthy, {fps_window_summary: {jank_total: 3, jank_count: 1}}]],
+  ];
+  for (const [label, rows] of badRows) expected(rows, null, null, label);
+  expected([healthy, {
+    fps: {jank_total: 2, jank_count: 1, fps: 60}, metric_meta: {fps: {is_reused: true}},
+  }], 1, 140 / 156 * 100, '无短窗的复用 FPS 不重复计数');
 }

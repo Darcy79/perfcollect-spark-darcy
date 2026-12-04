@@ -13,7 +13,7 @@ from . import __version__
 from .adapter import ADAPTER_CONTRACT, ADAPTER_ID, _metric, _target
 from .app_owned import select_app_metrics
 from .core import CaptureResult
-from .frame_jank import frame_interval_fields
+from .frame_jank import frame_interval_fields, game_frame_jank_metrics
 from .hdc import HdcError, _RecordingStartupTiming, build_pid_recording_command, spooled_runner
 from .hosted_target import host_process_snapshot, select_host_binding
 from .incremental import IncrementalRounds
@@ -420,6 +420,7 @@ class _Recording:
                     sample['frame_intervals_ns'] = frame.pop('intervals')
                     sample['frame_interval_observation'] = frame
                 metrics['fps'] = fps
+                metrics.update(game_frame_jank_metrics(sample))
                 sample['metric_timing']['fps'] = {
                     'requested_interval_ms': 1000,
                     'source_timestamp': {'value': fps['observed_host_monotonic_ns'], 'unit': 'ns',

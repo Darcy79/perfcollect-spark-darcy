@@ -12,9 +12,14 @@ MAX_RESPONSE = 48 * 1024 * 1024
 MAX_CACHE = 64 * 1024 * 1024
 
 
+def projection_digest():
+    return hashlib.sha256(b'platform-charts-v2-game-frame-jank\0')
+
+
 def report_key(path):
     with open(path, 'rb') as stream:
-        digest = hashlib.sha256()
+        # A cache hit must reflect the current report projection as well as the original capture.
+        digest = projection_digest()
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
         return digest.digest()

@@ -51,6 +51,114 @@
 
   var deletingReport = false;
   var runsRequest = 0;
+  var favoriteWrites = new Map();
+  var favoriteFilter = document.getElementById('favorite-filter');
+  var resultCount = document.getElementById('filter-result-count');
+
+  var favoriteParticles = '';
+  for (var angle = 0; angle < 360; angle += 60) {
+    favoriteParticles += '<g transform="rotate(' + angle + ' 12 12)"><circle class="favorite-particle" cx="12" cy="12" r="1.35"/></g>';
+  }
+  var favoriteGlyph = '<svg class="favorite-glyph" viewBox="0 0 24 24" aria-hidden="true">' + favoriteParticles +
+    '<path d="M12 2.7l2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9Z"/></svg>';
+  favoriteFilter.querySelector('.report-favorite').innerHTML = favoriteGlyph;
+  function burstFavorite(button) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    var glyph = button.querySelector('.favorite-glyph');
+    glyph.getAnimations().forEach(function (flight) { flight.cancel(); });
+    glyph.animate({'--favorite-flight': ['0', '1']}, {duration:340, easing:'cubic-bezier(.3,0,.25,1)'});
+  }
+  function favoritesOnly() { return favoriteFilter.getAttribute('aria-pressed') === 'true'; }
+  var favoriteServiceMessage = '请重启 PerfCollect 并从工作台重新打开历史看板，以读取已收藏的报告';
+  favoriteFilter.addEventListener('click', function () {
+    if (!favoritesOnly() && allRuns.length && typeof allRuns[0].favorite !== 'boolean') {
+      toast(favoriteServiceMessage, 'err');
+      return;
+    }
+    favoriteFilter.setAttribute('aria-pressed', String(!favoritesOnly()));
+    burstFavorite(favoriteFilter);
+    applyRunFilters();
+  });
+
+  function showFavorite(button, favorite) {
+    button.setAttribute('aria-pressed', String(favorite));
+    button.title = favorite ? '取消收藏' : '收藏报告';
+  }
+
+  function updateFavoriteRow(name, favorite) {
+    var button = document.querySelector('#runs [data-name="' + CSS.escape(name) + '"] .report-favorite');
+    if (button) showFavorite(button, favorite);
+    return button;
+  }
+
+  async function saveFavorite(run, state) {
+    // Keep only the latest intent while one local write is in flight for this file.
+    var refresh = false;
+    while (true) {
+      var sent = state.desired;
+      try {
+        var response = await fetch('/api/report-favorite', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({file: run.name, favorite: sent})
+        });
+        var result = await response.json();
+        if (response.status === 404 && result && /^(history only|not found)$/.test(result.error)) {
+          throw new Error('请重启 PerfCollect 并重新打开历史看板以使用收藏');
+        }
+        if (!response.ok || !result.ok || result.favorite !== sent) {
+          throw new Error(result.error || '收藏状态保存失败');
+        }
+        state.saved = sent;
+      } catch (error) {
+        if (state.desired !== sent) continue;
+        toast(error.message || '收藏状态保存失败', 'err');
+        state.desired = state.saved;
+        refresh = true;
+      }
+      if (state.desired === state.saved) break;
+    }
+    ++runsRequest; // Discard list responses requested before the acknowledged write.
+    favoriteWrites.delete(run.name);
+    var current = allRuns.find(function (item) { return item.name === run.name; });
+    if (current) current.favorite = state.saved;
+    var button = updateFavoriteRow(run.name, state.saved);
+    if (favoritesOnly() && Boolean(button) !== state.saved) {
+      if (button && !state.saved) {
+        // Finish the click feedback before removing the unstarred row.
+        await Promise.allSettled(button.getAnimations({subtree:true}).map(function (a) { return a.finished; }));
+      }
+      if (favoritesOnly() && !favoriteWrites.has(run.name) && current && current.favorite === state.saved) {
+        if (button && button === document.activeElement && !state.saved) favoriteFilter.focus({preventScroll:true});
+        applyRunFilters();
+      }
+    }
+    if (refresh) loadRuns();
+  }
+
+  function favoriteButton(run) {
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'report-favorite';
+    button.setAttribute('aria-label', '收藏报告 ' + (run.remark || run.name));
+    button.innerHTML = favoriteGlyph;
+    var pending = favoriteWrites.get(run.name);
+    showFavorite(button, pending ? pending.desired : run.favorite === true);
+    button.onclick = function (event) {
+      event.stopPropagation();
+      var writing = favoriteWrites.get(run.name);
+      var desired = button.getAttribute('aria-pressed') !== 'true';
+      showFavorite(button, desired);
+      burstFavorite(button);
+      if (writing) {
+        writing.desired = desired;
+      } else {
+        writing = {saved: run.favorite === true, desired: desired};
+        favoriteWrites.set(run.name, writing);
+        saveFavorite(run, writing);
+      }
+    };
+    return button;
+  }
 
   function loadRuns() {
     if (deletingReport) return Promise.resolve();
@@ -58,12 +166,26 @@
     return fetch('/api/runs').then(function (r) { return r.json(); }).then(function (runs) {
       if (request !== runsRequest || deletingReport) return;
       var next = runs || [];
+      if (favoritesOnly() && next.length && typeof next[0].favorite !== 'boolean') {
+        favoriteFilter.setAttribute('aria-pressed', 'false');
+        toast(favoriteServiceMessage, 'err');
+      }
       // 变化检测（v36）：按 name+points+size+mtime+remark 组签名，无变化直接跳过
       // 重建——保留滚动位置与选中态，历史列表真正"无感刷新"
       var sig = next.map(function (x) {
         return x.name + '|' + x.points + '|' + x.size_kb + '|' + x.mtime + '|' + (x.remark || '') + '|' + x.platform + '|' + !!x.is_recording;
       }).join('\n');
-      if (sig === lastRunsSig) return;
+      if (sig === lastRunsSig) {
+        var favoritesChanged = false;
+        next.forEach(function (run, index) {
+          if (favoriteWrites.has(run.name) || allRuns[index].favorite === run.favorite) return;
+          allRuns[index].favorite = run.favorite;
+          updateFavoriteRow(run.name, run.favorite === true);
+          favoritesChanged = true;
+        });
+        if (favoritesChanged && favoritesOnly()) applyRunFilters();
+        return;
+      }
       var isFirst = lastRunsSig === null;
       lastRunsSig = sig;
       // v48（UI优化 2.4）：非首载且记录数增多 → 顶部胶囊提示"有 N 条新记录"
@@ -77,22 +199,27 @@
         }
       }
       allRuns = next;
-      renderRuns(isFirst);
+      var matches = matchingRuns();
+      if (!isFirst && (favoritesOnly() || matches.length !== next.length ||
+          (selected && !next.some(function (run) { return run.name === selected; })))) applyRunFilters(matches);
+      else renderRuns(isFirst, matches);
       if(isFirst && !selected && !location.hash.match(/^#name=/)){
-        var recent=next.find(function(run){return !run.is_recording;});
+        var recent=matches.find(function(run){return !run.is_recording;});
         if(recent)selectRun(recent.name);
       }
     }).catch(function () {});
   }
 
   // 按关键词（备注/文件名）与日期范围过滤，然后渲染列表
-  function renderRuns(animate) {
+  function matchingRuns() {
     var kw = document.getElementById('filter-keyword').value.trim().toLowerCase();
     var startDate = document.getElementById('filter-start').value;   // "2026-08-12" 或 ""
     var endDate = document.getElementById('filter-end').value;
 
     var platformFilter = document.getElementById("filter-platform").value;
-    var filtered = allRuns.filter(function (r) {
+    var starred = favoritesOnly();
+    return allRuns.filter(function (r) {
+      if (starred && r.favorite !== true) return false;
       if (platformFilter && (r.platform || "unknown") !== platformFilter) return false;
       if (kw) {
         var hit = (r.name || '').toLowerCase().indexOf(kw) >= 0 ||
@@ -102,20 +229,54 @@
       if (startDate || endDate) {
         // 取 mtime 的日期部分 "YYYY-MM-DD"，字典序即时间序，字符串比较零坑
         var d = (r.mtime || '').slice(0, 10);
-        if (d.length === 10) {
-          if (startDate && d < startDate) return false;
-          if (endDate && d > endDate) return false;
-        }
+        if (d.length !== 10 || (startDate && d < startDate) || (endDate && d > endDate)) return false;
       }
       return true;
     });
+  }
 
+  function applyRunFilters(matches) {
+    matches = Array.isArray(matches) ? matches : matchingRuns();
+    if (matches.length && !matches.some(function (run) { return run.name === selected; })) {
+      selectRun(matches[0].name, matches);
+      return;
+    }
+    renderRuns(false, matches);
+    if (!matches.length && selected) clearDisplayedReport(false);
+  }
+
+  function clearDisplayedReport(showHint) {
+    selected = null;
+    ++loadingSeq;
+    var platform = document.getElementById('platform-report');
+    var cards = platform.querySelector('.platform-metric-grid');
+    if (cards) window.PerfPlatformCards.dispose(cards);
+    platform.style.display = document.getElementById('report-body').style.display = 'none';
+    setPlaceholder(PH_DEFAULT, showHint);
+    if (location.hash.startsWith('#name=')) history.replaceState(null, '', location.pathname + location.search);
+  }
+
+  function resetRunFilters() {
+    var search = document.getElementById('filter-keyword');
+    search.value = '';
+    favoriteFilter.setAttribute('aria-pressed', 'false');
+    document.getElementById('filter-platform').value = '';
+    syncHistoryPlatformFilter();
+    resetHistoryDateFilter();
+    applyRunFilters();
+    search.focus({preventScroll:true});
+  }
+
+  function renderRuns(animate, matches) {
+    var filtered = matches || matchingRuns();
+    resultCount.textContent = filtered.length + ' 份';
     var box = document.getElementById('runs');
     box.innerHTML = '';
     if (!filtered.length) {
       box.innerHTML = allRuns.length
-        ? '<div class="empty">无匹配记录</div>'
+        ? '<div class="empty">无匹配记录 <button type="button" class="clear-run-filters">清除筛选</button></div>'
         : '<div class="empty">暂无采集记录</div>';
+      if (allRuns.length) box.querySelector('.clear-run-filters').onclick = resetRunFilters;
       return;
     }
     filtered.forEach(function (run,index) {
@@ -151,6 +312,7 @@
         startInlineRename(run.name, run.remark, title, renameBtn);   // v52：内联编辑
       };
       nameRow.appendChild(renameBtn);
+      nameRow.appendChild(favoriteButton(run));
       // v49（需求 C）：对比选择入口——☑ 图标，stopPropagation 避免触发 selectRun
       var cmpBtn = document.createElement('span');
       cmpBtn.className = 'compare-btn' + (compareSel.indexOf(run.name) >= 0 ? ' on' : '');
@@ -245,13 +407,7 @@
         var next = following[0] || visible[index - 1];
         if (next) selectRun(next);
         else {
-          selected = null;
-          ++loadingSeq;
-          var platform = document.getElementById('platform-report');
-          var cards = platform.querySelector('.platform-metric-grid');
-          if (cards) window.PerfPlatformCards.dispose(cards);
-          platform.style.display = document.getElementById('report-body').style.display = 'none';
-          setPlaceholder(PH_DEFAULT, true);
+          clearDisplayedReport(true);
         }
         if (location.hash) history.replaceState(null, '', location.pathname + location.search +
           (next ? '#name=' + encodeURIComponent(next) : ''));
@@ -313,7 +469,7 @@
             if (wasSelected) selected = renamed;
             loadRuns().then(function () {
               if (compareSel.length === 2) renderCompare();
-              if (wasSelected) selectRun(renamed);
+              if (wasSelected && selected === renamed) selectRun(renamed);
             });
             return;
           }
@@ -345,11 +501,11 @@
     });
   }
 
-  function selectRun(name) {
+  function selectRun(name, filterMatches) {
     selected = name;
     // v36 修复：loadRuns 有签名检测（无变化直接 return），点击记录后列表高亮不会
     // 更新 → 这里直接重绘列表（数据未变，仅 selected 高亮变化），避免"点了没反应"
-    if (allRuns.length) renderRuns();
+    if (allRuns.length) renderRuns(false, filterMatches);
     // v38 "加载完再显示"：点击立即隐藏旧报告，报告区显示加载文字；
     // fetch + 渲染全部完成后一次性显示新报告（无覆盖层、无叠加、无位置漂移）。
     // 连续快速切换时用 loadingSeq 丢弃慢响应，避免旧数据覆盖新报告。
@@ -393,6 +549,8 @@
           toast('此报告格式尚无展示适配，请保留原始报告文件。', 'err');
           return;
         }
+        // 刷新和分享均回到筛选后实际打开的报告。
+        try { history.replaceState(null, '', '#name=' + encodeURIComponent(name)); } catch (err) {}
         if (displayFormat === 'perfcollect-platform-v1') {
           renderPlatformReport(rows, name);
           revealReport(hiddenPlatform, seq);
@@ -408,7 +566,7 @@
         var cores = prepared.cores;
         var device = prepared.device;
         // v49（需求 A）：提前算一次 stats，供标题行"时长/点数"与 renderSummary 复用，避免重复计算
-        var stats = window.PerfCharts.computeStats(dataRows);
+        var stats = window.PerfCharts.computeStats(dataRows, prepared.targetSwitched);
         // 被测应用：从每行 target 提取（支持中途热切换显示分界）
         var targets = [];
         var lastT = null;
@@ -545,10 +703,8 @@
             }
             drawLabels(annotations);
           }).catch(function () { revealLabels(); });
-        // v48（UI优化 4.2）：URL hash 定位——刷新/分享链接后自动回到本报告
-        try { history.replaceState(null, '', '#name=' + encodeURIComponent(name)); } catch (err) {}
         // v48（UI优化 3.3）：窄屏（≤900px 列表在上）选记录后把报告区滚入视口
-        if (window.matchMedia && window.matchMedia('(max-width: 900px)').matches) {
+        if (!filterMatches && window.matchMedia && window.matchMedia('(max-width: 900px)').matches) {
           try { document.getElementById('report-body').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (err) {}
         }
         // 图表在可测量尺寸下已 setOption，下一帧只渐变整块透明度；
@@ -577,7 +733,8 @@
       button.textContent = item[1];
       button.title = item[0] === 'folder' ? '在本机文件管理器中打开报告目录'
                                            : '下载该报告的全部产物';
-      button.onclick = function () {
+      if (item[0] === 'zip') window.PerfReportActions.bindZip(button, name, toast);
+      else button.onclick = function () {
         window.PerfReportActions.run(item[0], name, toast);
       };
       actions.appendChild(button);
@@ -715,8 +872,10 @@
       }
       var stats = results.map(function(rows){
         if (!rows.length) throw new Error('报告为空');
-        if (rows[0].format !== 'perfcollect-platform-v1')
-          return window.PerfCharts.computeStats(window.PerfCharts.prepareRows(rows).rows);
+        if (rows[0].format !== 'perfcollect-platform-v1') {
+          var prepared = window.PerfCharts.prepareRows(rows);
+          return window.PerfCharts.computeStats(prepared.rows, prepared.targetSwitched);
+        }
         var model = window.PerfReportModel.fromRows(rows), points = model.points;
         var scale = {ns:1e-9,us:1e-6,ms:.001,s:1}[model.unit];
         return {platform:rows[0].platform, frame_tails:window.PerfCharts.frameTails(points),
@@ -730,7 +889,10 @@
       // 指标行定义：{label, get(stats), unit, digits, higherBetter}；higherBetter=null 表示不方向着色
       var ROWS = [
         { label: '平均帧率', get: function (s) { return s.fps_avg; }, unit: '', digits: 1, higherBetter: true },
+        { label: 'Jank', get: function (s) { return Number.isFinite(s.big_jank_count) ? s.jank_count : null; }, unit: ' 次', digits: 0, higherBetter: false, needBoth: true },
+        { label: 'BigJank', get: function (s) { return s.big_jank_count; }, unit: ' 次', digits: 0, higherBetter: false, needBoth: true },
         { label: '卡顿率', get: function (s) { return s.jank_avg; }, unit: '%', digits: 2, higherBetter: false },
+        { label: 'Stutter', get: function (s) { return s.stutter_pct; }, unit: '%', digits: 2, higherBetter: false, needBoth: true },
         { label: '帧时间 P95', get: function (s) { return s.frame_tails.p95_ms; }, unit: 'ms', digits: 1, higherBetter: false },
         { label: '最低帧率(除静止)', get: function (s) { return s.fps_min_active != null ? s.fps_min_active : s.fps_min; }, unit: 'FPS', digits: 1, higherBetter: true },
         { label: '平均进程CPU', get: function (s) { return s.cpu_avg; }, unit: '%', digits: 1, higherBetter: null },
@@ -759,7 +921,7 @@
         return _cmpCell(row.get(s), row.unit, row.digits);
       }
 
-      var rowsHtml = ROWS.map(function (row) {
+      var rowsHtml = ROWS.filter(row => !row.needBoth || (Number.isFinite(row.get(s0)) && Number.isFinite(row.get(s1)))).map(function (row) {
         var v0 = row.get(s0), v1 = row.get(s1);
         var delta = (v0 != null && v1 != null && isFinite(v0) && isFinite(v1) && !row.asDuration)
           ? v1 - v0 : null;
@@ -804,28 +966,252 @@
   }
 
   // 筛选控件：输入/切换即时过滤（关键词防抖：输入停顿 200ms 后生效）
+  function syncHistoryPlatformFilter() {
+    var select = document.getElementById('filter-platform');
+    var widths = {'': 77, android: 78, ios: 48, harmonyos: 84};
+    select.closest('.filter-system').style.setProperty('--system-width', (widths[select.value] || 77) + 'px');
+    window.PerfSelect.sync();
+  }
+
+  function mountHistoryDateFilter() {
+    const wrap = document.getElementById('filter-date-wrap');
+    const picker = document.getElementById('filter-calendar');
+    const panels = Array.from(picker.querySelectorAll('.filter-calendar-month'));
+    const inputs = ['filter-start', 'filter-end'].map(id => document.getElementById(id));
+    const triggers = ['filter-start-button', 'filter-end-button', 'filter-calendar-toggle'].map(id => document.getElementById(id));
+    const captions = ['开始日期', '结束日期'];
+    const apply = document.getElementById('filter-date-apply');
+    const error = document.getElementById('filter-date-error');
+    let opener = null, draft = [], months = [], listeners = null, positionFrame = 0;
+
+    // A local calendar day stays the same through time-zone and daylight-saving changes.
+    function localDay(year, month, day) {
+      const date = new Date(0);
+      date.setFullYear(year, month, day);
+      date.setHours(12, 0, 0, 0);
+      return date;
+    }
+    function iso(date) {
+      return String(date.getFullYear()).padStart(4, '0') + '-' +
+        String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+    }
+    function storedDays() {
+      return inputs.map(input => {
+        if (!input.value) return null;
+        const [year, month, day] = input.value.split('-').map(Number);
+        return localDay(year, month - 1, day);
+      });
+    }
+    function syncLabels() {
+      (opener ? draft : storedDays()).forEach((date, side) => {
+        const label = date ? String(date.getFullYear()).padStart(2, '0').slice(-2) + '/' +
+          (date.getMonth() + 1) + '/' + date.getDate() : '';
+        triggers[side].textContent = label || captions[side];
+        triggers[side].setAttribute('aria-label', '选择' + captions[side] + (label ? ' ' + label : ''));
+      });
+    }
+
+    function positionPicker() {
+      positionFrame = 0;
+      const anchor = wrap.closest('.filter-bar').getBoundingClientRect();
+      const view = window.visualViewport;
+      const edge = 8;
+      const left = (view ? view.offsetLeft : 0) + edge;
+      const top = (view ? view.offsetTop : 0) + edge;
+      const right = left + (view ? view.width : document.documentElement.clientWidth) - 2 * edge;
+      const bottom = top + (view ? view.height : window.innerHeight) - 2 * edge;
+      if (anchor.bottom < top || anchor.top > bottom) {
+        close(false);
+        return;
+      }
+      picker.style.maxWidth = Math.max(1, right - left) + 'px';
+      const preferred = picker.scrollHeight + picker.offsetHeight - picker.clientHeight;
+      const below = bottom - anchor.bottom - 4;
+      const above = anchor.top - 4 - top;
+      const opensUp = below < preferred && above > below;
+      const room = Math.max(below, above) < 150 ? bottom - top : (opensUp ? above : below);
+      const height = Math.min(preferred, room);
+      const y = opensUp ? anchor.top - height - 4 : anchor.bottom + 4;
+      picker.style.maxHeight = Math.max(1, room) + 'px';
+      picker.style.top = Math.max(top, Math.min(y, bottom - height)) + 'px';
+      picker.style.left = Math.max(left, Math.min(anchor.left, right - picker.offsetWidth)) + 'px';
+    }
+    function schedulePosition() {
+      if (opener && !positionFrame) positionFrame = requestAnimationFrame(positionPicker);
+    }
+
+    function renderMonth(side, focusedDay) {
+      const panel = panels[side], month = months[side], year = month.getFullYear(), m = month.getMonth();
+      const count = localDay(year, m + 1, 0).getDate();
+      const now = iso(new Date());
+      const selected = draft[side];
+      const tabDay = focusedDay || (selected.getMonth() === m && selected.getFullYear() === year ? selected.getDate() : 1);
+      panel.querySelector('.month-nav b').textContent = year + '年 ' + (m + 1) + '月';
+      const grid = panel.querySelector('.days');
+      const fragment = document.createDocumentFragment();
+      for (let blank = (month.getDay() + 6) % 7; blank > 0; blank--) fragment.append(document.createElement('span'));
+      for (let day = 1; day <= count; day++) {
+        const date = localDay(year, m, day), value = iso(date);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'day';
+        button.dataset.day = day;
+        button.textContent = day;
+        button.tabIndex = day === tabDay ? 0 : -1;
+        button.classList.toggle('selected', +date === +selected);
+        button.setAttribute('aria-label', captions[side] + ' ' + value);
+        button.setAttribute('aria-pressed', String(+date === +selected));
+        if (value === now) {
+          button.classList.add('today');
+          button.setAttribute('aria-current', 'date');
+        }
+        fragment.append(button);
+      }
+      grid.replaceChildren(fragment);
+      if (focusedDay) {
+        const focused = grid.querySelector('[tabindex="0"]');
+        focused.focus({preventScroll:true});
+        focused.scrollIntoView({block:'nearest', inline:'nearest'});
+      }
+      schedulePosition();
+    }
+    function validate() {
+      apply.disabled = draft[0] > draft[1];
+      error.textContent = apply.disabled ? '结束日期早于开始日期。' : '';
+    }
+    function navigate(side, target, focusDay) {
+      const year = target.getFullYear();
+      if (year < 1 || year > 9999) return;
+      months[side] = localDay(year, target.getMonth(), 1);
+      renderMonth(side, focusDay ? target.getDate() : null);
+    }
+    panels.forEach((panel, side) => {
+      const arrow = direction => '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="' +
+        (direction < 0 ? 'M10 3 5 8l5 5' : 'm6 3 5 5-5 5') + '"/></svg>';
+      panel.innerHTML = '<div class="caption">' + captions[side] + '</div><div class="month-nav">' +
+        '<button type="button" class="arrow" aria-label="' + captions[side] + ' 上个月">' + arrow(-1) + '</button><b></b>' +
+        '<button type="button" class="arrow" aria-label="' + captions[side] + ' 下个月">' + arrow(1) + '</button></div>' +
+        '<div class="week" aria-hidden="true">' + Array.from('一二三四五六日', d => '<span>' + d + '</span>').join('') +
+        '</div><div class="days"></div>';
+      panel.querySelectorAll('.arrow').forEach((button, index) => button.addEventListener('click', () => {
+        const month = months[side];
+        navigate(side, localDay(month.getFullYear(), month.getMonth() + (index ? 1 : -1), 1), false);
+      }));
+      panel.addEventListener('click', event => {
+        const day = event.target.closest('button.day');
+        if (!day) return;
+        const month = months[side];
+        draft[side] = localDay(month.getFullYear(), month.getMonth(), Number(day.dataset.day));
+        renderMonth(side, Number(day.dataset.day));
+        syncLabels();
+        validate();
+      });
+      panel.addEventListener('keydown', event => {
+        const button = event.target.closest('button.day');
+        if (!button) return;
+        const date = months[side], year = date.getFullYear(), month = date.getMonth(), day = Number(button.dataset.day);
+        const offsets = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-7, ArrowDown:7, Home:1-day, End:localDay(year, month+1, 0).getDate()-day};
+        let target;
+        if (Object.hasOwn(offsets, event.key)) {
+          target = localDay(year, month, day + offsets[event.key]);
+        } else if (event.key === 'PageUp' || event.key === 'PageDown') {
+          const next = month + (event.key === 'PageUp' ? -1 : 1) * (event.shiftKey ? 12 : 1);
+          target = localDay(year, next, Math.min(day, localDay(year, next + 1, 0).getDate()));
+        } else return;
+        event.preventDefault();
+        navigate(side, target, true);
+      });
+    });
+
+    function close(restoreFocus) {
+      if (!opener) return;
+      const previous = opener;
+      opener = null;
+      listeners.abort();
+      cancelAnimationFrame(positionFrame);
+      positionFrame = 0;
+      picker.classList.remove('open');
+      wrap.classList.remove('editing');
+      triggers.forEach(button => button.setAttribute('aria-expanded', 'false'));
+      if (restoreFocus) previous.focus({preventScroll:true});
+      picker.inert = true;
+      syncLabels();
+    }
+    function open(button) {
+      if (button === opener) { close(true); return; }
+      if (!opener) {
+        const now = new Date(), today = localDay(now.getFullYear(), now.getMonth(), now.getDate());
+        draft = storedDays().map(date => date || today);
+        months = draft.map(date => localDay(date.getFullYear(), date.getMonth(), 1));
+        panels.forEach((panel, side) => renderMonth(side));
+        validate();
+        listeners = new AbortController();
+        const options = {signal:listeners.signal};
+        const outside = event => {
+          if (!picker.contains(event.target) && !wrap.contains(event.target)) close(false);
+        };
+        document.addEventListener('pointerdown', outside, options);
+        document.addEventListener('focusin', outside, options);
+        document.addEventListener('keydown', event => {
+          if (event.key === 'Escape') { event.preventDefault(); close(true); }
+        }, options);
+        document.addEventListener('scroll', schedulePosition, {capture:true, passive:true, signal:listeners.signal});
+        window.addEventListener('resize', schedulePosition, options);
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener('scroll', schedulePosition, options);
+          window.visualViewport.addEventListener('resize', schedulePosition, options);
+        }
+      }
+      opener = button;
+      picker.inert = false;
+      picker.classList.add('open');
+      wrap.classList.add('editing');
+      triggers.forEach(trigger => trigger.setAttribute('aria-expanded', 'true'));
+      syncLabels();
+      positionPicker();
+      if (opener) {
+        const focused = panels[button === triggers[1] ? 1 : 0].querySelector('.day[tabindex="0"]');
+        focused.focus({preventScroll:true});
+        focused.scrollIntoView({block:'nearest', inline:'nearest'});
+      }
+    }
+    function writeRange(range) {
+      inputs.forEach((input, side) => { input.value = range[side] ? iso(range[side]) : ''; });
+      close(true);
+      // Publish the complete range once, using the same change path as the ISO inputs.
+      inputs[0].dispatchEvent(new Event('change', {bubbles:true}));
+    }
+    inputs.forEach(input => input.addEventListener('change', () => {
+      close(false);
+      syncLabels();
+      applyRunFilters();
+    }));
+    triggers.forEach(button => button.addEventListener('click', () => open(button)));
+    apply.addEventListener('click', () => { if (!apply.disabled) writeRange(draft); });
+    document.getElementById('filter-date-clear').addEventListener('click', () => writeRange([]));
+    document.getElementById('filter-date-cancel').addEventListener('click', () => close(true));
+    picker.hidden = false;
+    picker.inert = true;
+    syncLabels();
+    return function resetHistoryDateFilter() {
+      inputs.forEach(input => { input.value = ''; });
+      close(false);
+      syncLabels();
+    };
+  }
+  var resetHistoryDateFilter = mountHistoryDateFilter();
+  syncHistoryPlatformFilter();
   var debounceTimer = null;
   document.getElementById('filter-keyword').addEventListener('input', function () {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(renderRuns, 200);
+    debounceTimer = setTimeout(applyRunFilters, 200);
   });
-  document.getElementById('filter-platform').addEventListener('change', function(){renderRuns(true);});
-  document.getElementById('filter-start').addEventListener('change', renderRuns);
-  document.getElementById('filter-end').addEventListener('change', renderRuns);
+  document.getElementById('filter-platform').addEventListener('change', function () {
+    syncHistoryPlatformFilter();
+    applyRunFilters();
+  });
 
-  // v48（UI优化 1.4）："?" 操作卡——点击切换展开/收起；点击外部自动收起
-  (function () {
-    var btn = document.getElementById('hint-btn');
-    var card = document.getElementById('hint-card');
-    if (!btn || !card) return;
-    btn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      card.classList.toggle('show');
-    });
-    document.addEventListener('click', function (e) {
-      if (!card.contains(e.target)) card.classList.remove('show');
-    });
-  })();
+  window.PerfMetricHelp.mount(document.getElementById('android-metric-help'),'android','history');
 
   // v48（UI优化 2.4）：新记录胶囊点击 → 滚回列表顶部并隐藏
   (function () {

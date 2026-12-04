@@ -19,6 +19,7 @@ web.add_sample(row)，页面通过轮询 /api/latest 实时刷新。
     POST /api/shutdown       彻底退出程序（停止采集 + 结束进程）
     POST /api/switch-target  热切换被测应用
     POST /api/rename         记录备注/重命名
+    POST /api/report-favorite  设置单份历史报告的本机收藏状态
     POST /api/open-folder    在本机文件管理器打开报告目录
     POST /api/annotations    新增/删除性能区间备注
 """
@@ -35,7 +36,6 @@ import tempfile
 import threading
 import time
 import uuid
-import zipfile
 from collections import OrderedDict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +44,8 @@ from urllib.parse import urlparse, parse_qs, quote
 from workspace_targets import DirectApplicationTargets
 from capture_storage import DETAILS_DIRECTORY, DETAIL_SUFFIXES, existing_sample_detail, report_detail_path, report_partition
 from timeline_annotations import AnnotationStore
+from prepared_downloads import DownloadBusy, PreparedDownloads
+from report_zip import REPORT_ARTIFACT_SUFFIXES, build_report_zip
 from run_lock import is_run_active
 from report_view import enhance_served_report
 from frame_tails import FrameTails
@@ -54,10 +56,8 @@ RING_SIZE = 600  # 默认2Hz报告保留约5分钟；只影响实时缓存
 _REPORT_STAMP = re.compile(r"(?:^|_)(\d{8}_\d{6})\.jsonl$")
 _DIR_STAMP = re.compile(r"(?:^|_)(\d{8}_\d{6})$")
 _WINDOWS_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
-_REPORT_ARTIFACT_SUFFIXES = (
-    ".jsonl", ".html", ".csv", ".annotations.json",
-    ".events.jsonl", ".samples.jsonl", ".crash.log", ".jsonl.remark.txt", ".evidence.json",
-)
+_FAVORITE_SUFFIX = ".favorite"
+
 
 
 def _is_report_sidecar(name):
@@ -262,6 +262,7 @@ class WebServer:
         # 该异常若不兜底会让 handler 线程崩溃 → 连接被重置 → 前端 Failed to fetch
         self._runs_lock = threading.Lock()
         self._rename_lock = threading.Lock()
+        self._downloads = PreparedDownloads()
         # /api/report 解析缓存：OrderedDict{name: (mtime_ns, size, rows)}，历史 jsonl 不可变。
         # 用 LRU 淘汰（2026-08-25）：旧实现超上限整体 clear()，报告数 >50 时命中率断崖式
         # 归零（每次清空后所有报告都要重新全文解析）；改为只淘汰最久未使用的那条
@@ -545,10 +546,14 @@ class WebServer:
         with self._lock:
             httpd = self._httpd
             thread = self._thread
+            downloads = self._downloads
+            if httpd is not None:
+                self._downloads = PreparedDownloads()
             self._httpd = None
             self._thread = None
         if httpd is None:
             return
+        downloads.close()
         httpd.shutdown()
         httpd.server_close()
         if thread is not None and thread is not threading.current_thread():
@@ -556,6 +561,7 @@ class WebServer:
 
     def _make_handler(self):
         server = self
+        downloads = self._downloads
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):  # 静默访问日志
@@ -745,7 +751,10 @@ class WebServer:
                 elif path == "/api/zip":
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
-                    self._send_report_zip(name)
+                    if "token" in qs:
+                        self._send_prepared_zip(qs["token"][0])
+                    else:
+                        self._send_report_zip(name)
                 else:
                     self._send(404, json.dumps({"error": "not found"}))
 
@@ -808,6 +817,11 @@ class WebServer:
                         {"ok": ok, "error": None if ok else err,
                          "message": "已开始采集" if ok else None},
                         ensure_ascii=False))
+                elif parsed.path == "/api/prepare-zip":
+                    self._send_report_zip((qs.get("name") or [""])[0], prepare=True)
+                elif parsed.path == "/api/report-favorite":
+                    status, result = self._set_report_favorite()
+                    self._send(status, json.dumps(result, ensure_ascii=False))
                 elif parsed.path == "/api/delete-report":
                     name = (qs.get("name") or [""])[0]
                     with server._rename_lock:
@@ -961,6 +975,42 @@ class WebServer:
                 except Exception as e:
                     return False, f"切换失败: {e}"
 
+            def _set_report_favorite(self):
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                    if not 0 < length <= 8192:
+                        raise ValueError()
+                    payload = json.loads(self.rfile.read(length))
+                    if not isinstance(payload, dict):
+                        raise ValueError()
+                    name, favorite = payload.get("file"), payload.get("favorite")
+                    if (not isinstance(name, str) or "\x00" in name or not name.endswith(".jsonl")
+                            or _is_report_sidecar(name) or type(favorite) is not bool):
+                        raise ValueError()
+                except (ValueError, RecursionError):
+                    return 400, {"ok": False, "error": "请选择报告并指定收藏状态"}
+                with server._rename_lock:
+                    code, resolved = self._report_path(name)
+                    if code != 200:
+                        return code, {"ok": False, "error": "报告路径无效或记录已不存在"}
+                    report = Path(server.output_dir).resolve() / name
+                    if report != Path(resolved) or not report.is_file():
+                        return 400, {"ok": False, "error": "请选择历史报告"}
+                    marker = Path(resolved + _FAVORITE_SUFFIX)
+                    try:
+                        if marker.is_symlink() or marker.is_dir():
+                            return 409, {"ok": False, "error": "收藏标记路径无效"}
+                        if favorite:
+                            try:
+                                marker.touch(exist_ok=False)
+                            except FileExistsError:
+                                pass  # Repeating the same selection is idempotent.
+                        else:
+                            marker.unlink(missing_ok=True)
+                    except OSError:
+                        return 409, {"ok": False, "error": "收藏状态保存失败，请检查目录权限"}
+                return 200, {"ok": True, "favorite": favorite}
+
             def _delete_run(self, name):
                 code, resolved = self._report_path(name)
                 if code != 200:
@@ -986,9 +1036,10 @@ class WebServer:
                 try:
                     unique_session = dedicated and all(
                         p == report or _is_report_sidecar(p.name) for p in folder.glob("*.jsonl"))
-                    artifacts = [report.with_suffix(s) for s in _REPORT_ARTIFACT_SUFFIXES
+                    artifacts = [report.with_suffix(s) for s in REPORT_ARTIFACT_SUFFIXES
                                  if s != ".jsonl"]
                     artifacts.append(report.with_suffix(".samples.jsonl.gz"))
+                    artifacts.append(Path(str(report) + _FAVORITE_SUFFIX))
                     owned_dirs = []
                     if unique_session:
                         owned_dirs = [
@@ -1104,12 +1155,17 @@ class WebServer:
                 base = os.path.realpath(server.output_dir)
                 # 第一遍：收集文件集合与 stat（不读内容）
                 files = []
+                favorites = set()
                 if os.path.isdir(base):
                     for root, directories, names in os.walk(base):
                         # Native segmented archives are sidecars, not reports;
                         # avoid walking thousands of raw files every history poll.
                         directories[:]=[name for name in directories if name not in ('ios-fps-native','ios-continuous','_preparation',DETAILS_DIRECTORY)]
                         for fn in names:
+                            if fn.endswith(".jsonl" + _FAVORITE_SUFFIX):
+                                primary = os.path.join(root, fn[:-len(_FAVORITE_SUFFIX)])
+                                favorites.add(os.path.relpath(primary, base).replace("\\", "/"))
+                                continue
                             # *.events.jsonl 是 logcat 事件旁车文件，不是独立
                             # 性能报告；列出它会让用户看到伪造的“2 个采样点”记录。
                             if (not fn.endswith(".jsonl")
@@ -1203,6 +1259,7 @@ class WebServer:
                         remark = directory[:-(len(run_id) + 1)]
                     out.append({
                         "name": rel,
+                        "favorite": rel in favorites,
                         "is_recording": rel == active_name,
                         "platform": entry[4] if len(entry) > 4 else "unknown",
                         "format": entry[5] if len(entry) > 5 else None,
@@ -1305,89 +1362,58 @@ class WebServer:
                     return
                 self._send(200, '{"ok":true}')
 
-            def _send_report_zip(self, name):
+            def _send_prepared_zip(self, token):
+                entry = downloads.take(token)
+                if entry is None:
+                    self._send(410, json.dumps({"error": "下载已开始或已过期，请重新点击下载"}, ensure_ascii=False))
+                    return
+                stream, filename = entry
+                with stream:
+                    self._transfer_zip(stream, filename)
+
+            def _transfer_zip(self, stream, filename):
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(0)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Disposition",
+                                     "attachment; filename=\"report.zip\"; "
+                                     "filename*=UTF-8''" + quote(filename, safe=""))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    shutil.copyfileobj(stream, self.wfile, length=256 * 1024)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def _send_report_zip(self, name, prepare=False):
                 if not name.endswith((".jsonl", ".html")) or _is_report_sidecar(name):
                     self._send(400, json.dumps({"error": "报告名称无效"}, ensure_ascii=False))
                     return
                 code, path = self._report_path(name)
                 if code != 200:
-                    self._send(code, json.dumps(
-                        {"error": "报告路径无效" if code == 400 else "报告不存在"},
-                        ensure_ascii=False))
+                    self._send(code, json.dumps({"error": "报告路径无效" if code == 400 else "报告不存在"},
+                                                ensure_ascii=False))
                     return
-                folder = os.path.dirname(path)
-                stem = os.path.basename(path).rsplit(".", 1)[0]
-                primary = os.path.join(folder, stem + ".jsonl")
-                if not os.path.isfile(primary) or os.path.islink(primary):
+                primary = Path(path).with_suffix(".jsonl")
+                if primary.is_symlink() or not primary.is_file():
                     self._send(404, json.dumps({"error": "报告原始数据不存在"}, ensure_ascii=False))
                     return
-                archive_dir = os.path.basename(folder)
-                headers_sent = False
                 try:
-                    stream_artifacts = []
-                    from platform_capture import read_report_rows
-                    with open(primary, encoding='utf-8') as report_stream:
-                        head = json.loads(report_stream.readline(8*1024*1024+2))
-                    if head.get('format') == 'perfcollect-platform-v1':
-                        report_rows = read_report_rows(primary, verify_evidence=False)
+                    if prepare:
+                        token = downloads.prepare(primary, build_report_zip)
+                        self._send(200, json.dumps({"ok": True, "token": token}))
                     else:
-                        report_rows = []
-                    from platform_evidence import requires_archive
-                    if requires_archive(report_rows):
-                        from platform_evidence import verified_archive
-                        stream_artifacts, report_rows[0]['evidence_status'] = verified_archive(primary, report_rows)
-                    # 在临时文件上完成打包后才发送响应头；zipfile.write 逐文件流式压缩。
-                    # 不持有报告缓存锁，ThreadingHTTPServer 的其他请求可并行服务。
-                    with tempfile.TemporaryFile(mode="w+b") as temporary:
-                        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED,
-                                             allowZip64=True) as archive:
-                            for suffix in _REPORT_ARTIFACT_SUFFIXES:
-                                if suffix in DETAIL_SUFFIXES:
-                                    try:
-                                        candidate = (existing_sample_detail(primary) if suffix == ".samples.jsonl"
-                                                     else report_detail_path(primary, suffix))
-                                    except ValueError:
-                                        continue
-                                else:
-                                    candidate = os.path.join(folder, stem + suffix)
-                                if (os.path.islink(candidate) or not os.path.isfile(candidate)
-                                        or os.path.realpath(candidate) != candidate):
-                                    continue
-                                archive.write(candidate, arcname=archive_dir + "/" +
-                                              Path(candidate).relative_to(folder).as_posix(),
-                                              compress_type=zipfile.ZIP_STORED if candidate.endswith('.gz') else None)
-                            if any(row.get('event') == 'session_end' for row in report_rows):
-                                from platform_export import render_report_csv, render_platform_html
-                                for suffix, render in (('.html', render_platform_html), ('.csv', render_report_csv)):
-                                    member = archive_dir + '/' + stem + suffix
-                                    if member not in archive.namelist():
-                                        archive.writestr(member, render(report_rows))
-                            for candidate in stream_artifacts:
-                                if candidate.name != Path(primary).with_suffix('.evidence.json').name:
-                                    archive.write(candidate, arcname=archive_dir+'/'+candidate.relative_to(Path(folder).resolve()).as_posix(),
-                                                  compress_type=zipfile.ZIP_STORED if candidate.suffix=='.gz' else None)
-                        size = temporary.tell()
-                        temporary.seek(0)
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/zip")
-                        self.send_header("Content-Length", str(size))
-                        self.send_header("Content-Disposition",
-                                         "attachment; filename=\"report.zip\"; "
-                                         "filename*=UTF-8''" + quote(archive_dir + ".zip", safe=""))
-                        self.send_header("Cache-Control", "no-store")
-                        self.end_headers()
-                        headers_sent = True
-                        shutil.copyfileobj(temporary, self.wfile, length=256 * 1024)
+                        with tempfile.TemporaryFile(mode="w+b") as stream:
+                            build_report_zip(primary, stream)
+                            self._transfer_zip(stream, primary.parent.name + ".zip")
+                except DownloadBusy as exc:
+                    self._send(409, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    return
+                    pass
                 except Exception as exc:
-                    # 生成失败发生在发送响应头之前时可返回明确错误。
-                    if not headers_sent:
-                        try:
-                            self._send(500, json.dumps(
-                                {"error": f"报告打包失败: {exc}"}, ensure_ascii=False))
-                        except OSError:
-                            pass
+                    self._send(500, json.dumps({"ok": False, "error": f"报告打包失败: {exc}"}, ensure_ascii=False))
 
             def _send_raw(self, name):
                 """UI优化 4.1：伺服 output 下的自包含 HTML 报告（只读）。
@@ -1455,12 +1481,13 @@ class WebServer:
                                 if cached is not None:
                                     return cached
                                 if meta['platform'] == 'harmonyos':
-                                    import hashlib
                                     from platform_capture import read_events
                                     from platform_export import harmony_history_body
-                                    from history_chart_cache import publish_body
-                                    digest = hashlib.sha256()
-                                    body, complete = harmony_history_body(read_events(fp, digest=digest))
+                                    from report_zip import remember_history_evidence
+                                    from history_chart_cache import projection_digest, publish_body
+                                    digest = projection_digest()
+                                    events = remember_history_evidence(read_events(fp, digest=digest), key, digest)
+                                    body, complete = harmony_history_body(events)
                                     if digest.digest() == key:
                                         return publish_body(key, body, complete)
                                     return read_report_rows(fp, verify_evidence=False, chart_view=chart_view)

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=244">
+<link rel="stylesheet" href="/assets/style.css?v=250">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -116,17 +116,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <section id="capture-result" hidden role="status"><div><h2 id="capture-result-title">采集已停止</h2><p id="capture-result-message">可以继续查看当前曲线，或准备下一次采集。</p></div></section>
   <div class="drag-hint" style="position:relative">
     <span>↕ 拖动卡片可调整顺序（自动记住）</span>
-    <span class="hint-btn" id="hint-btn" title="报告文件说明">?</span>
-    <div class="hint-card" id="hint-card">
-      <b>报告目录里有哪些文件</b>：未改名目录为采集时间戳；改名后为「名称_采集时间戳」。<br>
-      <b>*.jsonl</b>：原始采样、meta 和事件；每次采集均有，建议勿手改。<br>
-      <b>*.html</b>：收尾生成的自包含离线报告，可单独分享。<br>
-      <b>*.csv</b>：收尾生成的 Excel 兼容表格；使用 --no-csv 时不生成。<br>
-      <b>*.annotations.json</b>：使用「＋ 分段」后的 Label 区间、名称和颜色。<br>
-      <b>*.events.jsonl</b>：捕获到日志或进程事件时生成的事件流。<br>
-      <b>*.crash.log</b>：出现崩溃、ANR、系统回收或进程状态事件时的诊断原文。<br>
-      <b>*.jsonl.remark.txt</b>：历史报告备注兼容文件；新改名以目录名为准。
-    </div>
+    <span class="metric-help-anchor" id="android-metric-help"></span>
   </div>
   <div id="live-annotation-panel" class="annotation-panel">
     <span id="ann-state" class="annotation-hint" role="status"></span>
@@ -138,7 +128,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=244" src="/assets/app.js?v=244"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=250" src="/assets/app.js?v=250"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -241,7 +231,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if(el.hidden)return;
     var row=rows[rows.length-1],items=[];
     function item(key,label,value,unit,note,eventCount){items.push({key:key,label:label,
-      value:typeof value==='number'&&isFinite(value)?Number(value.toFixed(2)).toLocaleString():'—',unit:unit,note:note===undefined?'当前观测':note,eventCount:eventCount});}
+      value:window.PerfCharts.isFpsUnit(unit)?window.PerfCharts.formatFps(value):Number.isFinite(value)?Number(value.toFixed(2)).toLocaleString():'—',
+      unit:unit,note:note===undefined?'当前观测':note,eventCount:eventCount});}
     item('fps','FPS',row.fps&&row.fps.fps,'fps');
     var tails=latestStatus.android_frame_tails||window.PerfCharts.frameTails([]);
     el.title=window.PerfCharts.frameTailHint(tails);
@@ -251,9 +242,8 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var total=latestStatus.android_session_jank;
     item('jank','Jank',total&&total.count,'次','本次累计',total&&total.count);
     item('cpu','进程 CPU',row.cpu&&row.cpu.cpu_proc_pct,'%');
-    item('system','系统 CPU',row.cpu&&row.cpu.cpu_total_pct,'%');
     item('mem','内存 PSS',row.mem&&typeof row.mem.pss_kb==='number'?row.mem.pss_kb/1024:null,'MiB');
-    item('temp','电池温度',row.therm&&row.therm.temp_c,'°C');
+    item('temp','温度',row.therm&&row.therm.temp_c,'°C');
     window.PerfCharts.renderSummaryCards(el,items,currentReportName);
   }
   var annotations = [];
@@ -263,8 +253,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     [
   {
     "key": "fps",
-    "title": "FPS / Jank",
-    "help": "FPS = SurfaceFlinger 上屏帧率（受屏幕刷新率封顶：60Hz 屏≤60）。引擎/开发者工具显示的多为「渲染循环帧率」（可达 61~63），两者口径不同、数值对不上属正常，非采集异常。详见 指标说明.md「一、1 口径对比」"
+    "title": "FPS / Jank"
   },
   {
     "key": "frametime",
@@ -287,7 +276,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     "title": "电池温度 / 功率"
   }
 ].forEach(function(spec) {
-      window.PerfCharts.createMetricCard(document.querySelector('main'), {title:spec.title, help:spec.help, plotId:'chart-'+spec.key, statId:'stat-'+spec.key});
+      window.PerfCharts.createMetricCard(document.querySelector('main'), {title:spec.title, plotId:'chart-'+spec.key, statId:'stat-'+spec.key});
       charts[spec.key] = window.PerfCharts.makeChart('chart-'+spec.key, 'live');
     });
     window.PerfCharts.enableLink('live');
@@ -1540,17 +1529,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
-  (function () {
-    var btn = document.getElementById('hint-btn');
-    var card = document.getElementById('hint-card');
-    btn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      card.classList.toggle('show');
-    });
-    document.addEventListener('click', function (e) {
-      if (!card.contains(e.target)) card.classList.remove('show');
-    });
-  })();
+  window.PerfMetricHelp.mount(document.getElementById('android-metric-help'),'android','live');
 
   init();
 })();

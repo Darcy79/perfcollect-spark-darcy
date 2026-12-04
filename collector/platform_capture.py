@@ -383,6 +383,12 @@ class BatchReceiver:
 
 def read_events(path, *, available=None, digest=None):
     """Reject truncated/oversized lines instead of presenting a successful report."""
+    for record in read_event_records(path, available=available, digest=digest):
+        yield restore_record(*record)
+
+
+def read_event_records(path, *, available=None, digest=None):
+    """Read bounded wire records and their metadata-dependent expansion policy."""
     with open(path, "rb") as stream:
         limit, first, compressed = MAX_BYTES, True, False
         boundary = 0
@@ -410,7 +416,7 @@ def read_events(path, *, available=None, digest=None):
                         value.get('platform') == 'harmonyos' or
                         (value.get('platform') == 'ios' and
                          value.get('event_capacity_profile') == IOS_CONTINUOUS_PROFILE))
-            yield restore_record(value, limit, compressed)
+            yield value, limit, compressed
 
 
 def history_sample_count(path, session_id):

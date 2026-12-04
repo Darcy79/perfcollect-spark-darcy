@@ -187,6 +187,11 @@
     });
   }
 
+  function formatFps(value) {
+    return Number.isFinite(value) ? value.toFixed(1) : '—';
+  }
+  function isFpsUnit(unit) { return unit==='fps' || unit==='FPS'; }
+
   function rangeStatsLine(label, values, unit, mode, weights, formatValue) {
     var count=0, total=0, mass=0, lo=Infinity, hi=-Infinity, incomplete=false;
     values.forEach(function(v,i) {
@@ -197,6 +202,7 @@
       if (!(Number.isFinite(w) && w>0)) { incomplete=true; return; }
       total+=v*w; mass+=w;
     });
+    if (isFpsUnit(unit)) formatValue=formatFps;
     function number(v) { return (formatValue?formatValue(v):Number(v.toFixed(2)).toLocaleString()) + (unit?' '+unit:''); }
     if (!count) return label+'　—';
     if (mode==='sum') return label+'　合计 '+number(total);
@@ -205,7 +211,7 @@
   }
 
   // ---------------- 卡片拖拽排序（2026-08-14 优化项①） ----------------
-  function initSortable(containerSel, storageSuffix) {
+  function initSortable(containerSel, storageSuffix, adjacentNewCard) {
     var container = typeof containerSel === 'string'
       ? document.querySelector(containerSel) : containerSel;
     if (!container) return;
@@ -221,6 +227,9 @@
         var byId = {};
         cards.forEach(function (c) { byId[c.id] = c; });
         order.forEach(function (id) { if (byId[id]) container.appendChild(byId[id]); });
+        if (adjacentNewCard && !order.includes(adjacentNewCard.card.id)) {
+          adjacentNewCard.predecessor.after(adjacentNewCard.card);
+        }
       }
     } catch (e) {}
 
@@ -533,7 +542,7 @@
 
   var _PIN_FIELDS = {
     'chart-fps':       function (r) { var f = r.fps || {}; return _pinSortParts([
-      [f.fps, 'FPS ' + f.fps],
+      [f.fps, 'FPS ' + formatFps(f.fps)],
       [fpsMetric(r, 'jank_rate') != null ? fpsMetric(r, 'jank_rate') * 100 : null,
        fpsMetric(r, 'jank_rate') != null ? 'Jank ' + (fpsMetric(r, 'jank_rate') * 100).toFixed(1) + '%' : null],
     ]); },
@@ -583,7 +592,7 @@
       return arr.length ? { name: name, text: arr.map(function (it) { return it[1]; }).join(' · ') } : null;
     }
     var fpsG = [], ftG = [], cpuG = [], memG = [], netG = [], tempG = [];
-    push(fpsG, f.fps, 'FPS ' + f.fps);
+    push(fpsG, f.fps, 'FPS ' + formatFps(f.fps));
     var jankRate = fpsMetric(row, 'jank_rate');
     var frameP95 = fpsMetric(row, 'frame_p95_ms');
     var frameMax = fpsMetric(row, 'frame_max_ms');
@@ -965,10 +974,11 @@
   // 否则会在 x 轴塞进 NaN 类目、污染帧/CPU 等系列；核数从 {"event":"meta","cores":N} 提取。
   // 返回 { rows: [...], cores: <number|null> }；cores 已同步 setCores。
   function prepareRows(raw) {
-    var rows = [], cores = null, device = null;
+    var rows = [], cores = null, device = null, targetSwitched = false;
     (raw || []).forEach(function (r) {
       if (!r || typeof r !== 'object') return;
       if (r.event) {
+        if (r.event === 'target_switch') targetSwitched = true;
         if (r.event === 'meta') {
           if (r.cores) {
             var c = parseInt(r.cores, 10);
@@ -981,7 +991,7 @@
       rows.push(r);
     });
     setCores(cores);   // 无论是否读到都重置：避免切到无 meta 行的报告时沿用上一份的核数
-    return { rows: rows, cores: cores, device: device };
+    return { rows: rows, cores: cores, device: device, targetSwitched: targetSwitched };
   }
 
   // v47：设备信息结构化 → 行数组 [{label, value}, ...]，历史看板 meta 区**分行分字段**显示。
@@ -1171,6 +1181,29 @@
   function valueStats(values) {
     var a=clean(values);
     return {count:a.length,mean:avg(a),min:min(a),max:max(a),p95:p95(a)};
+  }
+
+  // Historical cards use metric identity so translated titles and report field order
+  // cannot move a statistic. Keep separate FPS sources and their scope labels intact.
+  var reportMetricOrder = [
+    /^fps\.coreprofile_system_graphics$/, /^fps\.object_/, /^fps$/, /^fps\./,
+    /^jank$/, /^big_jank$/, /^jank_rate$/, /^stutter(?:\.|$)/,
+    /^frame_p95_ms$/, /^low1$/, /^low5$/,
+    /^cpu[._]/, /^(mem_|memory\.)/, /^(therm_|temperature\.)/
+  ];
+  function orderedReportItems(items) {
+    function rank(key) {
+      if (key.startsWith('jank.')) key = key.endsWith('_big') ? 'big_jank' : 'jank';
+      var i = reportMetricOrder.findIndex(pattern => pattern.test(key));
+      return i < 0 ? reportMetricOrder.length : i;
+    }
+    function fieldOrder(item) {
+      var fields = /^(mem_|memory\.)/.test(item.key) ? ['max','mean','min'] : ['weighted_mean','mean','min','max','sum'];
+      return fields.indexOf(item.field);
+    }
+    return items.filter(item => Number.isFinite(item.numericValue)).sort(function(a,b) {
+      return rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) || fieldOrder(a) - fieldOrder(b);
+    });
   }
 
   function summaryCardHtml(item) {
@@ -1648,7 +1681,7 @@
     renderMetric(chart, {
       zoom: zoom, xAxis: xAxis,
       series: [
-        { name: 'FPS', data: fps, yAxisIndex: 0, color: COLORS.fps, lineStyle: { width: 1.6, color: COLORS.fps } },
+        { name: 'FPS', data: fps, valueFormatter: formatFps, yAxisIndex: 0, color: COLORS.fps, lineStyle: { width: 1.6, color: COLORS.fps } },
         { name: windowed ? 'Jank%(短窗合并)' : 'Jank%', data: jank, yAxisIndex: 1, color: COLORS.jank, lineStyle: { width: 1.2, color: COLORS.jank } },
       ],
       yAxis: [
@@ -1885,7 +1918,109 @@
   }
 
   // ---------------- 统计汇总 ----------------
-  function computeStats(rows) {
+  function androidJankDurations(rows) {
+    const missing = {bigJankCount: null, stutterPct: null};
+    if (!Array.isArray(rows)) return missing;
+
+    let lastSeq = 0;
+    let target;
+    let generation;
+    let intervalTime = 0;
+    let jankTime = 0;
+    let bigJankCount = 0;
+
+    function sameTarget(record) {
+      if (record.target != null) {
+        if (typeof record.target !== 'string' || !record.target.trim()
+            || (target !== undefined && record.target !== target)) return false;
+        target = record.target;
+      }
+      if (record.target_generation != null) {
+        const value = record.target_generation;
+        if (!Number.isSafeInteger(value) || value < 0
+            || (generation !== undefined && value !== generation)) return false;
+        generation = value;
+      }
+      return true;
+    }
+
+    function hasObservedFrames(data) {
+      return data && (data.fps > 0 || data.jank_total > 0 || data.jank_count > 0);
+    }
+
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || row.event === 'target_switch') return missing;
+      if (row.event) continue;
+      if (!sameTarget(row)) return missing;
+
+      const windows = row.fps_windows === undefined ? [] : row.fps_windows;
+      const intervals = row.frame_intervals_ns === undefined ? [] : row.frame_intervals_ns;
+      if (!Array.isArray(windows) || !Array.isArray(intervals)) return missing;
+      const summary = row.fps_window_summary;
+      if (!windows.length && (hasObservedFrames(summary)
+          || (hasObservedFrames(row.fps) && row.metric_meta?.fps?.is_reused !== true))) return missing;
+
+      let offset = 0;
+      let rowJank = 0;
+      for (const window of windows) {
+        if (!window || !Number.isSafeInteger(window.seq) || window.seq <= lastSeq
+            || !sameTarget(window)) return missing;
+        lastSeq = window.seq;
+
+        const data = window.data;
+        if (!data || typeof data !== 'object' || Array.isArray(data) || !sameTarget(data)) return missing;
+        const {jank_total: total, jank_count: count, source, layer} = data;
+        if (data.fps != null && (!Number.isFinite(data.fps) || data.fps < 0)) return missing;
+        const observed = hasObservedFrames(data);
+        if (total == null && count == null) {
+          if (observed) return missing;
+          continue;
+        }
+        if (!Number.isSafeInteger(total) || !Number.isSafeInteger(count)
+            || count < 0 || count > total || total > 4096 || offset + total > intervals.length) return missing;
+
+        const isSf = (source == null || source === 'sf' || source === 'surfaceflinger_latency')
+          && typeof layer === 'string' && /^.+#\d+(?:\(BLAST\))?$/.test(layer)
+          && !/^gfxinfo:/i.test(layer.trim());
+        if (observed && (!isSf || data.error)) return missing;
+        if (!total) continue;
+
+        // The k Jank intervals are the k longest within this window's own threshold.
+        const end = offset + total;
+        const ranked = count > 0 && count < total ? [] : null;
+        for (; offset < end; offset++) {
+          const ns = intervals[offset];
+          if (!Number.isSafeInteger(ns) || ns <= 0) return missing;
+          intervalTime += ns;
+          if (ranked) ranked.push(ns);
+          else if (count) {
+            jankTime += ns;
+            if (ns > 125000000) bigJankCount++;
+          }
+        }
+        if (ranked) {
+          ranked.sort((a, b) => b - a);
+          if (ranked[count - 1] === ranked[count]) return missing;
+          for (let j = 0; j < count; j++) {
+            const ns = ranked[j];
+            jankTime += ns;
+            if (ns > 125000000) bigJankCount++;
+          }
+        }
+        rowJank += count;
+      }
+      if (offset !== intervals.length || (summary && (
+        (summary.jank_total != null && summary.jank_total !== offset)
+        || (summary.jank_count != null && summary.jank_count !== rowJank)
+      ))) return missing;
+    }
+
+    return intervalTime > 0 && Number.isSafeInteger(intervalTime)
+      ? {bigJankCount, stutterPct: jankTime / intervalTime * 100}
+      : missing;
+  }
+
+  function computeStats(rows, targetSwitched) {
     var fps = freshSeries(rows, 'fps', function (r) { return r.fps ? r.fps.fps : null; });
     // v48（UI优化 4.6）：静止段（fps==0，合法画面非性能问题）不入"最低帧率"统计
     var fpsActive = freshSeries(rows, 'fps', function (r) {
@@ -1922,6 +2057,7 @@
     Object.keys(hzCount).forEach(function (k) {
       if (hzCount[k] > bestCnt) { bestCnt = hzCount[k]; refresh_hz = Number(k); }
     });
+    var jankDurations = androidJankDurations(targetSwitched ? [] : rows);
     return {
       count: rows.length, durS: durS,
       fps_avg: avg(fps), fps_min: min(fps), fps_min_active: min(fpsActive), fps_p95: p95(fps),
@@ -1934,6 +2070,8 @@
       fps_windowed: hasFpsWindowSummary(rows),
       jank_frame_weighted: jankTotal > 0,
       jank_count: jankTotal > 0 ? jankCount : null,
+      big_jank_count: jankDurations.bigJankCount,
+      stutter_pct: jankDurations.stutterPct,
       freshness_aware: rows.some(function (r) { return r && r.metric_meta; }),
     };
   }
@@ -1974,25 +2112,27 @@
       if (v <= 45) return 'kpi-warn';
       return 'kpi-bad';
     }
-    // 统一卡片构造：hero=核心 KPI（大卡）；grade 着色 .v
-    function build(k, v, small, grade, hero, note) {
-      return summaryCardHtml({label:k,value:v,unit:small,grade:grade,hero:hero,note:note});
+    function stat(key, field, label, value, digits, unit, grade, hero) {
+      return {key:key,field:field,label:label,numericValue:value,value:fmt(value,digits),unit:unit,grade:grade,hero:hero};
     }
     var fpsMinActive = stats.fps_min_active != null ? stats.fps_min_active : stats.fps_min;
-    el.innerHTML =
-      // 核心 KPI 置顶（大卡 + 阈值着色）——第一眼回答"这次测得好不好"
-      build('平均帧率', fmt(stats.fps_avg, 1), '/ 满帧 ' + hz, fpsGrade(stats.fps_avg), true) +
-      build(stats.jank_frame_weighted ? '卡顿率（帧加权）' : '卡顿率（均值）', fmt(stats.jank_avg, 2), '%', jankGrade(stats.jank_avg), true) +
-      (stats.jank_count != null ? build('Jank · 本次累计', fmt(stats.jank_count, 0), '次') : '') +
-      build('帧时间 P95', fmt(stats.frame_tails.p95_ms, 1), 'ms', ftGrade(stats.frame_tails.p95_ms), true) +
-      build('1% Low', fmt(stats.frame_tails.low1, 1), 'FPS', '', true) +
-      build('5% Low', fmt(stats.frame_tails.low5, 1), 'FPS', '', true) +
-      // 次要指标
-      build('最低帧率(除静止)', fmt(fpsMinActive, 1), 'FPS') +
-      build(stats.freshness_aware ? '平均进程CPU（新采样）' : '平均进程CPU', fmt(stats.cpu_avg, 1), '%') +
-      build('峰值内存', fmt(stats.pss_peak, 1), 'MB (PSS)') +
-      build(stats.freshness_aware ? '平均内存（新采样）' : '平均内存', fmt(stats.pss_avg, 1), 'MB (PSS)') +
-      build(stats.freshness_aware ? '平均温度（新采样）' : '平均温度', fmt(stats.temp_avg, 1), '°C', tempGrade(stats.temp_avg));
+    var items = orderedReportItems([
+      stat('fps','mean','平均帧率',stats.fps_avg,1,'/ 满帧 ' + hz,fpsGrade(stats.fps_avg),true),
+      stat('fps','min','最低帧率(除静止)',fpsMinActive,1,'FPS'),
+      stat('jank','sum','Jank · 本次累计',stats.jank_count,0,'次'),
+      stat('big_jank','sum','BigJank · 本次累计',stats.big_jank_count,0,'次'),
+      stat('jank_rate','mean',stats.jank_frame_weighted ? '卡顿率（帧加权）' : '卡顿率（均值）',stats.jank_avg,2,'%',jankGrade(stats.jank_avg),true),
+      stat('stutter','weighted_mean','Stutter · 卡顿时长占比',stats.stutter_pct,2,'%'),
+      stat('frame_p95_ms','p95','帧时间 P95',stats.frame_tails.p95_ms,1,'ms',ftGrade(stats.frame_tails.p95_ms),true),
+      stat('low1','low1','1% Low',stats.frame_tails.low1,1,'FPS','',true),
+      stat('low5','low5','5% Low',stats.frame_tails.low5,1,'FPS','',true),
+      stat('cpu_process_pct','mean','平均进程CPU',stats.cpu_avg,1,'%'),
+      stat('mem_pss_kb','max','峰值内存',stats.pss_peak,1,'MB (PSS)'),
+      stat('mem_pss_kb','mean','平均内存',stats.pss_avg,1,'MB (PSS)'),
+      stat('therm_temp_c','mean','平均温度',stats.temp_avg,1,'°C',tempGrade(stats.temp_avg))
+    ]);
+    el.innerHTML = items.map(summaryCardHtml).join('');
+    el.hidden = !items.length;
     // v49（需求 A）：删除"采集时长"元信息卡——时长/点数已移到报告标题行
     // （report.html selectRun 内拼入 meta-primary），汇总卡区不再显示，避免换行难看。
   }
@@ -2682,6 +2822,8 @@
 
   window.PerfCharts = {
     rangeStatsLine: rangeStatsLine,
+    formatFps: formatFps,
+    isFpsUnit: isFpsUnit,
     clearChartRange: clearChartRange,
     createMetricCard:createMetricCard,
     sampleCpuSeries: sampleCpuSeries,
@@ -2696,6 +2838,7 @@
     frameTails: frameTails, frameTailHint: frameTailHint,
     valueStats: valueStats,
     renderSummaryCards: renderSummaryCards,
+    orderedReportItems: orderedReportItems,
     summaryCardHtml: summaryCardHtml,
     eventDelta: eventDelta,
     pinSnapshotHtml: pinSnapshotHtml,
@@ -2735,6 +2878,7 @@
     renderAll: renderAll,
     updateStats: updateStats,
     computeStats: computeStats,
+    androidJankDurations: androidJankDurations,
     renderSummary: renderSummary,
     // v61：数据完整度（缺数率/原因/区间）+ 图上缺数灰带
     computeCompleteness: computeCompleteness,
@@ -2813,9 +2957,9 @@
     }
     function sync() {
       var selected = select.options[select.selectedIndex];
-      var text = selected ? selected.textContent : '正在加载…';
+      var text = selected ? (selected.dataset.shortLabel || selected.textContent) : '正在加载…';
       if (button.textContent !== text) button.textContent = text;
-      button.title = selected ? selected.title || text : text;
+      button.title = selected ? selected.title || selected.textContent : text;
       button.disabled = select.disabled;
       if (select.disabled) close(false);
       var nextSignature = Array.from(select.options).map(function(o) { return [o.value,o.textContent,o.disabled,o.selected].join('|'); }).join('\n');
@@ -2897,6 +3041,72 @@
 })();
 
 
+// One disclosure for live, historical and standalone dashboards.
+(function () {
+  var openHelp=null, sequence=0;
+  function content(platform, mode, descriptors) {
+    var rows=[];
+    function row(label,description){rows.push('<p><b>'+label+'</b> '+description+'</p>');}
+    if(platform==='android'){
+      row('FPS','SurfaceFlinger 使用目标图层的呈现时间戳，连续读取确认没有新增帧时记 0。滚动缓冲按超过 0.5 秒的间隔切段，在帧数最多的一段用间隔数除以时长。gfxinfo 通道使用应用系统帧计数增量除以查询时长。');
+      row('Jank','SurfaceFlinger 统计新增间隔，超过正常帧节奏的 2 × 1.1 倍计一次。节奏取新增间隔中位数并匹配标准刷新档，新增帧不足 8 帧时采用刷新周期的 2 倍阈值。gfxinfo 通道使用系统卡顿帧增量。');
+      if (mode!=='live') row('BigJank / Stutter','Android 总览把已判为 Jank 且严格超过 125 ms 的呈现间隔计为 BigJank，次数已包含在 Jank 中。卡顿率按间隔个数计算，Stutter 是所有 Jank 间隔的时长之和除以全部有效呈现间隔的时长之和。只有逐帧间隔与短窗计数可核对时才显示这两项。仅有 gfxinfo 计数、缺少逐帧证据或混合目标的报告会跳过。');
+      row('CPU 与内存','进程 CPU 以单核满载为 100%，进程占整机容量再除以核数。整机 CPU 统计所有核的忙碌比例。PSS 按比例分摊共享内存，RSS 为目标进程的驻留内存。微信小游戏跟随选定的 appbrand 进程。');
+      row('温度与网络','温度总览显示电池传感器读数。网络速率汇总设备可见的非回环接口，包含其他应用流量及经这些接口传输的无线调试流量。');
+      row('报告统计','新报告按各指标的新样本计算均值，排除重复引用；卡顿率按卡顿间隔总数除以有效间隔总数。旧报告缺少新鲜度或计数字段时按已有报告点统计。帧时间趋势使用新增帧的短窗分位数。');
+    }else if(platform==='ios'){
+      row('FPS','CoreProfile 使用系统图形事件的设备时间戳，窗口 FPS 为间隔数除以总时长，全程按有效窗长加权。Activity 对象 FPS 按对应进程、图形对象分别计算。旧 CoreAnimation 读数属于整屏，微信宿主队列读数是队列采样参考。');
+      row('Jank / BigJank / Stutter','CoreProfile 当前间隔同时超过前三个间隔均值的 2 倍和 83⅓ ms 时计 Jank，同时超过 3 倍和 125 ms 时计 BigJank。Jank 次数已包含 BigJank。Stutter 是卡顿间隔时长占有效观测总时长的百分比。');
+      row('CPU 与内存','进程 CPU 以单核满载为 100%。占整机容量的进程百分比再除以设备逻辑核数。整机 CPU 展示与逐核负载核对后的系统忙碌比例。内存主项为目标进程的物理占用（physFootprint），驻留、私有及共享内存分别统计。线程数为同一目标进程的瞬时计数。');
+      row('温度与网络','温度来自独立的电池温度观测。进程网络速率用上下行累计字节的增量除以实际间隔；微信网络计数跟随已核验的宿主进程。GPU 和系统图形节奏各有自己的设备范围。');
+      row('进程磁盘','同一进程实例的累计读、写字节分别按设备进程年龄的时间差换算。首次取数、实例变化或计数回退时重新建立基线。图表以 MB/s 显示（1 MB = 1,000,000 字节），CSV 保留 bytes/s。');
+    }else{
+      var game=descriptors && descriptors.fps && descriptors.fps.source==='RenderService.wagame_buffer';
+      row(game?'游戏图层 FPS':'FPS',game?'使用同一可见小游戏图层及缓冲队列，相邻读取间新增帧数除以实测时长。平均帧率按有效窗长加权，确认的零帧窗计入，缺少窗长时均值显示缺测。':'普通应用使用 SmartPerf 的 fps 字段，历史均值按有效观测计算。');
+      row('Jank / BigJank',game?'游戏图层使用同一图层和队列相邻读取中可核验的连续呈现时间戳。新增间隔达到 100 ms 计 Jank，达到 300 ms 同时计 BigJank。缺少连续间隔时保留缺测。旧报告的计数以指标声明的来源为准。':'普通应用使用 SmartPerf 每轮 fpsJitters 的有效间隔。达到 100 ms 计 Jank，达到 300 ms 同时计 BigJank。无可靠间隔的窗口保留缺测。');
+      row('CPU 与内存','SmartPerf 上报被测进程 CPU 百分比，分母尚未确认；整机与各核在 CPU 明细图查看。进程 PSS 包含按比例分摊的共享内存。微信根据实例证据标明宿主或子进程；同一宿主可能承载其他工作。SmartPerf 内存原始 kB 除以 1024 后显示为 MB。');
+      row('温度与网络','温度总览使用电池读数；SoC 与机身传感器在明细图中分别显示。网络为整机上下行速率，设备原生 bytes/s 除以 1024 显示为 KB/s。GPU 频率和 GPU 负载分别读数。');
+      row('进程磁盘','跟随已核验的进程实例，读、写分别以累计字节差除以设备实际采样间隔，并核验主机到达间隔。权限不足、实例变化或时钟不可信时留空。图表以 MB/s 显示（1 MB = 1,000,000 字节），CSV 保留 bytes/s。');
+    }
+    row('帧时间 P95 / 1% Low / 5% Low','顶部 P95 取全程有效逐帧间隔的第 95 百分位；Low 将最慢对应比例间隔的平均耗时折算为 FPS。少于 100 个间隔显示缺测，100～999 个标低置信，跨断档不拼接。');
+    row('读数与缺测',mode==='live'?'当前观测随各数据源独立更新。会话累计覆盖开始以来的有效窗口；曲线只绘制最近一段。— 表示缺少有效观测，数值 0 表示实际测得零。':'顶部统计整份报告的有效观测，缩放只改变绘图区间。— 表示缺少有效观测，数值 0 表示实际测得零。');
+    row('图表操作','悬停联动，点击锁定读数；再次点击同一时刻、双击或按 Esc 解锁。点击图例切换曲线，拖动卡片调整顺序。'+(mode==='live'?'':'拖动顶部时间条两端缩放，拖动中间平移。'));
+    if(platform==='android' && mode!=='offline'){
+      row('报告文件','JSONL 保存原始采样与事件，HTML 可独立查看，CSV 用于表格分析。annotations.json 保存分段，events.jsonl 保存日志与进程事件，crash.log 保存崩溃、ANR 与系统回收诊断。报告备注兼容旧版 remark.txt。');
+      if(mode==='history')row('历史操作','列表中的报告图标可打开离线报告，报告信息区可打开目录或下载 ZIP。图中蓝色标记表示日志或进程重启，橙色表示退出，红色表示崩溃、ANR 或回收。');
+    }
+    return rows.join('');
+  }
+  function mount(root,platform,mode,descriptors) {
+    var doc=root.ownerDocument||document,button=doc.createElement('button'),panel=doc.createElement('div');
+    button.className='hint-btn';button.type='button';button.textContent='?';
+    panel.className='hint-card';panel.id='metric-help-'+(++sequence);panel.tabIndex=0;panel.inert=true;
+    panel.innerHTML=content(platform,mode,descriptors);
+    panel.setAttribute('role','region');panel.setAttribute('aria-label','图表操作与指标口径');
+    button.setAttribute('aria-label','图表操作与指标口径');button.setAttribute('aria-controls',panel.id);button.setAttribute('aria-expanded','false');
+    root.appendChild(button);root.appendChild(panel);
+    function outside(e){if(!button.contains(e.target)&&!panel.contains(e.target))close();}
+    function escape(e){if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close();button.focus();}}
+    function close(){
+      if(openHelp!==close)return;
+      openHelp=null;button.setAttribute('aria-expanded','false');panel.inert=true;
+      doc.removeEventListener('pointerdown',outside,true);doc.removeEventListener('focusin',outside,true);doc.removeEventListener('keydown',escape,true);
+    }
+    button.onclick=function(){
+      if(openHelp===close){close();return;}
+      if(openHelp)openHelp();
+      var rect=button.getBoundingClientRect(),below=doc.documentElement.clientHeight-rect.bottom,above=rect.top;
+      var up=below<240 && above>below;
+      panel.style.setProperty('--help-space',Math.max(0,(up?above:below)-12)+'px');
+      panel.classList.toggle('hint-above',up);panel.inert=false;
+      openHelp=close;button.setAttribute('aria-expanded','true');
+      doc.addEventListener('pointerdown',outside,true);doc.addEventListener('focusin',outside,true);doc.addEventListener('keydown',escape,true);
+    };
+    return close;
+  }
+  window.PerfMetricHelp={mount:mount};
+})();
+
 // Shared metric cards: presentation only, never reuse Android KPI formulas.
 (function () {
   var titles = {
@@ -2925,21 +3135,21 @@
     'gpu.device_utilization':'GPU设备利用率候选', 'gpu.renderer_utilization':'GPU Renderer候选', 'gpu.tiler_utilization':'GPU Tiler候选'
   };
   var keys = Object.keys(titles), owners = new Map();
-  if(typeof document!=='undefined' && document.addEventListener){
-    document.addEventListener('pointerdown',function(event){
-      owners.forEach(function(state){
-        if(state.help && state.help.open && !state.helpButton.contains(event.target) && !state.helpCard.contains(event.target))state.help.open=false;
-      });
-    },true);
-    document.addEventListener('keydown',function(event){
-      if(event.key==='Escape')owners.forEach(function(state){if(state.help)state.help.open=false;});
-    });
-  }
   // Views travel with metric observations: historical and offline reports do
   // not depend on the currently installed adapter or a mutable global catalog.
-  var builtinViews = {
-    'temperature.battery_c': {version:1,label:'电池温度',group:'温度',color:'#ffab40',summary:['mean','max']}
-  };
+  var batteryView = {version:1,label:'电池温度',group:'温度',color:'#ffab40',summary:['mean','max']};
+  var builtinViews = {'temperature.battery_c':batteryView, therm_battery_c:batteryView};
+  function gameLayerFps(metric) {
+    return metric && metric.source==='RenderService.wagame_buffer' && metric.scope==='game_render_layer' && metric.unit==='fps';
+  }
+  var gameJankKeys=['jank.game_frame_intervals','jank.game_frame_intervals_big'];
+  var smartPerfJankKeys=['jank.sp_frame_intervals','jank.sp_frame_intervals_big'];
+  function harmonyJankKeys(descriptors) {
+    var fps=descriptors.fps || {};
+    if(gameLayerFps(fps) || gameJankKeys.some(k=>descriptors[k]))return gameJankKeys;
+    if(fps.source==='SP_daemon.fps' || smartPerfJankKeys.some(k=>descriptors[k]))return smartPerfJankKeys;
+    return [];
+  }
   function metricView(key, metric) {
     // Older Harmony reports may carry their own view definitions for retired sensors.
     if(key==='therm_gpu_c'||key==='therm_cluster0_c'||key==='therm_npu_c')return null;
@@ -3057,6 +3267,8 @@
   function finite(v) { return typeof v==='number' && isFinite(v); }
   function smartPerfMemory(m) { return m.unit==='kB' && String(m.source||'').indexOf('SP_daemon.')===0; }
   var diskRate=window.PerfCharts.isProcessDiskRate;
+  var formatFps=window.PerfCharts.formatFps;
+  var isFpsUnit=window.PerfCharts.isFpsUnit;
   var diskReasons={
     permission_denied:'设备拒绝读取进程磁盘计数',
     process_disk_first_window:'等待下一次进程磁盘计数',
@@ -3090,18 +3302,32 @@
   var diskRateFormat = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:4});
   function formatDiskRate(value) { return diskRateFormat.format(value); }
   function displayUnit(m,key) {
+    if(m.unit==='count' && (gameJankKeys.includes(key)||smartPerfJankKeys.includes(key)))return '次';
     if(diskRate(key)&&m.unit==='bytes/s')return 'MB/s';
     if(key==='process.thread_count'&&m.unit==='count')return '个';
     return m.unit==='Hz'&&m.source==='SP_daemon.gpuFrequency' ? 'MHz' : m.unit==='bytes/s'&&m.statistic==='native_rate' ? 'KB/s' : smartPerfMemory(m) ? 'MB' : m.unit==='ratio' ? '%' : (m.unit==='c'||m.unit==='C') ? '°C' : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 'bytes' : m.unit==='KiB' || m.unit==='bytes' ? 'MiB' : m.unit; }
   function factor(m,key) {
     if(diskRate(key)&&m.unit==='bytes/s')return 1000000;
     return m.unit==='Hz'&&m.source==='SP_daemon.gpuFrequency' ? 1000000 : m.unit==='bytes/s'&&m.statistic==='native_rate' ? 1024 : smartPerfMemory(m) ? 1024 : m.unit==='ratio' ? .01 : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 1 : m.unit==='KiB' ? 1024 : m.unit==='bytes' ? 1048576 : 1; }
-  function fmt(v) { return finite(v) ? Number(v.toFixed(2)).toLocaleString() : '—'; }
+  function fmt(v,unit) {
+    if(isFpsUnit(unit))return formatFps(v);
+    return finite(v) ? Number(v.toFixed(2)).toLocaleString() : '—';
+  }
   function systemMemory(m) { return smartPerfMemory(m)&&/^SP_daemon\.mem(Total|Free|Available)$/.test(m.source); }
   function memoryText(mb) { return finite(mb) ? fmt(mb>=1024?mb/1024:mb)+' '+(mb>=1024?'GB':'MB') : '—'; }
   function displayText(v,m,key) { var value=finite(v)?v/factor(m,key):null;if(systemMemory(m))return memoryText(value);
     if(!finite(value))return '—';
-    return (diskRate(key)?formatDiskRate(value):fmt(value))+' '+displayUnit(m,key); }
+    return (diskRate(key)?formatDiskRate(value):fmt(value,m.unit))+' '+displayUnit(m,key); }
+  function rangeStats(key,metric,descriptors,points) {
+    var view=metricView(key,metric),rules=view?view.summary:[];
+    var weighted=(key==='fps' && gameLayerFps(metric)) || rules.includes('weighted_mean');
+    var mode=rules.includes('sum')?'sum':weighted?'weighted_mean':'mean';
+    return window.PerfCharts.rangeStatsLine(metricName(key,metric,descriptors),
+      points.map(function(p){var v=p.values[key];return finite(v)?v/factor(metric,key):null;}),
+      metric.unit==='count'&&key!=='process.thread_count'?'次':displayUnit(metric,key),mode,
+      mode==='weighted_mean'?points.map(function(p){return (p.weights||{})[key];}):null,
+      diskRate(key)?formatDiskRate:null);
+  }
   function summaryItems(descriptors,points,changed) {
     var cache={},items=[];changed=changed||[];
     function stats(key) {
@@ -3122,7 +3348,10 @@
       if(metricView(key,descriptors[key])&&!registered)return;
       var value=stats(key);if(!value||!finite(value[field]))return;
       var pssLabel=key==='mem_pss_kb' && gamePssLabel(descriptors[key],field==='max'?'峰值':'平均',false);
-      items.push({key:key,field:field,numericValue:value[field],signature:window.PerfCharts.metricSignature(descriptors[key],key),label:pssLabel||attributedLabel(label,descriptors[key]),value:diskRate(key)?formatDiskRate(value[field]):Number(value[field].toFixed(descriptors[key].unit==='ratio'?2:1)).toLocaleString(),unit:displayUnit(descriptors[key],key),hero:!!hero});
+      var unit=descriptors[key].unit;
+      var display=isFpsUnit(unit) ? formatFps(value[field])
+        : diskRate(key)?formatDiskRate(value[field]):Number(value[field].toFixed(unit==='ratio'?2:1)).toLocaleString();
+      items.push({key:key,field:field,numericValue:value[field],signature:window.PerfCharts.metricSignature(descriptors[key],key),label:pssLabel||attributedLabel(label,descriptors[key]),value:display,unit:displayUnit(descriptors[key],key),hero:!!hero});
     }
     var cpu=['cpu_process_pct','cpu.process_percent_of_core'].find(function(k){return stats(k);});
     var memory=['mem_pss_kb','memory.phys_footprint_bytes','memory.resident_bytes'].find(function(k){return stats(k);});
@@ -3133,37 +3362,59 @@
 
     });
     var fpsScope=descriptors.fps&&descriptors.fps.scope, fpsSuffix=fpsScope==='display'?(String(descriptors.fps.source||'').includes('CoreAnimationFramesPerSecond')?'（CoreAnimation参考）':'（全屏）'):'';
-    add('fps','mean','平均帧率'+fpsSuffix,true);
-    add('fps','min',fpsScope==='display'?'最低帧率（全屏观测）':'最低帧率（观测）'+fpsSuffix);
+    if(gameLayerFps(descriptors.fps)){
+      // Archived game-layer views can declare an empty summary while carrying exact window weights.
+      add('fps','weighted_mean','平均帧率（游戏图层）',true,true);
+    }else{
+      add('fps','mean','平均帧率'+fpsSuffix,true);
+      add('fps','min',fpsScope==='display'?'最低帧率（全屏观测）':'最低帧率（观测）'+fpsSuffix);
+    }
     if(cpu)add(cpu,'mean',cpu==='cpu.process_percent_of_core'?'平均进程CPU（单核100%）':'平均进程CPU',true);
     if(memory){var name=memory==='mem_pss_kb'?'PSS':memory==='memory.phys_footprint_bytes'?'物理占用':'驻留';
       add(memory,'max','峰值内存（'+name+'）',true);add(memory,'mean','平均内存（'+name+'）');}
-    add(descriptors['cpu.system_total_pct']?'cpu.system_total_pct':'cpu_total_pct','mean','平均整机CPU');
-    var temperature=['therm_soc_c','therm_shell_back_c','therm_shell_front_c'].find(function(k){return stats(k);});
-    if(temperature)add(temperature,'mean','平均'+titles[temperature]);
     registeredKeys(descriptors).forEach(function(k){var v=metricView(k,descriptors[k]);
+      if(k==='therm_battery_c' || k==='temperature.battery_c'){
+        add(k,'mean','平均温度',false,true);
+        return;
+      }
+      if((k==='fps' && gameLayerFps(descriptors[k])) || k==='cpu_total_pct' || k==='cpu.system_total_pct' ||
+         (k.startsWith('therm_') && k!=='therm_battery_c'))return;
       v.summary.forEach(function(s){add(k,s,v.label+' · '+({mean:'平均',min:'最低',max:'最高',sum:'合计',weighted_mean:'时长加权平均'}[s]),false,true);});});
     return items;
   }
   function node(tag, cls, text, parent) {
     var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;if(parent)parent.appendChild(e);return e;
   }
-  function overviewItems(descriptors, points, changed, history, aggregates) {
+  function frameTailCards(tails) {
+    return [
+      {key:'frame_p95_ms',label:'帧时间 P95',numericValue:tails.p95_ms,value:fmt(tails.p95_ms),unit:'ms'},
+      {key:'low1',label:'1% Low',numericValue:tails.low1,value:formatFps(tails.low1),unit:'FPS'},
+      {key:'low5',label:'5% Low',numericValue:tails.low5,value:formatFps(tails.low5),unit:'FPS'}
+    ];
+  }
+  function overviewItems(descriptors, points, changed, history, aggregates, platform, tails) {
     changed=changed||[];
-    if(history){
-      var items=summaryItems(descriptors,points,changed);
-      var order=['FPS','Jank','BigJank','Stutter'];
-      return items.sort(function(a,b){
-        function rank(item){var i=order.findIndex(function(k){return item.label.startsWith(k+' ·');});return i<0?10:i;}
-        return rank(a)-rank(b);
+    var jankKeys=platform==='harmonyos'?harmonyJankKeys(descriptors):[];
+    function includeMissingJank(items) {
+      jankKeys.forEach(function(key,i){
+        if(!items.some(item=>item.key===key))items.push({key:key,label:(i?'BigJank':'Jank')+(history?' · 合计':''),
+          value:'—',unit:'次',note:'无有效计数'});
       });
     }
+    if(history){
+      return window.PerfCharts.orderedReportItems(summaryItems(descriptors,points,changed)
+        .concat(frameTailCards(tails || window.PerfCharts.frameTails(points))));
+    }
     var result=[];
-    function add(key,label,note) {
+    function add(key,label,note,sessionFpsMean) {
       var m=descriptors[key];if(!m || changed.indexOf(key)>=0 || !m.unit || m.unit==='unknown')return;
       var view=metricView(key,m),mode=view && (view.summary.includes('sum')?'sum':view.summary.includes('weighted_mean')?'weighted_mean':null);
       var v=m.value, eventCount=null;
-      if(mode==='sum' || (mode==='weighted_mean' && m.unit==='ratio')){
+      if(sessionFpsMean){
+        var fpsAggregate=aggregates&&aggregates[key];
+        v=fpsAggregate && fpsAggregate.weight>0 && !fpsAggregate.missing_weights
+          ? fpsAggregate.weighted_sum/fpsAggregate.weight : null;
+      }else if(mode==='sum' || (mode==='weighted_mean' && m.unit==='ratio')){
         var a=aggregates&&aggregates[key];
         v=a&&a.count>0 ? mode==='sum'?a.sum:!a.missing_weights&&a.weight>0?a.weighted_sum/a.weight:null : null;
         note=aggregates?(mode==='sum'?'本次累计':'本次累计占比'):'会话累计不可用';
@@ -3174,22 +3425,24 @@
         var observed=observedPoints(points,key);v=observed.length?observed[observed.length-1].values[key]:null;
       }
       var pssLabel=key==='mem_pss_kb' && gamePssLabel(m,'',true);
-      result.push({key:key,label:pssLabel||(label?attributedLabel(label,m):metricName(key,m,descriptors)),value:fmt(finite(v)?v/factor(m,key):null),
+      result.push({key:key,label:pssLabel||(label?attributedLabel(label,m):metricName(key,m,descriptors)),value:fmt(finite(v)?v/factor(m,key):null,m.unit),
         unit:displayUnit(m,key),note:note||'当前观测',eventCount:eventCount});
     }
     ['fps.coreprofile_system_graphics','jank.coreprofile_system_graphics','jank.coreprofile_system_graphics_big','stutter.coreprofile_system_graphics'].forEach(function(k){add(k);});
     if(!descriptors['fps.coreprofile_system_graphics']){
       objectKeys(descriptors).slice(0,1).forEach(function(k){add(k);});
-      if(!objectKeys(descriptors).length)add('fps');
+      if(!objectKeys(descriptors).length){
+        add('fps');
+        if(gameLayerFps(descriptors.fps))add('fps','平均帧率（游戏图层）','本次会话 · 时长加权',true);
+      }
     }
-    ['jank.sp_frame_intervals','jank.sp_frame_intervals_big'].forEach(function(k){add(k);});
+    smartPerfJankKeys.concat(gameJankKeys).forEach(function(k){add(k);});
+    includeMissingJank(result);
     add(descriptors['cpu.process_percent_of_core']?'cpu.process_percent_of_core':'cpu_process_pct','进程 CPU');
-    add(descriptors['cpu.system_total_pct']?'cpu.system_total_pct':'cpu_total_pct','系统 CPU');
     add(descriptors['memory.phys_footprint_bytes']?'memory.phys_footprint_bytes':descriptors.mem_pss_kb?'mem_pss_kb':'memory.resident_bytes');
     add('network.process_rx_bytes','网络接收');
     add('gpu_load','GPU');
-    var thermal=['therm_shell_front_c','therm_shell_back_c','therm_soc_c'].find(function(k){return descriptors[k]&&finite(descriptors[k].value);});
-    if(thermal)add(thermal);
+    add(descriptors.therm_battery_c?'therm_battery_c':'temperature.battery_c','温度');
     ['net_down_delta','net_up_delta'].forEach(function(k){if(descriptors[k]&&descriptors[k].statistic==='native_rate')add(k);});
     if(!result.length)return summaryItems(descriptors,points,changed);
     return result;
@@ -3197,6 +3450,7 @@
   function dispose(root) {
     window.PerfCharts.clearChartRange();
     var old=owners.get(root);
+    if(old && old.closeHelp)old.closeHelp();
     if(old) { old.disposed=true;if(old.visibility)old.visibility.disconnect();if(old.cancelDrag)old.cancelDrag();old.cards.forEach(function(c){if(c.chart)c.chart.dispose();});echarts.disconnect(old.group); }
     owners.delete(root);
   }
@@ -3375,6 +3629,7 @@
   }
   function render(root, descriptors, points, origin, unit, changed, history, session, platform, labels, networkObservations, aggregates) {
     var groups=metricGroups;
+    var jankKeys=platform==='harmonyos'?harmonyJankKeys(descriptors):[];
     if(platform==='ios'){
       var view=iosChartData(descriptors,points,unit);descriptors=view.desc;points=view.points;
       groups=metricGroups.filter(function(g){return g[0]!=='进程驻留内存';}).map(function(g){
@@ -3389,43 +3644,19 @@
       return rank(a)-rank(b);
     });
     var objects=objectKeys(descriptors), active=keys.filter(function(k){return descriptors[k];}).concat(objects,registeredKeys(descriptors)).filter(function(k,i,a){return a.indexOf(k)===i;});
-    var signature=session+'|'+active.map(function(k){return k+':'+descriptors[k].unit+':'+descriptors[k].scope+':'+!!descriptors[k].attribution_varied+':'+JSON.stringify(metricView(k,descriptors[k]));}).join('|'), state=owners.get(root);
+    var signature=session+'|'+jankKeys.join(',')+'|'+active.map(function(k){return k+':'+descriptors[k].unit+':'+descriptors[k].scope+':'+!!descriptors[k].attribution_varied+':'+JSON.stringify(metricView(k,descriptors[k]));}).join('|'), state=owners.get(root);
     if(!state || state.signature!==signature){
       dispose(root);root.textContent='';state={signature:signature,cards:[],group:'platform-'+(++nextId),start:0,end:100,pinTime:null};owners.set(root,state);
-      var summary=node('div','summary',null,root);state.summary=summary;
+      var summaryClass=history && platform==='harmonyos'?'summary harmony-report-summary':
+        jankKeys.length?'summary harmony-frame-summary':'summary';
+      var summary=node('div',summaryClass,null,root);state.summary=summary;
       var timeline = history ? node('div','platform-history-timeline',null,root) : root;
       state.snapshot=node('div','pin-snapshot platform-pin-snapshot',null,timeline);state.snapshot.hidden=true;
       if(history)makeSlider(state,timeline);
       if(labels&&session)makeLabels(state,timeline,session,history);
       if(history)state.networkTrack=node('div','network-change-track',null,root);
-      var help=node('details','platform-chart-help',null,root);
-      var helpButton=node('summary','hint-btn','?',help);
-      helpButton.setAttribute('aria-label','图表操作与统计口径');
-      var helpCard=node('div','hint-card',null,help);
-      state.help=help;state.helpButton=helpButton;state.helpCard=helpCard;
-      helpCard.innerHTML='<b>悬停图表</b>：白色贯穿线与数据提示跨图同步<br>'+
-        '<b>点击图表</b>：锁定蓝色贯穿线，数值在顶部展示；点另一时刻移到新点，同点再点、双击或 Esc 解除<br>'+
-        '<b>图例（右上角）</b>：点击切换曲线显示或隐藏<br>'+
-        '<b>↕ 拖动卡片</b>：调整图表顺序，自动记住<br>'+
-        (history?'<b>顶部时间条</b>：拖两端缩放，拖中间平移，点击空白跳转；全图联动<br>':'')+
-        '<hr><b>统计口径</b><br>'+
-        (platform==='ios'?
-          '<b>系统图形事件 FPS</b>：CoreProfile 相邻图形事件间隔数除以设备间隔总时长；普通 App 与微信小游戏共用，不声明小游戏独占或实际呈现归属。<br>'+
-          '<b>应用 FPS</b>：目标进程图形对象在原生采样窗口内的帧计数除以窗口时长；不等同于逐帧显示间隔。旧整屏 CoreAnimation FPS 不参与常规展示与统计。<br>'+
-
-          '<b>系统图形事件 Jank / BigJank</b>：间隔同时超过前三间隔均值的 2 倍与 83.33ms 计 Jank；进一步超过 3 倍与 125ms 计 BigJank。均为严格大于，BigJank 已包含在 Jank 中。<br>'+
-          '<b>Stutter</b>：Jank 间隔时长占观测间隔总时长的比例；图表显示百分比，原始导出保留 0～1 比例。无有效间隔时显示缺测，不显示 0。<br>':
-          (descriptors.fps && descriptors.fps.source==='RenderService.wagame_buffer'
-            ? '<b>小游戏 FPS</b>：按可见游戏图层相邻两次读取间新增的帧记录计算。逐帧统计使用同一图层连续的呈现时间戳。<br>'
-            : '<b>FPS</b>：鸿蒙普通 App 使用 SmartPerf 的 fps 字段，具体渲染层归属未确认。<br>'))+
-        '<b>帧时间 P95 / 1% Low / 5% Low</b>：按本次有效逐帧间隔统计。P95 为最近秩；Low 为最慢相应比例间隔的平均耗时折算的 FPS。少于 100 个间隔显示缺数，少于 1000 个标低置信。<br>'+
-
-        '<b>CPU</b>：进程 CPU 以单核 100% 计；进程占整机为核数归一化占用，整机 CPU 为全设备占用。<br>'+
-        '<b>内存</b>：物理占用、驻留内存与 PSS 是不同指标，按各自名称区分，不混合统计。<br>'+
-        '<b>网络</b>：速率按图中单位显示，累计量不当作速率；进程与整机范围按指标区分。<br>'+
-        (platform==='harmonyos'?'<b>鸿蒙内存</b>：SmartPerf 原始 kB ÷ 1024 显示为 MB，堆内存分别展示，原始导出保留源值与单位。<br><b>鸿蒙 Jank / BigJank</b>：当前有效帧间隔 ≥100ms 计 Jank，≥300ms 同时计 BigJank；与 Android/iOS 算法不同。缺失或无效间隔不计为零。<br><b>鸿蒙网络 / GPU / 温度</b>：整机来源；网络原生 bytes/s ÷ 1024 显示为 KB/s，不重复差分；GPU 频率 Hz ÷ 1000000 显示为 MHz。系统内存读数达到1024 MB显示为GB。Cluster0 是官方 CPU 温度字段；持续为0°C时不能视为有效温度。GPU 温度与 GPU 负载分开展示。<br>':'')+
-        '<b>顶部读数</b>：实时 FPS、CPU、内存为当前观测；Jank/BigJank 为本次会话累计次数，Stutter 为本次有效观测的时长加权占比。新卡顿窗口到达时短暂高亮，累计值不归零。BigJank 已包含在 Jank 中；缺测不补零。刷新和重连保留累计，新会话重新计数。历史概览统计整份报告，缩放只改变曲线范围。<br>'+
-        '<b>曲线断开 / —</b>：对应时刻没有有效观测，不补零、不插值。';
+      var help=node('div','platform-chart-help',null,root);
+      state.closeHelp=window.PerfMetricHelp.mount(help,platform,history?'history':'live',descriptors);
       var plotRoot=node('div','platform-chart-stack',null,root);
       state.unavailable=node('details','platform-unavailable',null,root);
       state.unavailableTitle=node('summary',null,null,state.unavailable);
@@ -3443,6 +3674,24 @@
           state.cards.push({items:byUnit[u],unit:u,title:group[0],heading:heading,card:card,value:value,plot:plot,chart:null,diskNote:diskNote});
         });
       });
+      var adjacentJank=null;
+      if(jankKeys.length){
+        var fpsCard=state.cards.find(c=>c.items.some(item=>item.key==='fps'));
+        var jankCard=state.cards.find(c=>c.items.some(item=>jankKeys.includes(item.key)));
+        if(!jankCard){
+          // The old recording identified the FPS source but did not store counts or usable intervals.
+          var id='platform-'+(history?'history':'live')+'-'+jankKeys[0].replace(/\./g,'_');
+          jankCard=window.PerfCharts.createMetricCard(plotRoot,{
+            id:id,plotId:id+'-plot',cardClass:'chart-card platform-metric-card',title:'卡顿'});
+          jankCard.items=[];state.cards.push(jankCard);
+        }
+        jankCard.heading.textContent='卡顿（Jank / BigJank）';
+        jankCard.jankNote=node('p','platform-chart-note',null,jankCard.card);
+        if(fpsCard){
+          adjacentJank={predecessor:fpsCard.card,card:jankCard.card};
+          fpsCard.card.after(jankCard.card);
+        }
+      }
       if ((!history || state.labelHistory) && typeof IntersectionObserver === 'function') {
         var byCard = new Map(state.cards.map(function(c){return [c.card,c];}));
         state.visibility = new IntersectionObserver(function(entries){
@@ -3465,7 +3714,7 @@
         }, {rootMargin:'200px'});
         state.cards.forEach(function(c){if(history)c.inView=false;state.visibility.observe(c.card);});
       }
-      window.PerfCharts.initSortable(plotRoot,'platform-main');
+      window.PerfCharts.initSortable(plotRoot,'platform-main',adjacentJank);
     }
     state.points=points;state.descriptors=descriptors;state.origin=origin;state.unit=unit;state.changed=changed;
     state.scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;state.timeLabel=({ns:1,us:1,ms:1,s:1}[unit]?'秒':unit||'源时间差');
@@ -3475,7 +3724,7 @@
     });});
     var unavailable=[];
     active.forEach(function(k){
-      if(diskRate(k))return;
+      if(diskRate(k)||jankKeys.includes(k))return;
       var m=descriptors[k];
       var has=observedCounts[k];
       if(!has || !m.unit || m.unit==='unknown' || changed.indexOf(k)>=0)
@@ -3483,11 +3732,11 @@
           (m.availability?'；可用性 '+m.availability:'')+(typeof m.reason==='string'?'；'+m.reason.slice(0,512):''));
     });
     var tails=history?window.PerfCharts.frameTails(points):aggregates&&aggregates.frame_tails||window.PerfCharts.frameTails([]);
-    var items=overviewItems(descriptors,points,changed,history,aggregates);
-    items.splice(Math.min(items.length,1),0,
-      {label:'帧时间 P95',value:fmt(tails.p95_ms),unit:'ms'},
-      {label:'1% Low',value:fmt(tails.low1),unit:'FPS'},
-      {label:'5% Low',value:fmt(tails.low5),unit:'FPS'});
+    var items=overviewItems(descriptors,points,changed,history,aggregates,platform,tails);
+    if(!history){
+      var tailIndex=jankKeys.length?items.findLastIndex(item=>jankKeys.includes(item.key))+1:Math.min(items.length,1);
+      items.splice(tailIndex,0,...frameTailCards(tails));
+    }
     window.PerfCharts.renderSummaryCards(state.summary,items,session);
     state.summary.hidden=!items.length;
     state.summary.title=[history?'整份报告汇总；缩放只改变曲线范围':'当前观测与本次会话累计；新卡顿短暂高亮，缺测不补零',window.PerfCharts.frameTailHint(tails)].filter(Boolean).join(' · ');
@@ -3497,7 +3746,15 @@
     state.cards.forEach(function(c){
       var drawable=c.items.filter(function(item){var m=descriptors[item.key];return m.unit&&m.unit!=='unknown'&&changed.indexOf(item.key)<0&&observedCounts[item.key];});
       c.drawable=drawable;
-      c.card.hidden=!drawable.length&&!c.diskNote;
+      c.card.hidden=!drawable.length&&!c.diskNote&&!c.jankNote;
+      if(c.jankNote){
+        var missing=jankKeys.filter(key=>!drawable.some(item=>item.key===key));
+        c.jankNote.hidden=!missing.length;
+        var names=missing.map(key=>key.endsWith('_big')?'BigJank':'Jank').join(' / ');
+        c.jankNote.textContent=missing.length?names+' 暂无数据 · '+
+          (missing.some(key=>changed.includes(key))?'会话内指标口径发生变化':'当前范围没有可核验的帧间隔计数'):'';
+        c.plot.hidden=c.value.hidden=!drawable.length;
+      }
       if(c.diskNote){
         var missing=c.items.filter(function(item){return !drawable.includes(item);});
         var reasons=missing.map(function(item){return diskMissingReason(descriptors[item.key],changed.includes(item.key));});
@@ -3512,7 +3769,9 @@
       if(c.title==='FPS')c.heading.textContent=metricName('fps',descriptors.fps);
       if(!drawable.length){if(c.chart){c.chart.dispose();c.chart=null;}return;}
       function drawCard(){
-        c.value.textContent=drawable.slice(0,1).map(function(item){var m=descriptors[item.key];
+        var statsItems=c.jankNote?drawable:drawable.slice(0,1);
+        c.value.textContent=statsItems.map(function(item){var m=descriptors[item.key];
+          if(c.jankNote || (item.key==='fps' && gameLayerFps(m)))return rangeStats(item.key,m,descriptors,points);
           var view=metricView(item.key,m);
           if(view&&view.summary.some(function(s){return s==='sum'||s==='weighted_mean';})){
             var selected={};selected[item.key]=m;
@@ -3524,7 +3783,8 @@
           if(systemMemory(m)){var st=window.PerfCharts.valueStats(values);statsText='平均 '+memoryText(st.mean)+' · 最低 '+memoryText(st.min)+' · 最高 '+memoryText(st.max);}
           if(m.unit==='fps')statsText=statsText.split(' · P95')[0];
           return metricName(item.key,m,descriptors)+' '+statsText;}).join('  /  ');
-        c.value.title='统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
+        c.value.title=c.jankNote?'统计栏汇总当前曲线中的有效窗口。BigJank 已计入 Jank。':
+          '统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
         if(!c.chart){
           c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
           c.chart.getZr().on('click',function(e){if(!c.chart.containPixel({gridIndex:0},[e.offsetX,e.offsetY]))return;
@@ -3544,14 +3804,7 @@
           seconds:function(x) {return c.chart.convertFromPixel({xAxisIndex:0},x);},
           lines:function(a,b) {
             var selected=state.points.filter(function(p){var t=(p.time-state.origin)/state.scale;return t>=a && t<=b;});
-            return c.drawable.map(function(item){
-              var k=item.key,m=state.descriptors[k],view=metricView(k,m);
-              var rules=view?view.summary:[];
-              var mode=rules.includes('sum')?'sum':rules.includes('weighted_mean')?'weighted_mean':'mean';
-              return window.PerfCharts.rangeStatsLine(metricName(k,m,state.descriptors),
-                selected.map(function(p){var v=p.values[k];return finite(v)?v/factor(m,k):null;}),
-                m.unit==='count'&&k!=='process.thread_count'?'次':displayUnit(m,k),mode,mode==='weighted_mean'?selected.map(function(p){return (p.weights||{})[k];}):null, diskRate(k)?formatDiskRate:null);
-            });
+            return c.drawable.map(function(item){return rangeStats(item.key,state.descriptors[item.key],state.descriptors,selected);});
           }
         };
         window.PerfCharts.renderMetric(c.chart, {
@@ -3559,7 +3812,8 @@
           xAxis: {type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1},
           yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10,formatter:c.title==='系统内存'?memoryText:undefined}},
           series: drawable.flatMap(function(item){var m=descriptors[item.key];var line={
-            id:item.key,name:metricName(item.key,m,descriptors),valueFormatter:diskRate(item.key)?function(v){return formatDiskRate(v)+' '+c.unit;}:systemMemory(m)?memoryText:undefined,
+            id:item.key,name:metricName(item.key,m,descriptors),
+            valueFormatter:isFpsUnit(m.unit)?formatFps:diskRate(item.key)?function(v){return formatDiskRate(v)+' '+c.unit;}:systemMemory(m)?memoryText:undefined,
             showSymbol:observedCounts[item.key]===1,symbolSize:6,
             color:item.color,
             data:data(points,item.key,origin,unit).map(function(row){return [row[0],finite(row[1])?row[1]/factor(m,item.key):null];})
@@ -3738,7 +3992,8 @@
       if(r.numeric&&r.zero===r.numeric)flags.push('数值全部为0，需核实来源');
       if(!r.unit||r.unit==='unknown')flags.push('单位未确认');
       var tr=document.createElement('tr'), show=r.comparable&&r.unit&&r.unit!=='unknown';
-      [r.key,(r.unit||'未声明')+' / '+(r.scope||'未声明'),r.numeric+' / '+r.missing+' / '+r.zero,show?[r.mean,r.min,r.max].map(number).join(' / '):'—',flags.join('；')||'未收到额外质量标记'].forEach(function(t){var td=document.createElement('td');td.textContent=t;tr.appendChild(td);});table.appendChild(tr);
+      var format=window.PerfCharts.isFpsUnit(r.unit)?window.PerfCharts.formatFps:number;
+      [r.key,(r.unit||'未声明')+' / '+(r.scope||'未声明'),r.numeric+' / '+r.missing+' / '+r.zero,show?[r.mean,r.min,r.max].map(format).join(' / '):'—',flags.join('；')||'未收到额外质量标记'].forEach(function(t){var td=document.createElement('td');td.textContent=t;tr.appendChild(td);});table.appendChild(tr);
     });wrap.appendChild(table);details.appendChild(wrap);root.appendChild(details);
   }
   window.PerfPlatformSummary={statistics:statistics,render:render};

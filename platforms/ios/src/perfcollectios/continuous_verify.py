@@ -1,8 +1,12 @@
 """Streaming physical validation of a completed segmented capture; no device."""
+from collections import OrderedDict
+from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 from .continuous_codec import RECORD_BYTES
 from .continuous_contract import PROJECTION_REF_ENCODING,validate_request
 from .continuous_storage import SOURCES,DERIVED,delivery_point
@@ -32,24 +36,87 @@ def digest_file(path,length=None):
     return digest.hexdigest()
 
 
-def _directory(root,source,segment):
+def _directory_path(root,source,segment):
     if type(segment) is not int or not 0<=segment<=999999:raise ValueError('Segment ID bound')
-    path=root/'delivery'/f'{segment:06d}' if source=='delivery' else root/'segments'/source/f'{segment:06d}'
-    for component in (path,path.parent,path.parent.parent):
-        if component.is_symlink() or component.is_junction():raise ValueError('Evidence symlink/reparse directory')
+    return root/'delivery'/f'{segment:06d}' if source=='delivery' else root/'segments'/source/f'{segment:06d}'
+
+
+def _path_identity(path, *, directory=False):
+    info=path.lstat()
+    regular=stat.S_ISDIR if directory else stat.S_ISREG
+    if not regular(info.st_mode) or getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        kind='directory' if directory else 'file'
+        raise ValueError(f'Evidence {kind} link/reparse point or unexpected type')
+    return info.st_dev,info.st_ino
+
+
+def _directory(root,source,segment):
+    path=_directory_path(root,source,segment)
+    _directory_identity(path)
     return path
 
 
-def _reference_bytes(root,run_id,ref,allowed_files,lean):
+def _directory_identity(path):
+    return tuple(_path_identity(part,directory=True) for part in (path.parent.parent,path.parent,path))
+
+
+class _ReferenceReader:
+    """Keep only read handles for recently used leaves, scoped to one archive walk."""
+
+    def __init__(self,root,limit=32):
+        self.root=root
+        self.limit=limit
+        self.files=OrderedDict()
+
+    def close(self):
+        while self.files:
+            _,(_,_,_,stream)=self.files.popitem()
+            stream.close()
+
+    def read(self,source,segment,leaf,offset,length):
+        key=(source,segment,leaf)
+        cached=self.files.get(key)
+        if cached is None:
+            path=_directory_path(self.root,source,segment)/leaf
+            directories=_directory_identity(path.parent)
+            if any(other.parent==path.parent and before!=directories
+                   for other,before,_,_ in self.files.values()):
+                raise ValueError('Evidence directory changed during verification')
+            identity=_path_identity(path)
+            if len(self.files)==self.limit:
+                _,(_,_,_,older)=self.files.popitem(last=False)
+                older.close()
+            # Use the opened object for both identity and reads. An unbuffered
+            # handle ensures each SHA covers bytes read for that reference.
+            stream=path.open('rb',buffering=0)
+            try:
+                info=os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or (info.st_dev,info.st_ino)!=identity or
+                        _directory_identity(path.parent)!=directories or _path_identity(path)!=identity):
+                    raise ValueError('Evidence path changed while opening')
+            except BaseException:
+                stream.close()
+                raise
+            self.files[key]=(path,directories,identity,stream)
+        else:
+            path,directories,identity,stream=cached
+            if _directory_identity(path.parent)!=directories or _path_identity(path)!=identity:
+                raise ValueError('Evidence path changed during verification')
+            self.files.move_to_end(key)
+        stream.seek(offset)
+        return stream.read(length)
+
+
+def _reference_bytes(reader,run_id,ref,allowed_files,lean):
     if type(ref) is not dict:raise ValueError('Evidence reference type')
     if lean and set(ref)!={'run_id','source','segment_id','file','offset','length','sha256','source_seq'}:raise ValueError('Lean reference shape')
     if lean and (type(ref['source_seq']) is not int or ref['source_seq']<=0):raise ValueError('Lean reference sequence')
     if ref['run_id']!=run_id or ref['source'] not in SOURCES or ref['file'] not in allowed_files[ref['source']]:raise ValueError('Reference identity/leaf')
     offset,length=ref['offset'],ref['length']
     if type(offset) is not int or type(length) is not int or offset<0 or not 0<length<=RECORD_BYTES:raise ValueError('Reference range')
-    path=_directory(root,ref['source'],ref['segment_id'])/ref['file']
-    if path.is_symlink() or path.is_junction():raise ValueError('Evidence file link')
-    with path.open('rb') as stream:stream.seek(offset);raw=stream.read(length)
+    segment=ref['segment_id']
+    if type(segment) is not int or not 0<=segment<=999999:raise ValueError('Segment ID bound')
+    raw=reader.read(ref['source'],segment,ref['file'],offset,length)
     if len(raw)!=length or hashlib.sha256(raw).hexdigest()!=ref['sha256']:raise ValueError('Reference physical SHA mismatch')
     return raw
 
@@ -77,18 +144,24 @@ def iter_delivery_points(root):
     config=validate_request(json.loads((root/'session.json').read_bytes())['request'])['continuous']
     reference_delivery=config.get('delivery_encoding')==PROJECTION_REF_ENCODING
 
-    def read_reference(ref):
-        return _reference_bytes(root,config['run_id'],ref,LEAN_FILES,True)
+    with closing(_ReferenceReader(root)) as reader:
+        def read_reference(ref):
+            return _reference_bytes(reader,config['run_id'],ref,LEAN_FILES,True)
 
-    for entry in lines(root/'segments.jsonl'):
-        if entry['source']=='delivery' and entry['state']=='delivery_sealed':
-            directory=_directory(root,'delivery',entry['segment_id'])
-            for envelope in lines(directory/'points.jsonl'):
-                yield _expand_delivery(envelope,reference_delivery,read_reference)
+        for entry in lines(root/'segments.jsonl'):
+            if entry['source']=='delivery' and entry['state']=='delivery_sealed':
+                directory=_directory(root,'delivery',entry['segment_id'])
+                for envelope in lines(directory/'points.jsonl'):
+                    yield _expand_delivery(envelope,reference_delivery,read_reference)
 
 
 def verify_archive(root,*,expect_complete=True,after_parent_reap=False):
     root=Path(root).resolve(strict=True)
+    with closing(_ReferenceReader(root)) as reader:
+        return _verify_archive(root,reader,expect_complete=expect_complete,after_parent_reap=after_parent_reap)
+
+
+def _verify_archive(root,reader,*,expect_complete,after_parent_reap):
     manifest_path=root/'manifest.json'
     if manifest_path.stat().st_size>RECORD_BYTES:raise ValueError('Manifest byte limit')
     manifest=json.loads(manifest_path.read_bytes());run_id=manifest['run_id']
@@ -154,7 +227,7 @@ def verify_archive(root,*,expect_complete=True,after_parent_reap=False):
     def directory(source,segment):
         return _directory(root,source,segment)
     def reference(ref):
-        return _reference_bytes(root,run_id,ref,allowed_files,lean)
+        return _reference_bytes(reader,run_id,ref,allowed_files,lean)
     def frame_references(sample):
         window=sample.get('native_window')
         if type(window) is dict:

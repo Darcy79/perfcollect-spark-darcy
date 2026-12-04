@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from perfcollectharmony.adapter import HarmonyAdapter
+from perfcollectharmony.frame_jank import GAME_JANK_KEYS, JANK_KEYS, game_frame_jank_metrics
 from perfcollectharmony.hdc import CommandResult
 from perfcollectharmony.wechat_game_fps import WECHAT_PACKAGE, WechatGameFps, _fps_metric, _present_intervals, _window
 from test_app_recording import APP, LocalRecording, row
@@ -563,6 +564,7 @@ class WechatGameFpsTests(unittest.TestCase):
                 self.assertEqual('wechat_host_process_unattributed', sample['target']['process_scope'])
                 self.assertNotIn('fps', sample['metrics'])
                 self.assertNotIn('fps', sample['metric_timing'])
+                self.assertTrue(set(GAME_JANK_KEYS).isdisjoint(sample['metrics']))
                 self.assertEqual('metric_update', sample['observation_mode'])
                 self.assertNotIn('frame_intervals_ns', sample)
                 self.assertNotIn('fpsJitters', json.dumps(sample))
@@ -570,11 +572,13 @@ class WechatGameFpsTests(unittest.TestCase):
             self.assertIn('spool_archive', recording.terminal)
 
 
-    def _record_with_two_fps_windows(self, points, *, zero=False):
+    def _record_with_two_fps_windows(self, points, *, zero=False, jank=False):
         release = threading.Event()
         third = threading.Event()
         before = [(42, 100), (41, 84)]
         after = list(before) if zero else [(44, 132), (43, 116), (42, 100), (41, 84)]
+        if jank:
+            after = [(44, 400_000_100), (43, 100_000_100), *before]
         snapshots = iter((before, after))
 
         def observe(client, key, *, stop_event):
@@ -590,7 +594,8 @@ class WechatGameFpsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             recording, data = wechat_recording(directory, include_fps=True)
-            data += row(3).replace(APP.encode(), WECHAT_PACKAGE.encode())
+            data += b''.join(row(i).replace(APP.encode(), WECHAT_PACKAGE.encode())
+                             for i in range(3, max(4, points + 1)))
             called = []
 
             def on_sample():
@@ -635,7 +640,27 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertGreater(metric['aggregation']['weight'], 0)
         self.assertNotIn('frame_intervals_ns', current)
         self.assertNotIn('frame_interval_observation', current)
+        for key in GAME_JANK_KEYS:
+            self.assertIsNone(current['metrics'][key]['value'])
+            self.assertEqual('game_fps_zero_frames', current['metrics'][key]['reason_code'])
         self.assertEqual([], terminal['fps_gap_rechecks']['recent_gaps'])
+
+    def test_formal_sample_counts_game_jank_once_without_affecting_resources(self):
+        (first, baseline, current, tail), terminal = self._record_with_two_fps_windows(4, jank=True)
+        for sample in (first, baseline, current, tail):
+            metrics = sample['metrics']
+            self.assertEqual(12, metrics['cpu_process_pct']['value'])
+            self.assertEqual(500, metrics['mem_pss_kb']['value'])
+            self.assertTrue(set(JANK_KEYS).isdisjoint(metrics))
+        for sample in (first, tail):
+            self.assertTrue(set(GAME_JANK_KEYS).isdisjoint(sample['metrics']))
+        self.assertTrue(all(baseline['metrics'][key]['reason_code'] == 'game_fps_observation_missing'
+                            for key in GAME_JANK_KEYS))
+        self.assertEqual((2, 1), tuple(current['metrics'][key]['value'] for key in GAME_JANK_KEYS))
+        legacy = {**current, 'metrics': {key: metric for key, metric in current['metrics'].items()
+                                        if key not in GAME_JANK_KEYS}}
+        self.assertEqual({key: current['metrics'][key] for key in GAME_JANK_KEYS}, game_frame_jank_metrics(legacy))
+        self.assertEqual(2, terminal['fps_window_delivery']['delivered'])
 
     def test_last_pre_stop_window_is_archived_without_reusing_resource_sample(self):
         samples, terminal = self._record_with_two_fps_windows(2)
@@ -652,6 +677,9 @@ class WechatGameFpsTests(unittest.TestCase):
         frame = last['frame_observation']
         self.assertEqual([16, 16], frame['intervals'])
         self.assertEqual([(44, 132), (43, 116), (42, 100)], frame['present_records_newest_first'])
+        self.assertEqual({}, game_frame_jank_metrics(last))
+        self.assertFalse(any(sample['metrics'].get(key, {}).get('value') is not None
+                             for sample in samples for key in GAME_JANK_KEYS))
 
     def test_terminal_archive_marks_unproven_cutoff(self):
         worker = WechatGameFps(None, 'SYNTHETIC', threading.Event(), None)

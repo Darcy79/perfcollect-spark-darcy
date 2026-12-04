@@ -3,7 +3,7 @@
   'use strict';
   // Both the history index and server-hosted standalone reports own a lease.
   // A copied file:// report remains entirely offline.
-  if (window.location && window.location.protocol === 'http:' &&
+  if (!window.PerfHistorySession && window.location && window.location.protocol === 'http:' &&
       ['127.0.0.1', 'localhost', '::1'].indexOf(window.location.hostname) >= 0 && window.fetch) {
     window.PerfHistorySession = window.fetch('/api/history-session').then(function (reply) {
       return reply.ok ? reply.json() : null;
@@ -19,6 +19,8 @@
     }).catch(function () { return null; });
   }
   var OFFLINE = '需要在本工具看板中打开报告，才能定位目录或下载 ZIP。';
+  var pendingZips = new Map();
+  var preparingText = '正在准备 ZIP…';
 
   function reportNameFromLocation(loc) {
     if (!loc || loc.protocol !== 'http:' ||
@@ -28,6 +30,36 @@
     if (!name || !name.endsWith('.html') ||
         name.split(/[\\/]/).some(function (part) { return part === '..'; })) return null;
     return name;
+  }
+
+  function zipName(name) { return name.replace(/\.html$/, '.jsonl'); }
+
+  function zipButtonState(button, busy) {
+    button.disabled = busy;
+    button.setAttribute('aria-busy', String(busy));
+    button.textContent = busy ? preparingText : button.dataset.zipLabel;
+  }
+
+  function bindZip(button, name, notify) {
+    button.dataset.zipLabel = button.textContent;
+    button.dataset.reportZip = name ? zipName(name) : '';
+    zipButtonState(button, pendingZips.has(button.dataset.reportZip));
+    button.onclick = function () { run('zip', name, notify); };
+  }
+
+  function updateZipButtons(name, busy) {
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll('button[data-report-zip]').forEach(function (button) {
+      if (button.dataset.reportZip === name) zipButtonState(button, busy);
+    });
+  }
+
+  function nativeDownload(href) {
+    var link = document.createElement('a');
+    link.href = href;
+    link.download = '';
+    document.body.appendChild(link);
+    try { link.click(); } finally { link.remove(); }
   }
 
   function run(kind, name, notify, fetcher, startDownload) {
@@ -52,32 +84,41 @@
         });
     }
     if (kind !== 'zip') return Promise.resolve(false);
-    // 先做很小的服务可达性检查，再交给浏览器原生下载，避免把 ZIP 读进 JS 内存。
-    return fetcher('/favicon.ico', {cache: 'no-store'})
+    var key = zipName(name);
+    if (pendingZips.has(key)) return pendingZips.get(key);
+    var job = Promise.resolve()
+      .then(function () {
+        return fetcher('/api/prepare-zip?name=' + encodeURIComponent(key), {method:'POST', cache:'no-store'});
+      })
       .then(function (response) {
-        if (!response.ok) throw new Error('看板服务不可达');
-        var jsonlName = name.replace(/\.html$/, '.jsonl');
-        var href = '/api/zip?name=' + encodeURIComponent(jsonlName);
-        if (startDownload) startDownload(href);
-        else {
-          var link = document.createElement('a');
-          link.href = href;
-          link.download = '';
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-        }
-        return true;
+        return response.json().then(function (body) {
+          if (response.status === 404 && body && /^(history only|not found)$/.test(body.error))
+            throw new Error('请重启 PerfCollect 并重新打开历史看板以使用新版下载');
+          if (!response.ok || !body || !body.ok || typeof body.token !== 'string' || !body.token)
+            throw new Error((body && body.error) || '服务未返回可下载的 ZIP');
+          (startDownload || nativeDownload)('/api/zip?token=' + encodeURIComponent(body.token));
+          notify('ZIP 已交给浏览器下载。', 'ok');
+          return true;
+        });
       })
       .catch(function (error) {
         notify('下载 ZIP 失败：' + (error.message || '看板服务不可达'), 'err');
         return false;
+      })
+      .finally(function () {
+        pendingZips.delete(key);
+        updateZipButtons(key, false);
       });
+    pendingZips.set(key, job);
+    updateZipButtons(key, true);
+    notify(preparingText);
+    return job;
   }
 
   window.PerfReportActions = {
     offlineMessage: OFFLINE,
     reportNameFromLocation: reportNameFromLocation,
+    bindZip: bindZip,
     run: run
   };
 })();

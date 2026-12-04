@@ -232,6 +232,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
         '<span class="report-context-item"><em>' + escape(label) + '：</em>' +
         escape(str(value)) + '</span>' for label, value in context)
     cores = extract_cores(rows)      # 从 meta 行读核数（供 CPU 图"进程占整机%"）
+    target_switched = any(isinstance(row, dict) and row.get("event") == "target_switch" for row in rows)
     rows = data_rows(rows)           # 过滤 meta/target_switch 事件行
     # 数据健全性自检（2026-08-27）：扫描整份数据，异常注入报告顶部提示条
     health_issues = scan_rows(rows)
@@ -313,6 +314,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
   <div id="report-label-timeline" class="label-timeline report-label-compact" style="display:none"></div>
   <div class="summary" id="report-summary"></div>
   <div class="completeness" id="report-completeness" style="display:none"></div>
+  <div class="platform-chart-help" id="android-metric-help"></div>
   {health_banner}
   {csv_banner}
   <section class="chart-card"><div class="chart-head"><h2>FPS / Jank</h2><div id="stat-fps" class="stat-line"></div></div><div id="chart-fps" class="chart"></div></section>
@@ -325,7 +327,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
 <footer><span>自研 PerfCollect · 数据仅存本地，不传云端</span></footer>
 <script>{echarts}</script>
 <script>{appjs}</script>
-<script>{actionsjs}</script>
+<script data-report-actions="zip-token-v1">{actionsjs}</script>
 <script>
 (function () {{
   var charts = {{ fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null }};
@@ -337,10 +339,11 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
   charts.temp = window.PerfCharts.makeChart('chart-temp');
   var ROWS = {data};
   var CORES = {cores_json};
+  window.PerfMetricHelp.mount(document.getElementById('android-metric-help'),'android','offline');
   if (CORES) window.PerfCharts.setCores(CORES);
   window.PerfCharts.renderAll(charts, ROWS, {{ zoom: true }});
   window.PerfCharts.updateStats(charts, ROWS);
-  window.PerfCharts.renderSummary('report-summary', window.PerfCharts.computeStats(ROWS));
+  window.PerfCharts.renderSummary('report-summary', window.PerfCharts.computeStats(ROWS, {script_safe_json(target_switched)}));
   var COMP = window.PerfCharts.computeCompleteness(ROWS);
   window.PerfCharts.renderCompleteness('report-completeness', COMP);
   window.PerfCharts.markCompleteness(charts, ROWS, COMP, 'fps');
@@ -363,9 +366,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
   document.getElementById('open-report-folder').addEventListener('click', function () {{
     window.PerfReportActions.run('folder', name, notify);
   }});
-  document.getElementById('download-report-zip').addEventListener('click', function () {{
-    window.PerfReportActions.run('zip', name, notify);
-  }});
+  window.PerfReportActions.bindZip(document.getElementById('download-report-zip'), name, notify);
 }})();
 </script>
 <script>{motionjs}</script>

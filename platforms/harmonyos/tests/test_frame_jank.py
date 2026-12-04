@@ -1,15 +1,113 @@
 """Boundary and malformed-input regressions for Harmony frame counts."""
+from copy import deepcopy
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from perfcollectharmony.frame_jank import JANK_KEYS, frame_interval_fields, frame_jank_metrics
+from perfcollectharmony.frame_jank import (
+    GAME_JANK_KEYS, JANK_KEYS, frame_interval_fields, frame_jank_metrics, game_frame_jank_metrics,
+)
 from perfcollectharmony.metrics import map_round
 
 
 class FrameJankTests(unittest.TestCase):
+    @staticmethod
+    def game_sample(*intervals):
+        return {
+            'metrics': {'fps': {'value': 60, 'scope': 'game_render_layer', 'source': 'RenderService.wagame_buffer'}},
+            'frame_intervals_ns': list(intervals),
+            'frame_interval_observation': {
+                'scope': 'game_render_layer', 'source': 'RenderService.wagame_buffer.presentTime',
+                'source_timestamp': {'value': 3_000_000_000, 'unit': 'ns', 'clock_domain': 'RenderService_present'},
+                'window_end_host_monotonic_ns': 5_000_000_000, 'window_duration_ns': 1_000_000_000,
+            },
+        }
+
+    def test_game_counts_inclusive_thresholds_and_healthy_zero(self):
+        for intervals, counts in (
+                ((99_999_999,), (0, 0)),
+                ((100_000_000, 299_999_999, 300_000_000, 300_000_001), (4, 2))):
+            sample = self.game_sample(*intervals)
+            before = deepcopy(sample)
+            derived = game_frame_jank_metrics(sample)
+            self.assertEqual(before, sample)
+            self.assertEqual(counts, tuple(derived[key]['value'] for key in GAME_JANK_KEYS))
+            for key, label in zip(GAME_JANK_KEYS, ('Jank', 'BigJank')):
+                metric = derived[key]
+                self.assertEqual(('count', 'game_render_layer', 'perfcollect.harmony.game_frame_intervals'),
+                                 (metric['unit'], metric['scope'], metric['source']))
+                self.assertEqual(('game-jank-100-300ms-v1',) * 2,
+                                 (metric['source_version'], metric['algorithm_version']))
+                self.assertEqual((label, '卡顿', ['sum']),
+                                 tuple(metric['view'][field] for field in ('label', 'group', 'summary')))
+
+    def test_game_missing_reasons_cover_fps_interval_identity_and_clock(self):
+        for changes, reason in (
+                ({'value': 0}, 'game_fps_zero_frames'),
+                ({'value': None, 'reason_code': 'no_game_surface'}, 'game_fps_observation_missing'),
+                ({'value': True}, 'game_fps_value_invalid'),
+                ({'scope': 'process'}, 'game_frame_identity_unverified')):
+            sample = self.game_sample(100_000_000)
+            sample['metrics']['fps'].update(changes)
+            self.assert_game_missing(sample, reason)
+        for intervals, reason in (
+                (None, 'game_frame_intervals_missing'), ([], 'game_frame_intervals_empty'),
+                ([100_000_000, 0], 'game_frame_intervals_invalid'),
+                ([100_000_000, -1], 'game_frame_intervals_invalid'),
+                ([100_000_000, True], 'game_frame_intervals_invalid'),
+                ([100_000_000, 1.5], 'game_frame_intervals_invalid')):
+            sample = self.game_sample(100_000_000)
+            sample['frame_intervals_ns'] = intervals
+            self.assert_game_missing(sample, reason)
+        for changes, reason in (
+                ({'source': 'SP_daemon.fpsJitters'}, 'game_frame_identity_unverified'),
+                ({'scope': 'process'}, 'game_frame_identity_unverified'),
+                ({'source_timestamp': None}, 'game_frame_device_timestamp_missing'),
+                ({'source_timestamp': {'value': 100, 'unit': 'ns', 'clock_domain': 'host_monotonic'}},
+                 'game_frame_device_timestamp_invalid'),
+                ({'source_timestamp': {'value': 100, 'unit': 'ms', 'clock_domain': 'RenderService_present'}},
+                 'game_frame_device_timestamp_invalid'),
+                ({'window_duration_ns': None}, 'game_frame_window_missing'),
+                ({'window_duration_ns': 0}, 'game_frame_window_invalid')):
+            sample = self.game_sample(100_000_000)
+            sample['frame_interval_observation'].update(changes)
+            self.assert_game_missing(sample, reason)
+        sample = self.game_sample(100_000_000)
+        del sample['frame_interval_observation']
+        self.assert_game_missing(sample, 'game_frame_observation_missing')
+        sample = self.game_sample(100_000_000)
+        sample['metrics']['fps']['native_window'] = {'duration_ns': 100, 'end_host_monotonic_ns': 5_000_000_000}
+        self.assert_game_missing(sample, 'game_frame_window_invalid')
+
+    def assert_game_missing(self, sample, reason):
+        derived = game_frame_jank_metrics(sample)
+        self.assertEqual([(None, reason)] * 2,
+                         [(derived[key]['value'], derived[key]['reason_code']) for key in GAME_JANK_KEYS])
+
+    def test_game_projection_preserves_existing_metrics_and_ignores_non_game_rows(self):
+        sample = self.game_sample(100_000_000, 300_000_000)
+        sample['metrics'][GAME_JANK_KEYS[0]] = {'value': 17}
+        self.assertEqual([GAME_JANK_KEYS[1]], list(game_frame_jank_metrics(sample)))
+        self.assertEqual(17, sample['metrics'][GAME_JANK_KEYS[0]]['value'])
+        sample['metrics'].update(game_frame_jank_metrics(sample))
+        self.assertEqual({}, game_frame_jank_metrics(sample))
+        sample['metrics'] = {'fps': {'source': 'SP_daemon.fps', 'value': 60}}
+        self.assertEqual({}, game_frame_jank_metrics(sample))
+        del sample['metrics']['fps']
+        self.assertEqual({}, game_frame_jank_metrics(sample))
+        self.assertEqual({}, game_frame_jank_metrics({'frame_observation': {'intervals': [300_000_000]}}))
+
+    def test_legacy_waiting_placeholder_is_not_an_observed_fps_window(self):
+        sample = self.game_sample()
+        sample['metrics']['fps'].update(value=None, reason_code='waiting_for_window')
+        del sample['frame_intervals_ns']
+        del sample['frame_interval_observation']
+        self.assertEqual({}, game_frame_jank_metrics(sample))
+        sample['metrics']['fps']['reason_code'] = 'timing_query_failed'
+        self.assert_game_missing(sample, 'game_fps_observation_missing')
+
     def test_inclusive_boundary_counts(self):
         for value, expected in ((99_999_999, (0, 0)), (100_000_000, (1, 0)),
                                 (149_999_999, (1, 0)), (150_000_000, (1, 0)),

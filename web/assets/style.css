@@ -127,18 +127,32 @@ main { flex: 1; padding: 16px 20px; display: flex; flex-direction: column; gap: 
   color: #4fc3f7; cursor: pointer; user-select: none; font-weight: 600;
   border: 1px solid #263545; border-radius: 50%; width: 16px; height: 16px;
   display: inline-flex; align-items: center; justify-content: center;
-  flex: 0 0 auto; line-height: 1; transition: border-color .15s;
+  flex: 0 0 auto; line-height: 1; padding:0; background:#192633;
+  font-family:inherit; font-size:11px; transition: border-color .15s;
 }
+.metric-help-anchor { position:relative; display:inline-flex; }
+.hint-btn:focus-visible,.hint-card:focus-visible { outline:2px solid #68c9ef; outline-offset:2px; }
 .hint-btn:hover { border-color: #4fc3f7; }
 .hint-card {
-  position: absolute; right: 12px; top: 24px; z-index: 20;
+  position:absolute; right:0; top:calc(100% + 4px); z-index:20;
   background: #1a2530; border: 1px solid #263545; border-radius: 8px;
-  padding: 10px 14px; font-size: 12px; color: #b0bec5; line-height: 1.8;
+  box-sizing:border-box; padding:10px 14px; font-size:12px; color:#b0bec5; line-height:1.7;
   text-align: left; box-shadow: 0 4px 16px rgba(0,0,0,.5);
-  /* v58（口径说明）：nowrap 会让长口径行撑破窄屏，改 normal + 上限宽，长行自然折行 */
-  white-space: normal; max-width: min(420px, 80vw); display: none;
+  white-space:normal; width:min(420px,82vw); max-height:min(68vh,var(--help-space,68vh));
+  overflow:auto; overscroll-behavior:contain; visibility:hidden; opacity:0;
+  transform:translateY(-3px); pointer-events:none;
+  transition:opacity .15s ease,transform .15s ease,visibility 0s linear .15s;
 }
-.hint-card.show { display: block; }
+.hint-card.hint-above { top:auto; bottom:calc(100% + 4px); transform:translateY(3px); }
+.hint-btn[aria-expanded="true"] + .hint-card {
+  visibility:visible; opacity:1; transform:none; pointer-events:auto; transition-delay:0s;
+}
+.hint-card p, #platform-live .hint-card p { margin:0 0 7px; }
+.hint-card p:last-child, #platform-live .hint-card p:last-child { margin-bottom:0; }
+@media(prefers-reduced-motion:reduce) {
+  .hint-btn,.hint-card { transition:none; }
+  .hint-card,.hint-card.hint-above { transform:none; }
+}
 .hint-card b { color: #4fc3f7; font-weight: 600; }
 /* 自定义时间拖动条（PerfCollect 风格 v28）：体积小、按下即拖 */
 .pd-slider { position: relative; height: 14px; margin-top: 5px; background: #101a26; border: 1px solid #263545; border-radius: 4px; user-select: none; touch-action: none; cursor: default; }
@@ -192,6 +206,7 @@ main { flex: 1; padding: 16px 20px; display: flex; flex-direction: column; gap: 
   display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px; margin-bottom: 16px;
 }
+.summary[hidden] { display:none; }
 /* v69：数据完整度卡片（缺数率 / 缺数原因 / 缺数区间）——只在有缺数时显示。
    ⚠️ 类名统一用 cmpl- 前缀：`.cmp-*` 已被下方「双报告对比面板」占用
    （.cmp-head/.cmp-title/.cmp-row 等），曾因重名导致本卡片被套上对比面板的
@@ -294,8 +309,6 @@ footer a { color: #4fc3f7; text-decoration: none; }
 }
 .run-list h3 { font-size: 14px; color: #4fc3f7; margin-bottom: 8px; }
 
-/* 记录筛选栏 */
-.filter-bar { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
 .filter-input {
   background: #1a2530; border: 1px solid #263545; border-radius: 6px;
   color: #cfd8dc; font-size: 12px; padding: 6px 8px; outline: none;
@@ -303,10 +316,6 @@ footer a { color: #4fc3f7; text-decoration: none; }
 }
 .filter-input::placeholder { color: #546e7a; }
 .filter-input:focus { border-color: #4fc3f7; }
-/* 日期选择器：深色配色 + 系统深色控件（日历图标可见） */
-.filter-date { color-scheme: dark; cursor: pointer; width: 100%; }
-.filter-dates { display: flex; align-items: center; gap: 6px; }
-.filter-sep { font-size: 12px; color: #78909c; flex: 0 0 auto; }
 .run-item {
   padding: 8px 10px; border-radius: 6px; cursor: pointer;
   border: 1px solid transparent; margin-bottom: 6px;
@@ -328,6 +337,33 @@ footer a { color: #4fc3f7; text-decoration: none; }
   opacity: 0.55; flex: 0 0 auto; user-select: none;
 }
 .rename-btn:hover { opacity: 1; }
+@property --favorite-flight {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+.report-favorite {
+  --favorite-fill: 0;
+  display: inline-grid; place-items: center; flex: 0 0 24px;
+  width: 24px; height: 24px; margin-left: 3px; padding: 0;
+  border: 0; border-radius: 4px; background: transparent;
+  color: #91a3af; cursor: pointer;
+  transition: color .14s;
+}
+.report-favorite[aria-pressed="true"] { --favorite-fill: 1; color: #ffd355; }
+.report-favorite:hover { color: #ffd355; }
+.report-favorite:focus-visible { outline: 2px solid #63cbfa; outline-offset: 1px; }
+.favorite-glyph { width: 16px; height: 16px; overflow: visible; pointer-events: none; }
+.favorite-glyph path { fill: #ffd355; fill-opacity: var(--favorite-fill); stroke: currentColor; stroke-linejoin: round; stroke-width: 1.8; }
+.favorite-particle {
+  fill: #ffd355;
+  opacity: min(calc(var(--favorite-flight) * 3), calc((1 - var(--favorite-flight)) * 3));
+  transform: translateY(calc(-6px - var(--favorite-flight) * 13px));
+}
+@media (prefers-reduced-motion: reduce) {
+  .report-favorite { transition: none; }
+  .favorite-particle { display: none; }
+}
 .run-remark {
   font-size: 11px; color: #80cbc4; margin-top: 3px;
   word-break: break-all; background: rgba(79,195,247,0.08);
@@ -821,11 +857,7 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 @media (max-width: 600px) { #capture-result { align-items: flex-start; flex-direction: column; } }
 @media (prefers-reduced-motion: reduce) { .workspace-spinner { animation: none; } }
 
-.filter-bar > .perf-select { width:100%; }
-.filter-bar .perf-select-menu { width:100%; min-width:0; }
-
-/* Keep filters outside the report-record scrolling/clipping area. */
-.run-list > h3, .run-list > .filter-bar, .run-list > .new-runs-pill { flex-shrink:0; }
+.history-list-heading, .run-list > .filter-bar, .run-list > .new-runs-pill { flex-shrink:0; }
 .run-list > #runs { min-height:0; overflow-y:auto; flex:0 1 auto; }
 
 /* Shared platform views use the existing Android dashboard components. */
@@ -870,8 +902,6 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 
 .platform-chart-help { position:relative; text-align:right; margin:8px 0; }
 #status-bar > span[hidden] { display:none !important; }
-.platform-chart-help summary { display:inline-flex; list-style:none; }
-.platform-chart-help[open] .hint-card { display:block; text-align:left; }
 @keyframes platform-panel-in { from {opacity:0;transform:translateY(5px)} to {opacity:1;transform:none} }
 @media (prefers-reduced-motion:no-preference) {
   .run-reveal { animation:platform-panel-in .24s ease-out backwards; }
@@ -879,8 +909,6 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
   #platform-live .platform-metric-grid .summary { animation:report-panel-in .46s .04s ease-out both; }
 }
 
-.platform-chart-help .hint-card { width:min(420px,80vw); max-height:70vh; overflow-y:auto; }
-.platform-chart-help .hint-card hr { border:0; border-top:1px solid #263545; margin:6px 0; }
 
 
 /* Compact network state, sharing the report/device palette. */
@@ -985,9 +1013,6 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .workbench-ui .run-item.active{background:#213b4c;border-color:#416780}
 .workbench-ui .run-meta,.workbench-ui .filter-input::placeholder{color:#99acbc}
 .workbench-ui .filter-input{background:#101c26;border-color:#3f5668}
-.workbench-ui .filter-dates{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
-.workbench-ui .filter-date{min-width:0;box-sizing:border-box}
-.workbench-ui .filter-sep{font-size:11px;color:#99acbc}
 .workbench-ui.history-ui .summary{grid-template-columns:repeat(auto-fit,minmax(min(100%,132px),1fr));row-gap:12px}
 .workbench-ui.history-ui .summary .item{padding-inline:8px}
 .workbench-ui.history-ui .summary .item .v{font-size:21px}
@@ -1008,6 +1033,101 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .workbench-ui:is([data-workspace-phase="running"], [data-workspace-phase="saving"], [data-workspace-phase="completed"]) #st-network-field:not([hidden]) { display:inline-flex; align-items:center; }
 .history-ui header { display:flex; align-items:center; padding:10px 20px; min-height:48px; }
 .history-ui header #status-bar { width:auto; margin:0; }
+.history-ui .history-list-heading { display:flex; align-items:baseline; justify-content:space-between; margin-bottom:11px; }
+.history-ui .history-list-heading h3 { margin:0; font-size:14px; line-height:1.5; }
+#filter-result-count { font-size:11px; font-variant-numeric:tabular-nums; color:#98aab8; }
+.history-ui .filter-bar { position:relative; padding-bottom:10px; margin-bottom:10px; border-bottom:1px solid #293947; }
+.history-ui .filter-search-row { display:flex; align-items:center; gap:5px; margin-bottom:6px; }
+.history-ui .filter-system { --system-width:77px; min-width:0; flex:0 0 var(--system-width); transition:flex-basis .18s ease; }
+.history-ui .filter-system:focus-within { flex-basis:calc(var(--system-width) + 8px); }
+.filter-system .perf-select, #filter-platform { width:100%; }
+.filter-system .perf-select-trigger, #filter-platform, #filter-keyword {
+  height:30px; border:1px solid #304353; border-radius:5px; color:#d4e1ea;
+  font-family:inherit; font-size:12px; line-height:1.5;
+}
+.filter-system .perf-select-trigger, #filter-platform { background:#182530; padding:0 18px 0 7px; }
+.filter-system .perf-select-trigger::after { right:8px; width:5px; height:5px; }
+.filter-system .perf-select-menu { width:max(100%,112px); }
+.filter-system .perf-select-option { padding:6px 8px; font-size:12px; white-space:nowrap; }
+#filter-keyword { flex:1 1 0; width:0; min-width:0; background:#131e28; padding:0 7px; }
+#filter-keyword::placeholder { color:#91a3b2; }
+.history-ui .filter-range {
+  display:flex; align-items:center; gap:4px; height:30px; padding:0 3px; margin-bottom:6px;
+  border:1px solid #304353; border-radius:5px; background:#17232e;
+}
+.history-ui .filter-range.editing { border-color:#56849a; }
+.history-ui .filter-range-to { font-size:11px; color:#8d9dab; }
+.history-ui :where(.filter-range, #filter-calendar) button, #favorite-filter {
+  appearance:none; cursor:pointer; font:inherit; color:#d4e1ea; background:transparent; border:0; border-radius:5px;
+}
+.history-ui .filter-range button { min-width:0; height:25px; flex:1; padding:0 2px; white-space:nowrap; font-size:12px; font-variant-numeric:tabular-nums; }
+.history-ui .filter-range button:hover { background:#233644; }
+.history-ui #filter-calendar-toggle { display:grid; place-items:center; flex:0 0 22px; color:#aac0ce; }
+#filter-calendar-toggle svg, #filter-calendar .arrow svg {
+  width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round;
+}
+#favorite-filter {
+  display:flex; align-items:center; min-height:28px; gap:6px; padding:0 8px 0 3px;
+  border:1px solid transparent; color:#a5b4c0; font-size:12px;
+}
+#favorite-filter:hover { color:#fff; }
+#favorite-filter[aria-pressed="true"] { background:#332d1d; border-color:#615437; color:#f6d66e; }
+#favorite-filter .report-favorite { flex:0 0 18px; width:18px; height:20px; margin:0; }
+#favorite-filter[aria-pressed="true"] .report-favorite { --favorite-fill:1; color:#ffd355; }
+.history-ui .filter-bar :is(button,input,select):focus-visible { outline:2px solid #7cd7fa; outline-offset:2px; }
+.history-ui #runs .empty { color:#98aab8; padding:7px 3px; }
+.history-ui .clear-run-filters { display:block; padding:4px 0; border:0; border-radius:3px; background:transparent; color:#7cd7fa; cursor:pointer; font:inherit; }
+.history-ui .clear-run-filters:focus-visible { outline:2px solid #7cd7fa; outline-offset:1px; }
+.history-ui .run-list:has(.perf-select.is-open, .filter-range.editing) { z-index:151; }
+#filter-calendar {
+  position:fixed; z-index:152; width:min(464px,calc(100vw - 32px)); max-height:calc(100vh - 16px);
+  overflow:auto; overscroll-behavior:contain; scroll-padding-bottom:48px; padding:12px; border:1px solid #405666; border-radius:8px;
+  background:#1b2934; color:#d4e1ea; box-shadow:0 9px 26px #0006; font-size:13px; line-height:1.5;
+  opacity:0; transform:translateY(-4px); visibility:hidden; pointer-events:none;
+  transition:opacity .14s ease, transform .14s ease, visibility 0s linear .14s;
+}
+#filter-calendar[hidden] { display:none; }
+#filter-calendar.open { opacity:1; transform:none; visibility:visible; pointer-events:auto; transition-delay:0s; }
+.filter-calendar-months { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.filter-calendar-month + .filter-calendar-month { padding-left:15px; border-left:1px solid #354753; }
+#filter-calendar .caption { margin-bottom:4px; color:#a8bac7; font-size:11px; }
+#filter-calendar .month-nav { display:flex; align-items:center; justify-content:space-between; margin-bottom:5px; }
+#filter-calendar .month-nav b { font-size:13px; font-variant-numeric:tabular-nums; }
+#filter-calendar .arrow { display:grid; place-items:center; width:24px; height:24px; color:#a8bdca; }
+#filter-calendar .arrow svg { width:13px; height:13px; }
+#filter-calendar :is(.arrow,.day):hover { background:#344856; }
+#filter-calendar :is(.week,.days) { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:2px; }
+#filter-calendar .week { color:#90a6b7; font-size:10px; line-height:23px; text-align:center; }
+#filter-calendar .day { position:relative; min-width:0; padding:0; border-radius:4px; text-align:center; font:12px/25px "Segoe UI",sans-serif; }
+#filter-calendar .day.selected { background:#65caed; color:#0c2029; font-weight:700; }
+#filter-calendar .day.today::after { content:""; position:absolute; bottom:2px; left:50%; width:3px; height:3px; border-radius:50%; background:currentColor; }
+.filter-calendar-actions {
+  position:sticky; bottom:0; display:flex; align-items:center; justify-content:flex-end; gap:7px;
+  padding-top:9px; margin-top:10px; border-top:1px solid #354753; background:#1b2934;
+}
+#filter-calendar .filter-calendar-actions button { padding:4px 10px; border:1px solid #304353; font-size:12px; }
+#filter-calendar #filter-date-clear { margin-right:auto; border-color:transparent; color:#abc0ce; }
+#filter-calendar #filter-date-apply { background:#23485b; border-color:#416a80; color:#bfeeff; }
+#filter-calendar button:disabled { cursor:default; opacity:.48; }
+#filter-date-error { margin-top:7px; color:#ffc986; font-size:12px; }
+#filter-date-error:empty { display:none; }
+@media (max-width:900px) and (max-height:550px) {
+  .history-ui .run-list { max-height:max(224px,40vh); }
+}
+@media (max-width:640px) {
+  .history-ui :is(.history-list-heading,.filter-bar) { width:min(220px,100%); }
+  #filter-calendar { width:min(460px,calc(100vw - 28px)); }
+}
+@media (max-width:390px) {
+  #filter-calendar { padding:7px; }
+  .filter-calendar-months { gap:6px; }
+  .filter-calendar-month + .filter-calendar-month { padding-left:6px; }
+  #filter-calendar :is(.week,.days) { gap:0; }
+  #filter-calendar .day { line-height:24px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .history-ui .filter-system, #filter-calendar { transition:none; }
+}
 @media (min-width:901px) {
   body.history-ui { height:100vh; min-height:0; overflow:hidden; }
   .history-ui header { flex:none; }
@@ -1074,3 +1194,34 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 @keyframes delete-backdrop-out {from {opacity:var(--backdrop-opacity,1)} to {opacity:0}}
 @keyframes delete-confirm-in {from {opacity:0;transform:translateY(6px)} to {opacity:1;transform:translateY(0)}}
 @keyframes delete-backdrop-in {from {opacity:0} to {opacity:1}}
+
+/* History and offline exports share this row. Each value and its unit stay together;
+   labels can wrap, and cards move to another line when their values no longer fit. */
+.summary.harmony-report-summary:not([hidden]) {
+  display:flex;
+  flex-wrap:wrap;
+}
+.summary.harmony-report-summary > .item {
+  display:grid;
+  grid-template-rows:1fr auto auto;
+  align-items:start;
+  flex:1 1 76px;
+  min-inline-size:min-content;
+}
+.summary.harmony-report-summary .k { white-space:normal; }
+.summary.harmony-report-summary .v { white-space:nowrap; }
+
+/* Put the two Harmony frame counts directly below FPS in the live overview.
+   The workbench uses three shared grid tracks per item (label, value and note). */
+.harmony-frame-summary { --count-row:2; --item-rows:1; }
+.workbench-ui .harmony-frame-summary { --count-row:4; --item-rows:3; }
+.summary.harmony-frame-summary > .item:is([data-metric^="jank.game_frame_"],[data-metric^="jank.sp_frame_"]) {
+  grid-column:1;
+  grid-row:var(--count-row) / span var(--item-rows);
+}
+.summary.harmony-frame-summary > .item:is([data-metric="jank.game_frame_intervals_big"],[data-metric="jank.sp_frame_intervals_big"]) {
+  grid-column:2;
+}
+@media(max-width:440px) {
+  .summary.harmony-frame-summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}

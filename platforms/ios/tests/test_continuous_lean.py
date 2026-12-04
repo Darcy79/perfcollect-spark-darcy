@@ -1,7 +1,9 @@
 """Schema 2 retention, direct derivation and SDK-free permanent verification."""
 import copy
+from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -12,11 +14,91 @@ import unittest
 from unittest.mock import patch
 from perfcollectios.continuous_contract import DEFAULT_RAW_RETENTION_BYTES,PROJECTION_REF_ENCODING,validate_request
 from perfcollectios.continuous_lean import LeanArchive,RawWindow
-from perfcollectios.continuous_verify import iter_delivery_points,verify_archive
+from perfcollectios import continuous_verify
+from perfcollectios.continuous_verify import LEAN_FILES,_ReferenceReader,_reference_bytes,iter_delivery_points,verify_archive
 from perfcollectios.continuous_storage import SourceArchive
 from perfcollectios.continuous_projection import Frames
 import test_continuous_sdk as sdk
 from test_continuous_storage import request
+
+
+class ReferenceReaderTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.leaf=self.root/'segments'/'sysmon'/'000000'/'projections.jsonl'
+        self.leaf.parent.mkdir(parents=True)
+        self.leaf.write_bytes(b'one\ntwo\n')
+        self.ref={'run_id':'sample','source':'sysmon','segment_id':0,'file':self.leaf.name,
+                  'source_seq':1,'offset':0,'length':4,'sha256':hashlib.sha256(b'one\n').hexdigest()}
+
+    def read(self,reader,**overrides):
+        return _reference_bytes(reader,'sample',self.ref|overrides,LEAN_FILES,True)
+
+    def test_reuses_handle_but_validates_each_reference_and_releases_on_error(self):
+        with self.assertRaisesRegex(ValueError,'physical SHA'), closing(_ReferenceReader(self.root)) as reader:
+            self.assertEqual(self.read(reader),b'one\n')
+            with patch.object(Path,'open',side_effect=AssertionError('Cached range reopened')):
+                self.assertEqual(self.read(reader,offset=4,source_seq=2,
+                                           sha256=hashlib.sha256(b'two\n').hexdigest()),b'two\n')
+                for fields in ({'file':'../projections.jsonl'},{'offset':-1},{'source_seq':False},
+                               {'segment_id':False},{'run_id':'different'}):
+                    with self.subTest(fields=fields), self.assertRaises(ValueError):
+                        self.read(reader,**fields)
+            _,_,_,handle=next(iter(reader.files.values()))
+            with self.leaf.open('r+b',buffering=0) as stream:
+                stream.seek(4)
+                stream.write(b'bad\n')
+            self.read(reader,offset=4,source_seq=2,sha256=hashlib.sha256(b'two\n').hexdigest())
+        self.assertTrue(handle.closed)
+
+    def test_eviction_closes_handle_and_reopen_rechecks_directory_and_leaf(self):
+        sibling=self.leaf.parent/'observations.jsonl'
+        sibling.write_bytes(b'one\n')
+        with closing(_ReferenceReader(self.root,limit=1)) as reader:
+            self.read(reader)
+            _,_,_,first=next(iter(reader.files.values()))
+            self.read(reader,file=sibling.name)
+            self.assertTrue(first.closed)
+            self.assertEqual(len(reader.files),1)
+            self.leaf.unlink()
+            self.leaf.mkdir()
+            with self.assertRaisesRegex(ValueError,'Evidence file link'):
+                self.read(reader)
+
+    def test_cached_handle_does_not_hide_ancestor_or_leaf_replacement(self):
+        original_identity=continuous_verify._path_identity
+        (self.leaf.parent/'observations.jsonl').write_bytes(b'one\n')
+        for changed in (self.leaf.parent.parent,self.leaf):
+            with self.subTest(changed=changed), closing(_ReferenceReader(self.root)) as reader:
+                self.read(reader)
+                def replacement_identity(path,*,directory=False):
+                    device,inode=original_identity(path,directory=directory)
+                    return device,inode+1 if path==changed else inode
+                with patch.object(continuous_verify,'_path_identity',replacement_identity):
+                    with self.assertRaisesRegex(ValueError,'Evidence path changed'):
+                        self.read(reader)
+                    if changed!=self.leaf:
+                        with self.assertRaisesRegex(ValueError,'Evidence directory changed'):
+                            self.read(reader,file='observations.jsonl')
+
+    def test_rejects_reparse_directory_even_when_target_contains_the_expected_file(self):
+        original=self.leaf.parent
+        other=original.with_name('relocated')
+        original.rename(other)
+        if os.name=='nt':
+            result=subprocess.run(['cmd.exe','/d','/c','mklink','/J',str(original),str(other)],
+                                  capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode:
+                self.skipTest('Junction creation unavailable')
+            self.addCleanup(os.rmdir,original)
+        else:
+            original.symlink_to(other,target_is_directory=True)
+        with closing(_ReferenceReader(self.root)) as reader:
+            with self.assertRaisesRegex(ValueError,'directory link/reparse'):
+                self.read(reader)
+
 
 class LeanTests(unittest.TestCase):
     def test_contract_keeps_versions_distinct(self):
@@ -85,6 +167,19 @@ class LeanTests(unittest.TestCase):
             if reference_delivery:
                 stored=next(archive.root.glob('delivery/*/points.jsonl'))
                 self.assertEqual(set(json.loads(stored.read_bytes().splitlines()[0])),{'seq','projection'})
+                handles=[]
+                original_open=Path.open
+                def record_open(path,*args,**kwargs):
+                    handle=original_open(path,*args,**kwargs)
+                    if path.name=='projections.jsonl' and kwargs.get('buffering')==0:
+                        handles.append(handle)
+                    return handle
+                with patch.object(Path,'open',record_open):
+                    with closing(iter_delivery_points(archive.root)) as points:
+                        next(points)
+                        self.assertTrue(handles)
+                        self.assertTrue(all(not handle.closed for handle in handles))
+                    self.assertTrue(all(handle.closed for handle in handles))
             observed['schema']={}
             for path in archive.root.glob('segments/*/*/source-status.jsonl'):
                 rows=[json.loads(line) for line in path.read_bytes().splitlines()]

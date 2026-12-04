@@ -24,11 +24,15 @@ def use_backend_source(root, package):
         raise RuntimeError(f"已加载的 {package} 与配置的源码目录不同，请重启工作台：{source}")
 
 
-def load_android_module(name):
-    # Existing plugins, tests and the standalone collector use the flat import.
+def import_builtin_module(name):
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
+    return importlib.import_module('platforms.' + name)
+
+
+def load_android_module(name):
+    # Existing plugins, tests and the standalone collector use the flat import.
     short_name = name.rsplit('.', 1)[-1]
-    implementation = importlib.import_module('platforms.android.' + short_name)
+    implementation = import_builtin_module('android.' + short_name)
     sys.modules[name] = implementation
     sys.modules.setdefault(short_name, implementation)
