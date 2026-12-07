@@ -1534,6 +1534,19 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(totals.children.map(node=>[node.textContent,node.style.color].join('/')).join('|'),'上行总计 —/#c04|下行总计 <0.01 MB/#0bc','刷新沿用各曲线颜色，方向缺测与小额流量分开显示');
 
     const readKey='io.process_disk_read_bytes_per_second',writeKey='io.process_disk_write_bytes_per_second';
+    const capacityKey='cpu.process_percent_of_device_capacity';
+    for(const history of [false,true]){
+      window.PerfPlatformCards.dispose(root);
+      const cpuMetrics={cpu_process_pct:{unit:'%',scope:'process'},cpu_total_pct:{unit:'%',scope:'device'},
+        [capacityKey]:{unit:'%',scope:'process',view:{version:1,label:'进程 CPU（占整机容量）',group:'CPU 占用',color:'#ba68c8',summary:[]}}};
+      window.PerfPlatformCards.render(root,cpuMetrics,[
+        {time:1,values:{cpu_process_pct:31,cpu_total_pct:55},observation_mode:'metric_update'},
+        {time:2,values:{[capacityKey]:0},observation_mode:'metric_update'}],0,'s',[],history,'harmony-capacity','harmonyos');
+      const series=option('cpu_process_pct').series;
+      eq(series.length,3,'鸿蒙实时与历史将三种 CPU 口径放在同一图');
+      eq(series[2].data.at(-1)[1],0,'鸿蒙独立窗口的进程占整机容量保留有效零');
+    }
+    window.PerfPlatformCards.dispose(root);
     const resources={
       [readKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},
       [writeKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.hdc import CommandResult, HdcClient, bounded_runner
-from perfcollectharmony.process_disk_io import ProcessDiskIo, _parse_snapshot, bound_start_ticks
+from perfcollectharmony.process_disk_io import CPU_CAPACITY_KEY, ProcessDiskIo, _parse_snapshot, bound_start_ticks
 from test_app_recording import APP, LocalRecording, row
 from test_wechat_game_fps import WECHAT_PACKAGE, wechat_recording
 
@@ -24,9 +24,10 @@ NS = 1_000_000_000
 
 
 def snapshot(stamp, read, write, *, first=50, last=None, name=APP, cmdline=None, device_clock=True,
-             transport_ns=20_000_000, wall=False, storage_pid=None, storage_text=None):
+             transport_ns=20_000_000, wall=False, storage_pid=None, storage_text=None, io_unavailable=False,
+             process_ticks=(0, 0), aggregate_cpu='cpu 1 0 0 1 0 0 0 0'):
     def stat(tick):
-        return '123 (proc name) S ' + '0 ' * 18 + str(tick)
+        return '123 (proc name) S ' + '0 ' * 10 + f'{process_ticks[0]} {process_ticks[1]} ' + '0 ' * 6 + str(tick)
 
     fields = ['rchar: 999999', 'wchar: 999999']
     if read is not None:
@@ -35,7 +36,9 @@ def snapshot(stamp, read, write, *, first=50, last=None, name=APP, cmdline=None,
         fields.append(f'write_bytes: {write}')
     uptime = f'{stamp // NS}.{stamp % NS:09d} 0.00' if device_clock else ''
     clock = f'wall_ns\n{stamp}' if wall else f'uptime\n{uptime}'
-    if storage_text is not None:
+    if io_unavailable:
+        fields = ['unavailable', 'permission_denied']
+    elif storage_text is not None:
         fields = ['hidumper_storage', storage_text]
     elif storage_pid is not None:
         fields[:0] = ['hidumper_storage', f'/proc/{storage_pid}/io']
@@ -43,7 +46,8 @@ def snapshot(stamp, read, write, *, first=50, last=None, name=APP, cmdline=None,
         fields.insert(0, 'procfs')
     cmdline = name.encode() + b'\0' if cmdline is None else cmdline
     lines = [stat(first), '__pc_cmdline__', cmdline.hex(' '), '__pc_io__',
-             *fields, '__pc_clock__', clock, '__pc_stat__', stat(first if last is None else last)]
+             *fields, '__pc_clock__', clock, '__pc_cpu__', aggregate_cpu,
+             '__pc_stat__', stat(first if last is None else last)]
     return CommandResult(('fake',), 0, '\n'.join(lines), '',
                          started_host_monotonic_ns=stamp - transport_ns, received_host_monotonic_ns=stamp)
 
@@ -75,6 +79,33 @@ class ProcessDiskTests(unittest.TestCase):
             self.assertEqual(expected, tuple(metrics[key]['reason_code'] or metrics[key]['value'] for key in (READ, WRITE)))
             self.assertEqual(('bytes/s', 'process'), (metrics[READ]['unit'], metrics[READ]['scope']))
 
+    def test_capacity_uses_same_instance_tick_deltas_without_guest_or_disk_counters(self):
+        worker = self.worker(start_ticks=50)
+        rows = (
+            snapshot(NS, 10, 20, process_ticks=(11, 9), aggregate_cpu='cpu 100 20 30 300 10 5 6 7 50 60'),
+            snapshot(3 * NS, None, None, io_unavailable=True, process_ticks=(17, 13),
+                     aggregate_cpu='cpu 105 21 32 380 13 8 10 9 999 999'),
+            snapshot(5 * NS, 40, 60, process_ticks=(17, 13), aggregate_cpu='cpu 110 22 34 460 16 11 14 11'),
+            snapshot(7 * NS, 60, 100, process_ticks=(18, 14), aggregate_cpu='cpu0 110 22 34 460 16 11 14 11'),
+            snapshot(9 * NS, 80, 140, process_ticks=(19, 15), aggregate_cpu='cpu 120 24 38 620 22 17 22 15'),
+            snapshot(11 * NS, 100, 180, process_ticks=(21, 16), aggregate_cpu='cpu 125 25 40 700 25 20 26 17'),
+            snapshot(13 * NS, 120, 220, process_ticks=(18, 30), aggregate_cpu='cpu 130 26 42 780 28 23 30 19'),
+            snapshot(15 * NS, 140, 260, process_ticks=(19, 31), aggregate_cpu='cpu 135 27 44 860 31 26 34 21', first=51),
+        )
+        observed = [self.observe(worker, receipt)[0] for receipt in rows]
+        self.assertEqual(['process_cpu_capacity_first_window', None, None, 'process_cpu_capacity_counters_unavailable',
+                          'process_cpu_capacity_first_window', None, 'process_cpu_capacity_counter_reset',
+                          'target_instance_changed'], [point[CPU_CAPACITY_KEY]['reason_code'] for point in observed])
+        self.assertEqual('permission_denied', observed[1][READ]['reason_code'])
+        cpu = observed[1][CPU_CAPACITY_KEY]
+        self.assertEqual(10, cpu['value'])
+        self.assertEqual({'process_ticks': '30', 'device_ticks': '578'}, cpu['raw'])
+        self.assertEqual({'duration_ns': 2 * NS, 'clock_domain': 'device_proc_uptime',
+                          'process_delta_ticks': 10, 'device_delta_ticks': 100}, cpu['native_window'])
+        self.assertEqual(0, observed[2][CPU_CAPACITY_KEY]['value'])
+        self.assertEqual(10, observed[3][READ]['value'])
+        self.assertEqual(3, observed[5][CPU_CAPACITY_KEY]['value'])
+
     def test_failed_read_restarts_baseline_and_instance_change_refuses_both_directions(self):
         worker = self.worker(start_ticks=50)
         observed = [self.observe(worker, snapshot(NS, 100, 200))[0],
@@ -83,7 +114,8 @@ class ProcessDiskTests(unittest.TestCase):
                     self.observe(worker, snapshot(7 * NS, 500, 600, first=51))[0]]
         for metrics, reason in zip(observed, ('process_disk_first_window', 'permission_denied',
                                              'process_disk_first_window', 'target_instance_changed'), strict=True):
-            self.assertTrue(all(item['value'] is None and item['reason_code'] == reason for item in metrics.values()))
+            self.assertTrue(all(metrics[key]['value'] is None and metrics[key]['reason_code'] == reason
+                                for key in (READ, WRITE)))
         for receipt in (snapshot(NS, 100, 200, last=51), snapshot(NS, 100, 200, name='org.example.other')):
             self.assertEqual('target_instance_changed', self.observe(self.worker(), receipt)[2])
         self.assertEqual('process_disk_first_window',
@@ -111,8 +143,9 @@ class ProcessDiskTests(unittest.TestCase):
         self.assertIn('__pc_segment_end__', argv[-1])
         loop = argv[-1].split('do ', 1)[1].split('; done', 1)[0]
         self.assertEqual(1, loop.count('printf '))
-        self.assertIn('&& read_io && read_clock && after=$(', loop)
-        self.assertIn('"$before" "$argv0" "$io_source" "$io" "$clock_source" "$stamp" "$after"', loop)
+        self.assertIn('&& read_io && read_clock', loop)
+        self.assertIn('read -r cpu user nice system idle iowait irq softirq steal rest 2>/dev/null < /proc/stat', loop)
+        self.assertIn('after=$(cat /proc/123/stat)', loop)
         self.assertEqual((70, 65536, {'on_chunk': on_chunk, 'stop_event': stop, 'idle_timeout_s': 5,
                                      '_chunk_clock_ns': time.perf_counter_ns}),
                          (timeout, output_limit, run.call_args.kwargs))
@@ -228,7 +261,7 @@ class ProcessDiskTests(unittest.TestCase):
             with self.subTest(text=text):
                 metrics, _, _ = self.observe(worker, snapshot(NS, None, None, storage_text=text))
                 self.assertTrue(all(metric['value'] is None and metric['reason_code'] == reason
-                                    for metric in metrics.values()))
+                                    for metric in (metrics[READ], metrics[WRITE])))
         self.observe(worker, snapshot(NS, 10, 20))
         displaced, _, _ = self.observe(worker, snapshot(3 * NS, 20, 30, storage_pid=123))
         self.assertEqual('process_disk_source_changed', displaced[READ]['reason_code'])
@@ -433,7 +466,9 @@ class ProcessDiskTests(unittest.TestCase):
                         stamp = (1 + 2 * index) * NS
                         epoch_offset = 1_700_000_000 * NS if fallback else 0
                         data = wire(snapshot(stamp + epoch_offset, 100 + 300 * index, 200 + 400 * index,
-                                             name=name, storage_pid=123 if fallback else None, wall=fallback))
+                                             name=name, storage_pid=123 if fallback else None, wall=fallback,
+                                             process_ticks=(3 * index, 7 * index),
+                                             aggregate_cpu=f'cpu 100 0 30 {300 + 100 * index} 0 0 0 0'))
                         on_chunk('stdout', data[:-4], stamp)
                         on_chunk('stdout', data[-4:], stamp)
                     stop_event.closed.wait(2)
@@ -471,7 +506,13 @@ class ProcessDiskTests(unittest.TestCase):
                         self.assertEqual(expected_counter_source, metric['window']['counter_source'])
                         self.assertEqual(expected_domain, metric['window']['clock_domain'])
                 self.assertEqual(150, points[2]['native']['metrics'][READ]['value'])
+                self.assertEqual(12, points[2]['metrics']['cpu_process_pct']['value'])
+                capacity = points[2]['metrics'][CPU_CAPACITY_KEY]
+                self.assertEqual((10, '%', 'process', 'raw_value'),
+                                 (capacity['value'], capacity['unit'], capacity['scope'], capacity['quality']['status']))
+                self.assertEqual(100, capacity['native_window']['device_delta_ticks'])
                 self.assertNotIn(READ, points[3]['metrics'])
+                self.assertNotIn(CPU_CAPACITY_KEY, points[3]['metrics'])
                 self.assertEqual([('SYNTHETIC', 123)], seen)
                 self.assertEqual(2, recording.terminal['process_disk_delivery']['observed_windows'])
                 self.assertTrue(recording.terminal['process_disk_delivery']['worker_stopped'])

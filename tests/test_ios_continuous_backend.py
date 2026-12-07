@@ -105,7 +105,8 @@ class ContinuousBackendTests(unittest.TestCase):
                    [system(2, [20, 30])], {'k': 1024}, [process(2)],
                    [process(3), system(3, [2, 3])], [system(4, [20, 30]), process(4)],
                    [system(5, [20, 30])], [process(5), system(5, [10, 40])],
-                   [process(6), system(6, [0, 0], total=0.)]]
+                   [process(6), system(6, [0, 0], total=0.)],
+                   [process(7)], {'k': 1024}, [system(7, [20, 30])]]
         policy = self.backend.capture_request_for_session(self.run)
         archive = Archive(self.root / 'sysmon-replay', policy)
         source = archive.sources['sysmon']
@@ -137,10 +138,10 @@ class ContinuousBackendTests(unittest.TestCase):
         self.assertEqual(rows[-1]['payload']['status'], 'complete')
         batches = [r['payload'] for r in rows if r['event'] == 'sample_batch']
         samples = [batch['samples'][0] for batch in batches]
-        self.assertEqual(len(samples), 7)
-        self.assertEqual([s['index'] for s in samples], list(range(7)))
+        self.assertEqual(len(samples), 9)
+        self.assertEqual([s['index'] for s in samples], list(range(9)))
         metrics = [s['metrics'] for s in samples]
-        self.assertEqual([m['cpu.system_total_pct']['value'] for m in metrics],
+        self.assertEqual([m['cpu.system_total_pct']['value'] for m in metrics[:7]],
                          [None, 25., 25., None, 25., None, 0.])
         self.assertIn('warm-up', metrics[0]['cpu.system_total_pct']['reason'])
         refs = batches[2]['continuous_point']['evidence_refs']['native']
@@ -154,8 +155,16 @@ class ContinuousBackendTests(unittest.TestCase):
         self.assertEqual((conflict['conflicting_native_ref']['source_seq'], conflict['conflicting_native_row_index']), (9, 1))
         conflict_refs = batches[5]['continuous_point']['evidence_refs']['native']
         self.assertEqual({ref['source_seq'] for ref in conflict_refs}, {8, 9})
-        self.assertEqual([m['cpu.process_percent_of_core']['value'] for m in metrics[1:]], [24.]*6)
-        self.assertEqual([m['memory.phys_footprint_bytes']['value'] for m in metrics], [2048]*7)
+        self.assertEqual([m['cpu.process_percent_of_core']['value'] for m in metrics[1:8]], [24.]*7)
+        self.assertEqual([m['memory.phys_footprint_bytes']['value'] for m in metrics[:8]], [2048]*8)
+        self.assertNotIn('cpu.system_total_pct', metrics[7])
+        self.assertEqual(set(metrics[8]), {'cpu.system_total_pct'})
+        late = metrics[8]['cpu.system_total_pct']
+        self.assertEqual(late['value'], 25.)
+        self.assertGreater(late['native_ref']['source_seq'], late['matched_process_ref']['source_seq'])
+        from platform_export import chart_sample
+        self.assertEqual(chart_sample(samples[8])['source_timestamp'], samples[7]['source_timestamp'])
+        self.assertEqual(self.live.points[-1]['time'], self.live.points[-2]['time'])
 
     def test_five_points_are_durable_and_visible_before_worker_returns(self):
         rows=self.collect()

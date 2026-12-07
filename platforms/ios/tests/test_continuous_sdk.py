@@ -304,6 +304,154 @@ class MultiSDKTests(unittest.TestCase):
         self.assertEqual((metric['native_ref'],metric['conflicting_native_ref']),(first,conflicting))
         self.assertEqual(sysmon[4]['sample']['metrics']['cpu.system_total_pct']['value'],44)
 
+    def test_late_system_cpu_appends_after_durable_process_ack_and_never_claims_ambiguous_window(self):
+        from perfcollectios.continuous_storage import Archive,DeliveryArchive
+        from perfcollectios.continuous_verify import iter_delivery_points,verify_archive
+        from pymobiledevice3.dtx.ns_types import NSMutableArray
+        from test_sysmon_compact import system_cpu_row
+
+        def process(start,end):
+            return {'StartMachAbsTime':start,'EndMachAbsTime':end,
+                'Processes':{3040:[3040,999,25,1024,2048,3000,4000]}}
+
+        handoff={}
+        async def snapshots(dvt,code):
+            handoff.update(loop=asyncio.get_running_loop(),acked=asyncio.Event())
+            dvt.wire(code,{'k':0})
+            await asyncio.sleep(.15)
+            dvt.wire(code,NSMutableArray([process(100,200),system_cpu_row(100,200)]))
+            await asyncio.sleep(.15)
+            dvt.wire(code,process(200,300))
+            await asyncio.wait_for(handoff['acked'].wait(),2)
+            dvt.wire(code,{'k':0})
+            dvt.wire(code,NSMutableArray([process(300,400),system_cpu_row(220,320,load=42),
+                                          system_cpu_row(320,420,load=40)]))
+            await asyncio.sleep(.15)
+            dvt.wire(code,process(400,500))
+            await asyncio.sleep(.15)
+            dvt.wire(code,NSMutableArray([system_cpu_row(450,550,load=41),process(500,600)]))
+
+        original_deliver=DeliveryArchive.deliver_next
+        def delivered(archive):
+            envelope=original_deliver(archive)
+            if envelope and envelope['point']['source']=='sysmon':
+                sample=envelope['point']['sample']
+                if sample['native_window']['start']==200:
+                    handoff['prior']=envelope['point']
+                    handoff['loop'].call_soon_threadsafe(handoff['acked'].set)
+            return envelope
+
+        original_finish=Archive.final_manifest
+        def finalize(archive,receipt):
+            original_finish(archive,receipt)
+            handoff['verified']=verify_archive(archive.root)
+            handoff['replay']=[row['point'] for row in iter_delivery_points(archive.root)]
+
+        with (patch.object(MultiDvt,'memory_on',snapshots),patch.object(DeliveryArchive,'deliver_next',delivered),
+              patch.object(Archive,'final_manifest',finalize)):
+            result,points,_=self.run_case(admission=True,schema_version=2,delivery_encoding=PROJECTION_REF_ENCODING,
+                                           stop_after=3,duration_s=5)
+        self.assertEqual(result['status'],'stopped',result['error'])
+        self.assertEqual(result['tail_integrity']['status'],'confirmed_drained')
+        self.assertEqual(points,handoff['replay'])
+        self.assertEqual(len(points),handoff['verified']['ACKs'])
+        sysmon=[p for p in points if p['source']=='sysmon']
+        key='cpu.system_total_pct'
+        self.assertEqual([p['sample']['metrics'][key]['value'] for p in sysmon if key in p['sample']['metrics']],
+                         [None,42,40,None,41])
+        self.assertEqual(sysmon[1],handoff['prior'])
+        self.assertNotIn(key,sysmon[1]['sample']['metrics'])
+        late=sysmon[2]
+        self.assertEqual(set(late['sample']['metrics']),{key})
+        current,prior=late['evidence_refs']['observations']
+        self.assertEqual(prior,sysmon[1]['evidence_refs']['observations'][0])
+        self.assertEqual(late['sample']['metrics'][key]['matched_process_ref'],prior)
+        self.assertEqual(late['sample']['metrics'][key]['native_ref'],current)
+        self.assertLess(sysmon[1]['sample']['source_timestamp']['value'],late['sample']['source_timestamp']['value'])
+        self.assertEqual(late['sample']['metrics'][key]['display_timestamp'],sysmon[1]['sample']['source_timestamp'])
+        self.assertNotIn(key,sysmon[4]['sample']['metrics'])
+        self.assertIn('No unique',sysmon[5]['sample']['metrics'][key]['reason'])
+        self.assertEqual([p['sample']['metrics']['memory.phys_footprint_bytes']['value'] for p in sysmon
+                          if 'memory.phys_footprint_bytes' in p['sample']['metrics']],
+                         [1024]*5)
+
+    def test_unmatched_system_cpu_is_settled_once_on_silence_and_stop(self):
+        from perfcollectios.continuous_sources import TapSource
+        from perfcollectios.continuous_storage import Archive,DeliveryArchive
+        from perfcollectios.continuous_verify import iter_delivery_points,verify_archive
+        from pymobiledevice3.dtx.ns_types import NSMutableArray
+        from test_sysmon_compact import system_cpu_row
+
+        def process(start,end):
+            return {'StartMachAbsTime':start,'EndMachAbsTime':end,
+                'Processes':{3040:[3040,999,25,1024,2048,3000,4000]}}
+
+        async def snapshots(dvt,code):
+            dvt.wire(code,{'k':0})
+            await asyncio.sleep(.15)
+            dvt.wire(code,NSMutableArray([process(100,200),system_cpu_row(100,200)]))
+            await asyncio.sleep(.15)
+            dvt.wire(code,process(200,300))
+
+        original_stop=TapSource.stop_receiving
+        async def stop_receiving(adapter):
+            if adapter.source=='sysmon':
+                channel=adapter.session.service._channel
+                adapter.dvt.wire(channel.code,process(300,400))
+            await original_stop(adapter)
+
+        persisted={}
+        original_finish=Archive.final_manifest
+        def finalize(archive,receipt):
+            original_finish(archive,receipt)
+            persisted['verified']=verify_archive(archive.root,expect_complete=receipt['status']=='stopped')
+            persisted['points']=[row['point'] for row in iter_delivery_points(archive.root)]
+
+        with (patch.object(MultiDvt,'memory_on',snapshots),patch.object(TapSource,'stop_receiving',stop_receiving),
+              patch.object(Archive,'final_manifest',finalize)):
+            result,points,_=self.run_case(admission=True,schema_version=2,delivery_encoding=PROJECTION_REF_ENCODING)
+        self.assertEqual(result['status'],'stopped',result['error'])
+        self.assertEqual(persisted['points'],points)
+        self.assertEqual(persisted['verified']['ACKs'],len(points))
+        sysmon=[p for p in points if p['source']=='sysmon']
+        key='cpu.system_total_pct'
+        self.assertEqual([key in p['sample']['metrics'] for p in sysmon],[True,False,True,False,True])
+        for pending,settled,reason in ((sysmon[1],sysmon[2],'deadline expired'),
+                                       (sysmon[3],sysmon[4],'stopped')):
+            metric=settled['sample']['metrics'][key]
+            self.assertIsNone(metric['value'])
+            self.assertIn(reason,metric['reason'])
+            self.assertEqual(metric['matched_process_ref'],pending['evidence_refs']['observations'][0])
+            self.assertEqual(metric['display_timestamp'],pending['sample']['source_timestamp'])
+
+        dropped={}
+        async def disconnect(dvt,code):
+            dropped.update(loop=asyncio.get_running_loop(),acked=asyncio.Event())
+            await snapshots(dvt,code)
+            await asyncio.wait_for(dropped['acked'].wait(),2)
+            dvt.dtx._reader.feed_eof()
+
+        original_deliver=DeliveryArchive.deliver_next
+        def delivered(archive):
+            envelope=original_deliver(archive)
+            if envelope and envelope['point']['source']=='sysmon':
+                sample=envelope['point']['sample']
+                if sample['native_window']['start']==200 and key not in sample['metrics']:
+                    dropped['loop'].call_soon_threadsafe(dropped['acked'].set)
+            return envelope
+
+        with (patch.object(MultiDvt,'memory_on',disconnect),patch.object(DeliveryArchive,'deliver_next',delivered),
+              patch.object(Archive,'final_manifest',finalize)):
+            result,points,_=self.run_case(admission=True,schema_version=2,delivery_encoding=PROJECTION_REF_ENCODING)
+        self.assertEqual(result['status'],'failed',result)
+        self.assertEqual(persisted['points'],points)
+        self.assertEqual(persisted['verified']['ACKs'],len(points))
+        sysmon=[p for p in points if p['source']=='sysmon']
+        self.assertEqual([key in p['sample']['metrics'] for p in sysmon],[True,False,True])
+        metric=sysmon[-1]['sample']['metrics'][key]
+        self.assertIsNone(metric['value'])
+        self.assertIn('stream failed',metric['reason'])
+
     def test_native_network_gate_missing_does_not_fail_required_Sysmon(self):
         result,points,requests=self.run_case(no_instance=True)
         self.assertEqual(result['status'],'degraded',result['error'])

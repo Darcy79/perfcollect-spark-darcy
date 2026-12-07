@@ -173,9 +173,11 @@ class HarmonyRecordingContractTests(unittest.TestCase):
 
     def test_disk_pipe_arrivals_validate_wall_deltas_and_survive_report_readback(self):
         epoch = 1_700_000_000 * NS
-        counters = [(100, 400), (200, 460), (460, 600), (460, 720)]
+        counters = [(100, 400), (200, 460), (460, 600), (460, 720), (460, 840), (460, 960)]
+        process_ticks = [0, 12, 12, 15, 16, 25]
         # The second pair exceeds the 250 ms allowance by exactly 1 ns.
         arrivals = [8 * NS, 10 * NS + 250_000_000, 12 * NS + 500_000_001, 14 * NS + 500_000_001]
+        arrivals.extend([16 * NS + 500_000_001, 18 * NS + 500_000_001])
         ready = threading.Semaphore(0)
         disk_key = ('never-launch-hdc', '-t', 'SYNTHETIC', 'shell')
         emit_frames = '''
@@ -193,7 +195,8 @@ time.sleep(30)
             client = harness.adapter.client
             for i, (read_bytes, write_bytes) in enumerate(counters):
                 shot = snapshot(epoch + 2 * i * NS, read_bytes, write_bytes, name=WECHAT_PACKAGE,
-                                storage_pid=123, wall=True)
+                                storage_pid=123, wall=True, process_ticks=(process_ticks[i], 0),
+                                aggregate_cpu="unavailable" if i == 3 else f"cpu 100 0 0 {100*i} 0 0 0 0")
                 (Path(directory) / f'{i}.disk').write_bytes(wire(shot))
 
             def run_disk_pipe(argv, timeout, *args, **kwargs):
@@ -229,10 +232,13 @@ time.sleep(30)
                 self.assertEqual(transport_clock.perf_counter_ns.call_count, len(counters))
 
         samples = [s for event in records for s in event.get('payload', {}).get('samples', [])]
-        self.assertEqual([s['seq'] for s in samples], [0, 1, 2, 3, 4])
+        self.assertEqual([s['seq'] for s in samples], list(range(len(counters) + 1)))
         self.assertTrue({READ, WRITE}.isdisjoint(samples[0]['metrics']))
         expected = [(None, None, 'process_disk_first_window'), (50, 30, None),
-                    (None, None, 'process_disk_wall_delta_unverified'), (0, 60, None)]
+                    (None, None, 'process_disk_wall_delta_unverified'), (0, 60, None), (0, 60, None), (0, 60, None)]
+        capacity = [s['metrics']['cpu.process_percent_of_device_capacity'] for s in samples[1:]]
+        self.assertEqual([m['value'] for m in capacity], [None, 12, 0, None, None, 9])
+        self.assertTrue(capacity[3]['reason_code'])
         for sample in samples:
             self.assertEqual(sample['metrics']['cpu_process_pct']['value'], 12)
             self.assertEqual(sample['metrics']['mem_pss_kb']['value'], 500)

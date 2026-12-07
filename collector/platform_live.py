@@ -15,6 +15,19 @@ _DISK_RATE_KEYS = {'io.process_disk_read_bytes_per_second', 'io.process_disk_wri
 _DISK_WINDOW_OBSERVATIONS = {'reason', 'value', 'clock_domain', 'clock_validation', 'counter_source'}
 
 
+def chart_timestamp(sample):
+    """Locate a delayed Sysmon settlement on its original process window."""
+    stamp = sample['source_timestamp']
+    metrics = sample.get('metrics', {})
+    if sample.get('observation_source') == 'sysmon' and metrics.keys() == {'cpu.system_total_pct'}:
+        display = metrics['cpu.system_total_pct'].get('display_timestamp')
+        if (isinstance(display, dict) and display.get('clock_domain') == stamp.get('clock_domain') == 'host.perf_counter'
+                and display.get('unit') == stamp.get('unit') == 'ns'
+                and type(display.get('value')) is int and 0 <= display['value'] <= stamp['value']):
+            return display
+    return stamp
+
+
 class LiveSeriesWindow:
     """Immutable-by-publication arrival window shared with the HTTP status snapshot."""
 
@@ -74,6 +87,7 @@ class LiveBatchProjection:
             intervals = sample.get('frame_intervals_ns') if 'frame_intervals_ns' in sample else (sample.get('payload') or {}).get('frame_intervals_ns')
             self.frame_tails.add(intervals)
             stamp = sample['source_timestamp']
+            display_stamp = chart_timestamp(sample)
             source = sample.get('observation_source')
             scale = {'ns': .000001, 'us': .001, 'ms': 1, 's': 1000}.get(stamp['unit'])
             previous_source = self.sources.get(source) if source else self.previous_source
@@ -112,23 +126,23 @@ class LiveBatchProjection:
                 previous_metric = self.latest.get(key, {})
                 varied = isinstance(scope, tuple) and (previous_metric.get('attribution_varied') or
                     (previous_metric and previous_metric.get('scope') != metric.get('scope')))
-                self.latest[key] = {**deepcopy(metric), 'display_observed_timestamp':deepcopy(stamp)}
+                self.latest[key] = {**deepcopy(metric), 'display_observed_timestamp':deepcopy(display_stamp)}
                 if varied:
                     self.latest[key]['attribution_varied'] = True
                 previous = self.metric_previous.get(key)
                 if previous is not None and previous['unit'] == stamp['unit'] and previous.get('clock_domain') == stamp.get('clock_domain') and scale:
-                    delta = (stamp['value']-previous['value'])*scale
+                    delta = (display_stamp['value']-previous['value'])*scale
                     if delta > 0:
                         intervals = self.metric_intervals.setdefault(key,deque(maxlen=120))
                         intervals.append(delta)
                         updated_intervals.add(key)
-                self.metric_previous[key] = deepcopy(stamp)
+                self.metric_previous[key] = deepcopy(display_stamp)
             values = {key: metric.get('value') if type(metric.get('value')) in (int,float)
                       and math.isfinite(metric['value']) else None
                       for key, metric in sample['metrics'].items()}
             for key,value in values.items():
                 self.numeric_counts[key]=self.numeric_counts.get(key,0)+(value is not None)
-            point={'time':sample['source_timestamp']['value'], 'values':values}
+            point={'time':display_stamp['value'], 'values':values}
             if type(point['time']) is int and abs(point['time']) > (1 << 53) - 1:
                 self.browser_time_order_safe = False
             weights = {key: metric['aggregation']['weight'] for key, metric in sample['metrics'].items()

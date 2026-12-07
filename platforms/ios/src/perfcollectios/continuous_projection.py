@@ -17,6 +17,10 @@ from .graphics_gpu import utilization_metrics
 from .network_source import _counter_state,_native_time,_source_deltas
 
 
+class SysmonProjectionError(ValueError):
+    """A native sample or target failure with a still-usable evidence writer."""
+
+
 def gauge(value,unit,source,*,scope='process',statistic='gauge',reason=None):
     valid=(type(value) in (int,float) and math.isfinite(value) and value>=0 and (unit!='bytes' or type(value) is int))
     return {'value':value if valid else None,'unit':unit,'scope':scope,'source':source,'source_version':'continuous-metrics-1',
@@ -36,9 +40,9 @@ class Binding:
         self._network_rechecks=deque(maxlen=8)
         self._network_history_floor=None
     def update(self,decoded,source,seq):
-        if type(decoded.get('pid')) is not int or decoded['pid']!=self.target['process_id']:raise ValueError('Sysmon PID changed')
+        if type(decoded.get('pid')) is not int or decoded['pid']!=self.target['process_id']:raise SysmonProjectionError('Sysmon PID changed')
         instance={k:decoded[k] for k in ('uniqueID','startAbsTime') if type(decoded.get(k)) is int and decoded[k]>=0}
-        if self.native_instance is not None and instance!=self.native_instance:raise ValueError('Selected Sysmon instance changed or unavailable')
+        if self.native_instance is not None and instance!=self.native_instance:raise SysmonProjectionError('Selected Sysmon instance changed or unavailable')
         if instance and self.native_instance is None:
             self.native_instance=instance
             key='uniqueID' if 'uniqueID' in instance else 'startAbsTime'
@@ -113,10 +117,22 @@ class Projector:
                 'format','status','scope','coverage','host_total_available','miniapp_attribution')}
             self.network_deltas=MainProcessDeltas()
         self.sysmon_cpu_context=None
-        self.system_cpu=SystemCpuWindows() if source.source=='sysmon' else None
+        self.system_cpu=None
+        if source.source=='sysmon':
+            policy=source.archive.config
+            wait_ns=2_000_000*policy['sources']['sysmon']['interval_ms']
+            freshness=policy.get('freshness')
+            if freshness:
+                # Reserve time for ordinary delivery before its freshness limit.
+                wait_ns=min(wait_ns,int(.5e9*min(freshness['max_observation_to_ack_s'],
+                                                freshness['max_oldest_pending_age_s'])))
+            self.system_cpu=SystemCpuWindows(wait_ns=wait_ns)
+        self.sysmon_anchor=None
+        self.sysmon_end_reason='Sysmon stopped before system CPU pairing completed'
         self.cpu_counter=CpuCounterContinuity() if source.source=='sysmon' else None
         self.process_activity=ProcessActivity() if source.source=='sysmon' else None
         self.sysmon_missing_count=0;self.sysmon_missing_since=None
+        self.sysmon_failure=None
         self.sysmon_decoder=None
         if native_sysmon and source.source=='sysmon':
             from .sysmon_compact import CompactSysmon
@@ -162,19 +178,7 @@ class Projector:
             else:
                 stored=json.loads(entry['_payload']);packet=decode(stored['decoded_payload'])
             if self.source.source=='sysmon':
-                # New raw evidence preserves original DATA, while historical
-                # tagged decoded snapshots remain readable.
-                if type(packet) is bytes:
-                    projected=None
-                    if self.sysmon_decoder is not None and '_direct_packet' in entry and stored['kind']=='data':
-                        projected=self.sysmon_decoder.project(packet)
-                    if projected is None:
-                        from .app_sync_diagnostic import _decode_packet
-                        packet=_decode_packet(stored['kind'],packet)
-                        validate_native(packet)
-                    else:
-                        packet=projected
-                self.sysmon(packet,entry)
+                self.process_sysmon(packet,entry,stored['kind'])
             elif self.source.source=='network':self.network(packet,entry)
             else:self.graphics(packet,entry)
         self.source.commit_derived(entry);self.oldest_pending=None
@@ -193,12 +197,72 @@ class Projector:
             if self.source.source=='network':self.source.continuity.update(network_replies=self.network_replies,
                 consecutive_empty_replies=self.network_empty_replies,source_unavailable=self.source_unavailable,
                 first_reply_quarantine_limit=1,consecutive_empty_reply_limit=3)
+    def process_sysmon(self,packet,entry,kind):
+        if self.sysmon_failure is None:
+            try:
+                if type(packet) is bytes:
+                    projected=None
+                    if self.sysmon_decoder is not None and '_direct_packet' in entry and kind=='data':
+                        projected=self.sysmon_decoder.project(packet)
+                    if projected is None:
+                        from .app_sync_diagnostic import _decode_packet
+                        from bpylist2.archiver import ArchiverError
+                        try:
+                            packet=_decode_packet(kind,packet)
+                            validate_native(packet)
+                        except (ArchiverError,ValueError,TypeError,KeyError,IndexError,OverflowError) as exc:
+                            raise SysmonProjectionError('Invalid native Sysmon DATA') from exc
+                    else:
+                        packet=projected
+                self.sysmon(packet,entry)
+                return
+            except SysmonProjectionError as exc:
+                # Keep the error receipt across tail packets without retaining
+                # the rejected native packet through the exception traceback.
+                fault=SysmonProjectionError(str(exc))
+        else:
+            fault=None
+        if fault is not None:
+            self._publish_system_settlements(entry,self.system_cpu.expire(None,
+                reason='Sysmon target or source failed before system CPU pairing completed'))
+        self.source.append_derived(DERIVED['sysmon'],{
+            'kind':'sysmon_projection_failed' if fault is not None else 'sysmon_tail_quarantined',
+            'reason':str(fault or self.sysmon_failure),'native_ref':entry['native_ref'],
+            'published_as_selected_target':False},entry['source_seq'])
+        if fault is not None:
+            fault._probe_observed_perf_ns=entry['observed_host_perf_ns']
+            self.sysmon_failure=fault
+
+    def _publish_system_settlements(self,entry,metrics):
+        for metric in metrics:
+            ref=self.source.append_derived(DERIVED['sysmon'],{
+                'kind':'system_cpu_late_window','system_cpu':metric},entry['source_seq'])
+            self.publish({'cpu.system_total_pct':metric},entry,metric.get('native_window',metric['matched_process_window']),
+                derived_ref=ref,system_observation_refs=(metric['matched_process_ref'],metric.get('native_ref'),
+                                                         metric.get('conflicting_native_ref')))
+
+    def sysmon_expiry_delay(self):
+        if self.system_cpu.waiting:
+            oldest=min(stamp for _,stamp in self.system_cpu.waiting.values())
+            return max(0,(oldest+self.system_cpu.wait_ns-time.perf_counter_ns())/1e9)
+
+    def expire_system_cpu(self):
+        self._publish_system_settlements(self.sysmon_anchor,self.system_cpu.expire(time.perf_counter_ns()))
+
     def sysmon(self,packet,entry):
         rows=packet if isinstance(packet,list) else [packet]
-        if len(rows)>128:raise ValueError('Sysmon batch bound')
-        if any(type(row) is not dict for row in rows):raise ValueError('Sysmon native row type')
+        if len(rows)>128:raise SysmonProjectionError('Sysmon batch bound')
+        if any(type(row) is not dict for row in rows):raise SysmonProjectionError('Sysmon native row type')
         target=self.binding.target
-        self.system_cpu.stage(rows,entry,(target['process_id'],target.get('target_generation')))
+        target_key=target['process_id'],target.get('target_generation')
+        if self.system_cpu.target is not None and self.system_cpu.target!=target_key:
+            self._publish_system_settlements(entry,self.system_cpu.expire(None,reason='Sysmon target changed before pairing'))
+        if 'native_ref' in entry:
+            self.sysmon_anchor={key:entry[key] for key in ('source_seq','native_ref','observed_host_perf_ns')}
+        if self.system_cpu.stage(rows,entry,target_key):
+            self._publish_system_settlements(entry,self.system_cpu.resolve_waiting(entry.get('observed_host_perf_ns',0)))
+        elif self.system_cpu.waiting:
+            self._publish_system_settlements(entry,self.system_cpu.expire(entry['observed_host_perf_ns']))
         for row in rows:
             if self.overhead and ('Processes' in row or 'SystemCPUUsage' in row):
                 diagnostic=self.overhead.extract(row,self.attrs,observed_host_perf_ns=entry['observed_host_perf_ns'],packet_ref=entry['native_ref'])
@@ -222,8 +286,8 @@ class Projector:
                     'reason':'Raw system load scale is unverified; CPUCount is the device-reported denominator'}
             if 'Processes' not in row:continue
             processes=row['Processes'];pid=self.binding.target['process_id']
-            if type(processes) is not dict:raise ValueError('Sysmon Processes schema')
-            if pid in processes and str(pid) in processes:raise ValueError('Ambiguous selected PID')
+            if type(processes) is not dict:raise SysmonProjectionError('Sysmon Processes schema')
+            if pid in processes and str(pid) in processes:raise SysmonProjectionError('Ambiguous selected PID')
             values=processes.get(pid,processes.get(str(pid)))
             if pid not in processes and str(pid) not in processes:
                 self.sysmon_missing_count+=1
@@ -238,12 +302,12 @@ class Projector:
                     'native_ref':entry['native_ref'],'observed_host_perf_ns':entry['observed_host_perf_ns'],
                     'native_instance':self.binding.native_instance,'published_as_selected_target':False},entry['source_seq'])
                 if self.sysmon_missing_count>=3 or elapsed>=5_000_000_000:
-                    raise ValueError('Selected PID persistently missing in Sysmon snapshots')
+                    raise SysmonProjectionError('Selected PID persistently missing in Sysmon snapshots')
                 continue
             if self.sysmon_missing_count and (self.binding.native_instance is None or
                 entry['observed_host_perf_ns']-self.sysmon_missing_since>=5_000_000_000):
-                raise ValueError('Selected Sysmon instance cannot resume within missing bound')
-            if not isinstance(values,list) or len(values)!=len(self.attrs):raise ValueError('Sysmon process field count')
+                raise SysmonProjectionError('Selected Sysmon instance cannot resume within missing bound')
+            if not isinstance(values,list) or len(values)!=len(self.attrs):raise SysmonProjectionError('Sysmon process field count')
             decoded=dict(zip(self.attrs,values));self.binding.update(decoded,self.source,entry['source_seq'])
             missing_snapshots=self.sysmon_missing_count
             self.sysmon_missing_count=0;self.sysmon_missing_since=None
@@ -291,13 +355,20 @@ class Projector:
             activity, disk_prior=self.process_activity.observe(
                 decoded,cpu,entry,self.binding.native_instance,timing['requested_interval_ms'],missing=bool(missing_snapshots))
             metrics.update(activity)
-            system_cpu=self.system_cpu.match(cpu['native_window'])
-            metrics['cpu.system_total_pct']=system_cpu
+            if self.system_cpu.clock_reset_due(cpu['native_window']):
+                self._publish_system_settlements(entry,self.system_cpu.expire(None,reason='Sysmon clock changed before pairing'))
+            # After startup, a miss can still receive evidence from the next
+            # packet. The process point is delivered without a placeholder.
+            system_cpu=self.system_cpu.match(cpu['native_window'],
+                process_ref=entry['native_ref'] if self.binding.native_instance and self.system_cpu.warmup is not None else None,
+                observed_ns=entry['observed_host_perf_ns'])
+            if system_cpu is not None:metrics['cpu.system_total_pct']=system_cpu
             ref=self.source.append_derived(DERIVED['sysmon'],{'decoded_process':encode(decoded),'CPU':cpu,
-                'native_window':cpu['native_window'],'process_activity':activity,'system_cpu':system_cpu},entry['source_seq'])
+                'native_window':cpu['native_window'],'process_activity':activity,
+                **({'system_cpu':system_cpu} if system_cpu is not None else {'system_cpu_pending':True})},entry['source_seq'])
             self.publish(metrics,entry,cpu['native_window'],derived_ref=ref,
                 prior_observation_ref=recovery['begin_ref'] if recovery is not None else disk_prior,
-                system_observation_refs=(system_cpu.get('native_ref'),system_cpu.get('conflicting_native_ref')))
+                system_observation_refs=(system_cpu.get('native_ref'),system_cpu.get('conflicting_native_ref')) if system_cpu is not None else ())
     def network(self,packet,entry):
         if not self.binding.identity_gate or not self.binding.native_instance:raise ValueError('Network identity gate unavailable')
         pid=self.binding.target['process_id']
@@ -379,6 +450,9 @@ class Projector:
         ref=self.source.append_derived(DERIVED['graphics'],observation,entry['source_seq'])
         self.publish(metrics,entry,native_timestamp=observation['native_time'],derived_ref=ref)
     def finish(self):
+        if self.system_cpu is not None:
+            self._publish_system_settlements(self.sysmon_anchor,self.system_cpu.expire(None,
+                reason=self.sysmon_end_reason))
         if self.frame:
             self.frame.flush_events();self.frame.decoder.finish()
             if self.frame.expected or self.frame.orphans:raise ValueError('Incomplete native parameter prefix')

@@ -242,6 +242,35 @@ class NativeSysmonTests(unittest.TestCase):
         stage(17, [{'Processes': {}}], generation=1)
         self.assertEqual(match(610, 710)['native_ref'], {'seq': 12})
 
+    def test_late_system_cpu_checks_already_paired_previous_process_windows(self):
+        from perfcollectios.stream_cpu import SystemCpuWindows
+
+        windows = SystemCpuWindows()
+        def stage(seq, *rows):
+            windows.stage(rows, {'native_ref': {'seq': seq}}, (42, 0))
+            return windows.resolve_waiting(seq)
+        def process(start, end):
+            return {'Processes': {}, 'StartMachAbsTime': start, 'EndMachAbsTime': end}
+        def match(start, end):
+            return windows.match({'start': start, 'end': end}, process_ref={'seq': end}, observed_ns=0)
+
+        stage(1, system_cpu_row(0, 50), process(0, 50))
+        self.assertIn('warm-up', match(0, 50)['reason'])
+        stage(2, system_cpu_row(50, 150), process(100, 200), process(200, 300))
+        self.assertEqual(match(100, 200)['value'], 35)
+        self.assertIsNone(match(200, 300))
+        settled=stage(3, system_cpu_row(150, 250))
+        self.assertEqual([metric['value'] for metric in settled],[None])
+        self.assertEqual(stage(4, system_cpu_row(200, 300)), [])  # Waiting expires after packet 3.
+        stage(5, process(300, 400))
+        self.assertIsNone(match(300, 400))
+        settled=stage(6, system_cpu_row(305, 405, total=77))
+        self.assertEqual([metric['value'] for metric in settled],[None])
+        self.assertIn('disagrees',settled[0]['reason'])
+        self.assertEqual(settled[0]['native_ref'],{'seq':6})
+        stage(7, system_cpu_row(405, 505, load=44), process(405, 505))
+        self.assertEqual(match(405, 505)['value'], 44)
+
     def test_oversized_system_cpu_warmup_keeps_provenance_without_poisoning_later_windows(self):
         from perfcollectios.stream_cpu import SystemCpuWindows
 

@@ -16,6 +16,8 @@ _CAPACITY = 4
 _WALL_REJECTION_CAPACITY = 16
 _NAME_TOO_LONG = 'process_disk_expected_name_too_long'
 _INVALID_NAME = 'process_disk_expected_name_invalid'
+CPU_CAPACITY_KEY = 'cpu.process_percent_of_device_capacity'
+_CPU_LABEL = '进程 CPU（占整机容量）'
 _DIRECTIONS = {
     'read_bytes': ('io.process_disk_read_bytes_per_second', '进程磁盘读取速率', '#60a5fa'),
     'write_bytes': ('io.process_disk_write_bytes_per_second', '进程磁盘写入速率', '#c084fc'),
@@ -50,6 +52,18 @@ def disk_descriptions():
     return [disk_metric(field, reason='preflight_required') for field in _DIRECTIONS]
 
 
+def cpu_capacity_metric(reason, *, value=None, raw=None, native_window=None):
+    metric = {'key': CPU_CAPACITY_KEY, 'display_name': _CPU_LABEL, 'value': value,
+              'unit': '%', 'scope': 'process', 'source': '/proc/<pid>/stat+/proc/stat:cpu',
+              'source_version': 'procfs-tick-delta-v1', 'statistic': 'process_tick_delta_over_device_tick_delta',
+              'reason_code': reason, 'raw': raw,
+              'window': {'value': None, 'unit': 's', 'reason': 'paired_procfs_tick_deltas'},
+              'view': {'version': 1, 'label': _CPU_LABEL, 'group': 'CPU 占用', 'color': '#ba68c8', 'summary': []}}
+    if native_window is not None:
+        metric['native_window'] = native_window
+    return metric
+
+
 def bound_start_ticks(binding, pid):
     if binding is None or binding.pid != pid:
         return None
@@ -62,21 +76,25 @@ def bound_start_ticks(binding, pid):
     return None
 
 
-def process_start_ticks(text, pid):
+def _process_stat_fields(text, pid):
     match = re.fullmatch(r'([0-9]{1,10}) \(.*\) ([^\r\n]+)', text.strip())
     if match is None or int(match[1]) != pid:
         return None
-    tail = match[2].split()
-    if len(tail) < 20 or not re.fullmatch(r'[0-9]{1,24}', tail[19]):
+    return match[2].split()
+
+
+def process_start_ticks(text, pid):
+    tail = _process_stat_fields(text, pid)
+    if tail is None or len(tail) < 20 or not re.fullmatch(r'[0-9]{1,24}', tail[19]):
         return None
     return int(tail[19]) or None
 
 
 def _parse_snapshot(text, pid, expected_argv0):
-    sections = re.split(r'^__(pc_cmdline|pc_io|pc_clock|pc_stat)__[ \t]*\r?$', text, flags=re.M)
-    if len(sections) != 9 or sections[1::2] != ['pc_cmdline', 'pc_io', 'pc_clock', 'pc_stat']:
+    sections = re.split(r'^__(pc_cmdline|pc_io|pc_clock|pc_cpu|pc_stat)__[ \t]*\r?$', text, flags=re.M)
+    if len(sections) != 11 or sections[1::2] != ['pc_cmdline', 'pc_io', 'pc_clock', 'pc_cpu', 'pc_stat']:
         return None, {}, None, 'process_disk_invalid_snapshot', None
-    before, cmdline, storage, clock_text, after = sections[::2]
+    before, cmdline, storage, clock_text, cpu_line, after = sections[::2]
     first, last = process_start_ticks(before, pid), process_start_ticks(after, pid)
     if first is None or last is None:
         return None, {}, None, 'target_instance_unverified', None
@@ -88,17 +106,36 @@ def _parse_snapshot(text, pid, expected_argv0):
     except ValueError:
         return None, {}, None, 'target_instance_unverified', None
 
+    values, reason, source = _parse_disk_counters(storage, pid)
+    return first, values, _sample_clock(clock_text), reason, source, _parse_cpu_counters(after, pid, cpu_line)
+
+
+def _parse_cpu_counters(stat, pid, aggregate):
+    fields = _process_stat_fields(stat, pid)
+    cpu = aggregate.split()
+    if not fields or len(cpu) not in (9, 10, 11) or cpu[0] != 'cpu':
+        return None
+    # stat fields 14 and 15. The last two aggregate fields (guest) are already in user/nice.
+    values = fields[11:13] + cpu[1:9]
+    if not all(re.fullmatch(r'[0-9]{1,20}', value) and int(value) <= 2**64 - 1 for value in values):
+        return None
+    return tuple(map(int, values))
+
+
+def _parse_disk_counters(storage, pid):
     source, _, counters = storage.strip().partition('\n')
     source = source.strip()
-    clock = _sample_clock(clock_text)
+    if source == 'unavailable':
+        reason = 'permission_denied' if counters.strip() == 'permission_denied' else 'process_disk_storage_source_unavailable'
+        return {}, reason, None
     if source not in (_PROC_SOURCE, _STORAGE_SOURCE):
-        return first, {}, clock, 'process_disk_storage_source_unknown', None
+        return {}, 'process_disk_storage_source_unknown', None
     header_end = 0
     section_end = len(counters)
     if source == _STORAGE_SOURCE:
         headers = list(_STORAGE_HEADER.finditer(counters))
         if len(headers) != 1 or headers[0][1] != str(pid):
-            return first, {}, clock, 'process_disk_storage_target_unverified', source
+            return {}, 'process_disk_storage_target_unverified', source
         header_end = headers[0].end()
         section_end = header_end
         for line in counters[header_end:].splitlines(keepends=True):
@@ -114,8 +151,8 @@ def _parse_snapshot(text, pid, expected_argv0):
             if re.fullmatch(r'[0-9]{1,20}', value) and int(value) <= 2**64 - 1:
                 values[field] = int(value)
     if source == _STORAGE_SOURCE and len(values) != len(_DIRECTIONS):
-        return first, {}, clock, 'process_disk_storage_counters_unverified', source
-    return first, values, clock, None, source
+        return {}, 'process_disk_storage_counters_unverified', source
+    return values, None, source
 
 
 def _sample_clock(text):
@@ -152,6 +189,7 @@ class ProcessDiskIo:
         self.lock = threading.Lock()
         self.pending = deque(maxlen=_CAPACITY)
         self.baselines = {}
+        self.cpu_baseline = None
         self.produced = self.delivered = self.overwritten = self.expired = 0
         self.invalidated = self.cancelled_after_stop = 0
         self.sessions = self.completed_sessions = self.failed_sessions = self.cancelled_sessions = 0
@@ -164,12 +202,40 @@ class ProcessDiskIo:
         return (self.closed.is_set() or self.recording_stop.is_set()
                 or (self.user_stop is not None and self.user_stop.is_set()))
 
-    def _observation(self, ticks, values, clock, reason, counter_source=None, *, host_arrival_ns=None):
+    def _observe_cpu_capacity(self, counters, clock, reason):
+        previous = self.cpu_baseline
+        self.cpu_baseline = None
+        if reason is not None or counters is None or clock is None:
+            return cpu_capacity_metric(reason or 'process_cpu_capacity_counters_unavailable')
+        self.cpu_baseline = (counters, clock)
+        raw = {'process_ticks': str(sum(counters[:2])), 'device_ticks': str(sum(counters[2:]))}
+        if previous is None or previous[1][1] != clock[1]:
+            return cpu_capacity_metric('process_cpu_capacity_first_window', raw=raw)
+        elapsed = clock[0] - previous[1][0]
+        if not 0 < elapsed <= _MAX_WINDOW_NS:
+            return cpu_capacity_metric('process_cpu_capacity_window_discontinuity', raw=raw)
+        deltas = tuple(current - before for current, before in zip(counters, previous[0]))
+        if any(delta < 0 for delta in deltas):
+            return cpu_capacity_metric('process_cpu_capacity_counter_reset', raw=raw)
+        process_ticks, device_ticks = sum(deltas[:2]), sum(deltas[2:])
+        if device_ticks <= 0 or process_ticks > device_ticks:
+            return cpu_capacity_metric('process_cpu_capacity_delta_invalid', raw=raw)
+        return cpu_capacity_metric(None, value=100 * process_ticks / device_ticks, raw=raw, native_window={
+            'duration_ns': elapsed, 'clock_domain': clock[1],
+            'process_delta_ticks': process_ticks, 'device_delta_ticks': device_ticks,
+        })
+
+    def _observation(self, ticks, values, clock, reason, counter_source=None, cpu_counters=None, *,
+                     host_arrival_ns=None, chunk_arrival_ns=None):
         if ticks is not None:
             if self.start_ticks is not None and ticks != self.start_ticks:
                 reason = 'target_instance_changed'
             else:
                 self.start_ticks = ticks
+        cpu_reason = reason if ticks is None or reason == 'target_instance_changed' else None
+        cpu_clock = clock
+        if cpu_clock is None and type(chunk_arrival_ns) is int and chunk_arrival_ns > 0:
+            cpu_clock = (chunk_arrival_ns, 'host_perf_counter_ns')
         domain = clock[1] if clock is not None else None
         if reason is None:
             if domain is None:
@@ -178,7 +244,7 @@ class ProcessDiskIo:
                 reason = 'process_disk_wall_arrival_unverified'
         if reason is not None:
             self.baselines.clear()
-        metrics = {}
+        metrics = {CPU_CAPACITY_KEY: self._observe_cpu_capacity(cpu_counters, cpu_clock, cpu_reason)}
         rejected_pair = None
         for field, (key, _, _) in _DIRECTIONS.items():
             counter = values.get(field) if reason is None else None
@@ -274,7 +340,8 @@ class ProcessDiskIo:
                     snapshot = _parse_snapshot(frame.decode('utf-8'), self.pid, expected_argv0)
                 except UnicodeError:
                     snapshot = (None, {}, None, 'process_disk_invalid_snapshot', None)
-                metrics, clock, reason = self._observation(*snapshot, host_arrival_ns=host_arrival_ns)
+                metrics, clock, reason = self._observation(
+                    *snapshot, host_arrival_ns=host_arrival_ns, chunk_arrival_ns=stamp)
                 self._publish(metrics, clock, reason)
                 if reason == 'target_instance_changed':
                     abort = reason

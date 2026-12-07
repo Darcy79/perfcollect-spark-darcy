@@ -53,6 +53,11 @@ class SysmonStopTests(unittest.TestCase):
             from pymobiledevice3.dtx.fragment import DTXFragment
             initial=base64.b64decode(FIXTURE['initial_DATA_base64'])
             tail=[(item['type'],archiver.archive(item['payload']) if item['type']=='data' else item['payload']) for item in FIXTURE['events']]
+            semantic_fault=mode in ('target_exit_while_stopping','bad_data_while_stopping')
+            if mode=='target_exit_while_stopping':
+                tail=[('data',archiver.archive({'Processes':{}}))]*3+tail[:2]
+            elif mode=='bad_data_while_stopping':
+                tail=[('data',b'not a Sysmon archive')]+tail[:2]
             order=[];warnings=[];cancelled=asyncio.Event();tail_sent=asyncio.Event()
             code_used=None
             loop=asyncio.get_running_loop();stop=asyncio.Event();prefix=set();input_finished=set()
@@ -254,6 +259,8 @@ class SysmonStopTests(unittest.TestCase):
                 params=request();params['continuous']['duration_s']=20
                 params['continuous']['stop_grace_s']=STOP_GRACE_S
                 params['continuous']['storage']['segment_max_messages']=64
+                if semantic_fault:
+                    params['continuous'].update(schema_version=2,raw_retention_bytes=4*1024**2)
                 config={**configuration(Path(directory_owner.name)/'capture'),**params,'pid':PID};points=[]
                 async def validate():return {'pid':PID,'instance_key':'fixture-instance'}
 
@@ -271,6 +278,7 @@ class SysmonStopTests(unittest.TestCase):
                     return True
 
                 try:
+                    started=time.monotonic()
                     async with asyncio.timeout(REPLAY_DEADLINE_S):
                         result=await fn(dvt,types.SimpleNamespace(budget=budget),config,
                                         emit=emit,validate_target=validate,stop_event=stop)
@@ -286,8 +294,14 @@ class SysmonStopTests(unittest.TestCase):
                     verified=verify_archive(config['output'],expect_complete=result['status'] in ('completed','stopped','degraded'))
                     self.assertEqual(verified['ACKs'],len(points),result['error'])
                     self.assertEqual(result['delivery']['locally_confirmed_ACKs'],len(points),result['error'])
+                    diagnostics=[]
+                    if semantic_fault:
+                        for path in sorted((Path(config['output'])/'segments/sysmon').glob('*/process-observations.jsonl')):
+                            with path.open('rb') as stream:diagnostics.extend(json.loads(line) for line in stream)
                     report={'device_operations':False,'mode':mode,'result':result,'points':points,
                         'sysmon_packets':native,'wire_order':order,'SDK_warnings':warnings,'sysmon_channel':code_used,'physical':verified}
+                    report['sysmon_diagnostics']=diagnostics
+                    report['elapsed_s']=time.monotonic()-started
                     if save_evidence:
                         destination=HERE/'evidence'/mode;destination.parent.mkdir(exist_ok=True)
                         shutil.copytree(config['output'],destination)
@@ -338,6 +352,26 @@ class SysmonStopTests(unittest.TestCase):
         self.assertEqual(archiver.unarchive(raw),archiver.unarchive(expected))
         controls=[decode(p['decoded_payload']) for p in report['sysmon_packets'][-3:]]
         self.assertEqual(controls,[item['payload'] for item in FIXTURE['events'][1:]])
+
+    def test_projection_fault_during_stop_drains_quarantined_tail(self):
+        for mode,reason in (('target_exit_while_stopping','persistently missing'),
+                            ('bad_data_while_stopping','Invalid native Sysmon DATA')):
+            with self.subTest(mode=mode):
+                report=self.scenario(mode)
+                result=report['result'];state=result['sources']['sysmon']
+                self.assertEqual(result['status'],'failed')
+                self.assertEqual(result['error']['stage'],'sysmon.projection')
+                self.assertIn(reason,result['error']['reason'])
+                self.assertEqual(state['tail_integrity']['status'],'confirmed_drained')
+                self.assertEqual(state['source_messages_received'],state['source_messages_archived'])
+                self.assertEqual(state['source_messages_archived'],state['source_messages_fully_derived'])
+                self.assertEqual(state['source_observations'],1)
+                self.assertIn('local_cancelled',report['wire_order'])
+                self.assertLess(report['elapsed_s'],STOP_GRACE_S)
+                self.assertEqual({p['source'] for p in report['points']},PREFIX_SOURCES)
+                kinds=[entry.get('kind') for entry in report['sysmon_diagnostics']]
+                self.assertEqual(kinds.count('sysmon_projection_failed'),1)
+                self.assertEqual(kinds.count('sysmon_tail_quarantined'),2)
 
     def test_before_control_cancel_reply_overtakes_one_way_stop_and_loses_tail(self):
         report=self.scenario('before')

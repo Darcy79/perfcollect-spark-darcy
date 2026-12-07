@@ -292,6 +292,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         owner=ActivityReadOwner(read,budget=sdk.budget);owners[source]=owner
         closing=None
         idle_reported_at=None
+        sysmon_fault_reported=False
 
         async def close_owned():
             if startup_controls_done is not None:
@@ -320,6 +321,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                     await closing;break
                 item=await owner.poll(.02 if closing else .1,monitor_budget=closing is None)
                 if item is WAITING:
+                    if lean and source=='sysmon' and projectors[source].sysmon_expiry_delay()==0:
+                        await workers[source+'.raw'].run(projectors[source].expire_system_cpu)
                     if coreprofile:await check_coreprofile_idle()
                     if closing is not None and closing.done() and not owner.pending and not adapter.pending():await closing;break
                     continue
@@ -333,6 +336,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                 try:await workers[source+'.raw'].run(archive_item,source,kind,payload,observed,seq=state.confirmed_seq+1)
                 except BaseException as exc:owner.reject_delivery(exc);raise
                 owner.commit();raw_pending[source]=None;source_ready[source].set();progress(source)
+                if lean and source=='sysmon' and not sysmon_fault_reported and projectors[source].sysmon_failure is not None:
+                    sysmon_fault_reported=True
+                    fail(projectors[source].sysmon_failure,'sysmon.projection')
                 finished=time.perf_counter_ns()
                 counters=data_flow[source]
                 size=state.total_native_bytes-before
@@ -360,6 +366,8 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
         except Exception as exc:
             normal_end=closing is not None and (isinstance(exc,EOFError) or type(exc).__name__ in ('QueueShutDown','QueueShutDownError'))
             if not normal_end:
+                if source=='sysmon':
+                    projectors[source].sysmon_end_reason='Sysmon stream failed before system CPU pairing completed'
                 if (coreprofile_enabled and source=='app_frames' and raw_pending[source] is None
                         and not sdk.budget.failed.is_set()):
                     reason=getattr(exc,'code',None) or type(exc).__name__
@@ -391,18 +399,19 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                             state._file('source-status.jsonl').append(archive.pack(status))
                     archive.sources[source].finish_raw()
                 try:await workers[source+'.raw'].run(finish_raw)
-                except Exception as exc:fail(exc,source+'.raw_seal');archive.sources[source].raw_done=True
+                except Exception as exc:fail(exc,source+'.raw_seal')
             statuses[source]['status']='stopped' if first_error is None else 'ended_with_session_error'
             source_ready[source].set()
 
     async def derive(source,projector):
         state=archive.sources[source]
+        sysmon_fault_reported=False
         try:
             if lean:
-                while not state.raw_done:
+                while not state.raw_done and not raw_done.is_set():
                     source_ready[source].clear()
-                    if not state.raw_done:await source_ready[source].wait()
-                await workers[source+'.raw'].run(projector.finish)
+                    if not state.raw_done and not raw_done.is_set():await source_ready[source].wait()
+                if state.raw_done:await workers[source+'.raw'].run(projector.finish)
                 return
             while not state.raw_done or state.derived_seq<state.confirmed_seq:
                 if state.derived_seq<state.confirmed_seq:
@@ -412,6 +421,9 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                             with meter.span(source,'derive',entry['source_seq']):projector.process(entry)
                         return projector.source_unavailable
                     unavailable=await workers[source+'.derive'].run(work)
+                    if source=='sysmon' and not sysmon_fault_reported and projector.sysmon_failure is not None:
+                        sysmon_fault_reported=True
+                        fail(projector.sysmon_failure,'sysmon.projection')
                     if unavailable is not None and source=='app_frames' and coreprofile_enabled:
                         coreprofile_unavailable(unavailable['reason'])
                     elif unavailable is not None:
@@ -424,11 +436,17 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
                             source_stop[source].set()
                     progress(source)
                 else:
+                    if raw_done.is_set():return
                     source_ready[source].clear()
                     # Publish watermark before signaling. Recheck after clear
                     # so a coalesced cross-thread completion cannot be lost.
-                    if state.raw_done or state.derived_seq<state.confirmed_seq:continue
-                    await source_ready[source].wait()
+                    if state.raw_done or state.derived_seq<state.confirmed_seq or raw_done.is_set():continue
+                    delay=projector.sysmon_expiry_delay() if source=='sysmon' else None
+                    if delay is None:
+                        await source_ready[source].wait()
+                    else:
+                        try:await asyncio.wait_for(source_ready[source].wait(),delay)
+                        except TimeoutError:await workers[source+'.derive'].run(projector.expire_system_cpu)
             await workers[source+'.derive'].run(projector.finish)
         except Exception as exc:fail(exc,source+'.derive')
 
@@ -788,6 +806,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             async with asyncio.timeout(policy['stop_grace_s']):await asyncio.gather(*receivers,return_exceptions=True)
         except Exception as exc:fail(exc,'stop_grace')
         raw_done.set()
+        for ready in source_ready.values():ready.set()
         derive_deadline=asyncio.get_running_loop().time()+policy['derive_grace_s']
         try:
             async with asyncio.timeout_at(derive_deadline):await asyncio.gather(*derivers,return_exceptions=True)
@@ -863,6 +882,7 @@ async def run_continuous_metrics_owned(dvt,sdk,config,*,emit,validate_target,sto
             known_end=handoff.get('terminal_error') in (None,'EOFError','QueueShutDown','QueueShutDownError')
             complete=(handoff.get('retained_result') is None and not handoff.get('unsettled') and
                 handoff.get('cancel_requests')==0 and known_end and (tap_proof or service_proof) and
+                archive.sources[source].raw_done and
                 status['source_messages_received']==status['source_messages_archived'] and
                 not termination.get('source_error'))
             network=termination.get('network_read')

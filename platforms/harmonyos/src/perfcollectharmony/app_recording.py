@@ -404,6 +404,7 @@ class _Recording:
             disk_metrics, disk_timing = disk_observation
             if identity_reason is not None:
                 for key, metric in disk_metrics.items():
+                    metric.pop('native_window', None)
                     metric.update(value=None, raw=None, reason_code=identity_reason,
                                   window={'value': None, 'unit': 's', 'reason': identity_reason})
                     disk_timing[key]['observation'] = 'missing_no_interpolation'

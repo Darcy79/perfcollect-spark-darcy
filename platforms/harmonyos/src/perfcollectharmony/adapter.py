@@ -19,7 +19,7 @@ from .observability import CURRENT_OBSERVATION, ObservedStop
 from .device_info import OPTIONAL_METADATA_FIELDS, network_state_from_netsys, resolve_metadata, target_metadata
 from .app_labels import label_projection, diagnose_label_response
 from .sampling_rates import metric_timing
-from .process_disk_io import disk_descriptions
+from .process_disk_io import CPU_CAPACITY_KEY, cpu_capacity_metric, disk_descriptions
 from .battery_power import chip_power_capability
 from .label_evidence import label_query_record, LABEL_QUERY_CONTRACT
 from .metric_assurance import metric_assurance_catalog
@@ -256,6 +256,7 @@ class HarmonyAdapter:
         metrics.append(_metric({'value':None,'unit':'ns','scope':'unknown','source':'SP_daemon.fpsJitters',
                                 'source_version':'unknown','reason_code':'preflight_required'},'frame_intervals_ns'))
         metrics.extend(_metric(item, item['key']) for item in disk_descriptions())
+        metrics.append(_metric(cpu_capacity_metric('preflight_required'), CPU_CAPACITY_KEY))
         return {'adapter_id':ADAPTER_ID,'adapter_version':__version__,'contract_version':ADAPTER_CONTRACT,
             'platform':'harmonyos','native_contract_version':CONTRACT_VERSION,'mode':'batch',
             'batch_limit':10,'expected_source_period_ms':{'value':None,'reason':'current_device_not_probed'},

@@ -14,6 +14,7 @@ from itertools import chain
 from contextlib import ExitStack
 from metric_registry import event_samples
 from network_traffic import NetworkTraffic
+from platform_live import chart_timestamp
 
 
 def ensure_report_exports(report):
@@ -307,6 +308,7 @@ def chart_sample(sample, platform=None):
         sample = _with_game_frame_jank(sample)
     projected = {k: sample[k] for k in ('sample_id', 'source_timestamp', 'observation_mode',
                  'observation_source', 'frame_intervals_ns', 'frame_interval_observation') if k in sample}
+    projected['source_timestamp'] = chart_timestamp(sample)
     if 'frame_intervals_ns' not in projected and 'frame_intervals_ns' in (sample.get('payload') or {}):
         projected['frame_intervals_ns'] = sample['payload']['frame_intervals_ns']
     target = sample.get('target') or {}

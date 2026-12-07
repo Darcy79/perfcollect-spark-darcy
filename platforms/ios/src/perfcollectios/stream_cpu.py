@@ -131,6 +131,17 @@ def _window_overlap(start, end, proc_start, proc_end):
     return min(end, proc_end) - max(start, proc_start)
 
 
+def _qualified_overlap(system, process):
+    start, end = system
+    proc_start, proc_end = process
+    return 2*_window_overlap(start, end, proc_start, proc_end) >= max(end-start, proc_end-proc_start)
+
+
+def _row_window(row):
+    start, end = row.get("StartMachAbsTime"), row.get("EndMachAbsTime")
+    return (start, end) if _mach_window(start, end) else (None, None)
+
+
 def system_cpu_metric(row, process_window, last_end, *, first_window=False, missing_reason=None):
     """Normalize aggregate single-core loads only with corroborating per-core data."""
     metric = {"value": None, "display_name": "Device CPU utilization", "unit": "%", "scope": "device",
@@ -158,8 +169,7 @@ def system_cpu_metric(row, process_window, last_end, *, first_window=False, miss
         proc_start, proc_end = process_window["start"], process_window["end"]
         if not _mach_window(proc_start, proc_end):
             return missing("No valid process window to align with system CPU")
-        overlap = _window_overlap(start, end, proc_start, proc_end)
-        if 2*overlap < max(end-start, proc_end-proc_start):
+        if not _qualified_overlap((start, end), (proc_start, proc_end)):
             return missing("System CPU window does not sufficiently overlap the current process window")
     metric["native_window"] = {"clock_domain": "device.mach_absolute_time", "start": start,
                                "end": end, "unit": "ticks", "timebase": None}
@@ -184,8 +194,9 @@ def system_cpu_metric(row, process_window, last_end, *, first_window=False, miss
 class SystemCpuWindows:
     """Match one-use Mach windows from the current and previous Sysmon data packet."""
 
-    def __init__(self):
+    def __init__(self, *, wait_ns=2_000_000_000):
         self.target = None
+        self.wait_ns = wait_ns
         self.reset()
 
     def reset(self):
@@ -196,21 +207,26 @@ class SystemCpuWindows:
         self.last_end = None
         self.last_process = None
         self.invalid_window = False
+        self.waiting = {}
+        self.packet_process_windows = []
+        self.previous_process_windows = []
 
     def stage(self, rows, entry, target):
         if self.target != target:
             self.reset()
             self.target = target
         if not any("Processes" in row or "SystemCPUUsage" in row for row in rows):
-            return  # Heartbeats do not count as data packets.
+            return False  # Heartbeats do not count as data packets.
         self.recent = dict(sorted(self.current.items())[-8:])
         self.current = {}
+        self.previous_process_windows = self.packet_process_windows
+        self.packet_process_windows = [_row_window(row) for row in rows if "Processes" in row]
         self.invalid_window = False
         windows = []
         for index, row in enumerate(rows):
             if "SystemCPUUsage" in row:
-                start, end = row.get("StartMachAbsTime"), row.get("EndMachAbsTime")
-                if _mach_window(start, end):
+                start, end = _row_window(row)
+                if start is not None:
                     windows.append(((start, end), index, row))
                 else:
                     self.invalid_window = True
@@ -234,8 +250,73 @@ class SystemCpuWindows:
                 first["native_window"] = metric["native_window"]
                 conflict = ref, index
             self.current[window] = first, first_ref, first_index, conflict
+        return True
 
-    def match(self, process_window):
+    def _settlement(self, process, pending, metric):
+        ref, observed = pending
+        return {**metric, "matched_process_ref": ref,
+            "matched_process_window": {"clock_domain": "device.mach_absolute_time",
+                                       "start": process[0], "end": process[1], "unit": "ticks"},
+            "display_timestamp": {"clock_domain": "host.perf_counter", "value": observed, "unit": "ns"}}
+
+    @staticmethod
+    def _system_evidence(candidate):
+        metric, ref, index, conflict = candidate
+        result = {**metric, "native_ref": ref, "native_row_index": index}
+        if conflict is not None:
+            result["conflicting_native_ref"], result["conflicting_native_row_index"] = conflict
+        return result
+
+    def expire(self, now, *, reason=None):
+        result = []
+        for process, pending in list(self.waiting.items()):
+            if reason is not None or now >= pending[1] + self.wait_ns:
+                del self.waiting[process]
+                metric = system_cpu_metric(None, None, None,
+                    missing_reason=reason or "System CPU pairing deadline expired")
+                result.append(self._settlement(process, pending, metric))
+        return result
+
+    def resolve_waiting(self, observed):
+        expired = self.expire(observed)
+        waiting, self.waiting = self.waiting, {}
+        if not waiting:
+            return expired
+        # A regressed or unknown process clock cannot establish exclusivity.
+        process_clock_invalid = any(not _mach_window(*window) or window[1] <= self.last_process
+                                    for window in self.packet_process_windows)
+        process_windows = self.previous_process_windows + self.packet_process_windows
+        claims = {}
+        candidates = self.current if not process_clock_invalid and all(_mach_window(*p) for p in process_windows) else {}
+        for window, candidate in candidates.items():
+            if self.last_end is not None and window[0] < self.last_end:
+                continue
+            matching = [process for process in process_windows if _qualified_overlap(window, process)]
+            for process in set(matching).intersection(waiting):
+                exclusive = len(matching) == 1
+                claims.setdefault(process, []).append((window, candidate, exclusive))
+        resolutions = expired
+        for process, pending in sorted(waiting.items()):
+            choices = claims.get(process, ())
+            metric = None
+            if len(choices) == 1:
+                window, candidate, exclusive = choices[0]
+                if exclusive and (self.last_end is None or window[0] >= self.last_end):
+                    self.current.pop(window, None)
+                    self.recent.pop(window, None)
+                    self.last_end = window[1]
+                    metric = self._system_evidence(candidate)
+            if metric is None:
+                metric = system_cpu_metric(None, None, None,
+                    missing_reason="No unique eligible system CPU window in the next Sysmon data packet")
+            resolutions.append(self._settlement(process, pending, metric))
+        return resolutions
+
+    def clock_reset_due(self, process_window):
+        start, end = process_window["start"], process_window["end"]
+        return not _mach_window(start, end) or (self.last_process is not None and end < self.last_process)
+
+    def match(self, process_window, *, process_ref=None, observed_ns=None):
         start, end = process_window["start"], process_window["end"]
         if not _mach_window(start, end):
             self.reset()
@@ -254,7 +335,7 @@ class SystemCpuWindows:
             if self.last_end is not None and begin < self.last_end:
                 continue
             overlap = _window_overlap(begin, finish, start, end)
-            qualifies = 2*overlap >= max(finish-begin, end-start)
+            qualifies = _qualified_overlap(window, (start, end))
             if overlap <= 0 or (window != self.warmup and not qualifies):
                 continue
             score = (candidate[0]["value"] is not None,
@@ -262,9 +343,12 @@ class SystemCpuWindows:
             if best is None or score > best[0]:
                 best = score, window, candidate, qualifies
         if best is None:
+            if process_ref is not None and observed_ns is not None and len(self.waiting) < 8:
+                self.waiting[start, end] = process_ref, observed_ns
+                return None
             reason = "Invalid system CPU native window" if self.invalid_window else "No eligible overlapping system CPU window"
             return system_cpu_metric(None, None, None, missing_reason=reason)
-        _, window, (metric, ref, index, conflict), qualifies = best
+        _, window, candidate, qualifies = best
         for candidates in (self.recent, self.current):
             candidates.pop(window, None)
         if window == self.warmup:
@@ -272,7 +356,4 @@ class SystemCpuWindows:
         # A weakly overlapping warm-up point is diagnostic evidence only.
         if qualifies:
             self.last_end = window[1]
-        result = {**metric, "native_ref": ref, "native_row_index": index}
-        if conflict is not None:
-            result["conflicting_native_ref"], result["conflicting_native_row_index"] = conflict
-        return result
+        return self._system_evidence(candidate)
