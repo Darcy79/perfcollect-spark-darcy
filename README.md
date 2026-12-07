@@ -33,12 +33,11 @@ cd perfcollect-spark-darcy
 cd collector && uv run --no-project python main.py --web
 ```
 
-> 仓库为**私有**：`clone` 需要维护者授权访问；没有授权就直接找维护者要分发包 zip。
+> 仓库为**公开**：可直接 `clone`，也可从 Releases 下载分发包。
 
 > `PerfCollect.exe` 是原生 x64 窗口启动器，需与同目录的 Python 采集服务和网页资源配合使用。重建需要 LLVM 的 `clang.exe`、`lld-link.exe` 和 `llvm-rc.exe`，可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_desktop_launcher.ps1 -LlvmBin "LLVM的bin目录"`。运行 `PerfCollect.exe --diagnose` 可检查启动依赖，结果保存在本机 `docs-local/desktop-launcher-diagnostic.log`。
 > 生成分发包：项目根目录双击 `make_zip.bat`（或 `python tools/make_zip.py`），输出在 `share/`。
-> **分发包不走 GitHub**：仓库为私有，暂不对外发布 Release、也不提供网页下载。
-> 要包就找维护者直接拿 `perfcollect-cn-<版本>-<日期>.zip`。
+> **分发包从 Releases 下载**：在 [最新发布](https://github.com/Darcy79/perfcollect-spark-darcy/releases/latest) 选择附件中的 `perfcollect-cn-*.zip`。发布由维护者手动触发，不是每次推 `main` 都发。
 
 ## iOS公共工作台启动（源码环境）
 
@@ -450,8 +449,8 @@ python collector/main.py --web --output docs-local/harmony-replay
 
 首次安装需分发含更新功能的 ZIP。启动解压后的工作台，有新版本时点左上角 **New**，更新完成后自动重启。请在本机可写目录解压使用。
 
-**GitHub Releases 分发。** 推送到 main 并通过三端测试后，发布任务使用 GitHub 自动提供的令牌，把 ZIP 和 latest.json 上传到本仓库的同一份草稿 Release，再设为最新发布。首次下载请打开 [PerfCollect 最新发布](https://github.com/Darcy79/perfcollect-spark-darcy/releases/latest)，选择附件中的 perfcollect-cn ZIP。此后启动客户端即可检查更新。
+**GitHub Releases 分发。** 推 `main` 只跑三端测试，**不自动发布**。需要发版时，维护者在 Actions 里手动运行 `Tests`（可填 tag；留空则用 `build-<run号>`），发布任务用 GitHub 自动提供的令牌把 ZIP 和 latest.json 建成 Release 并设为最新。下载请打开 [PerfCollect 最新发布](https://github.com/Darcy79/perfcollect-spark-darcy/releases/latest)，选择附件中的 perfcollect-cn ZIP。此后启动客户端即可检查更新。
 
-**内网分发。** 为内部共享目录授予同事读取权限、发布账号写入权限。GitHub Actions 仓库变量 `PERFCOLLECT_UPDATE_SHARE` 填写该目录的 UNC 路径，并配置带 `perfcollect-release` 标签、安装 Python 和 PowerShell 7 的 Windows 自托管 runner。若同一目录通过内网 HTTPS 提供下载，可将 `PERFCOLLECT_UPDATE_SOURCE` 仓库变量设为其 HTTPS 目录地址。main 推送通过三端测试后，发布任务先上传 ZIP，再切换 latest.json。
+**内网分发。** 为内部共享目录授予同事读取权限、发布账号写入权限。GitHub Actions 仓库变量 `PERFCOLLECT_UPDATE_SHARE` 填写该目录的 UNC 路径，并配置带 `perfcollect-release` 标签、安装 Python 和 PowerShell 7 的 Windows 自托管 runner。若同一目录通过内网 HTTPS 提供下载，可将 `PERFCOLLECT_UPDATE_SOURCE` 仓库变量设为其 HTTPS 目录地址。手动运行发布任务后，先上传 ZIP，再切换 latest.json。
 
 手工打包也可使用 `python tools/make_zip.py --build 1 --update-source "<同事可读的完整共享路径或 HTTPS 目录>" --out "<本地输出目录>"`。发布编号递增，每次发布先复制 ZIP 再替换 latest.json。更新源的写入权限等同于发布新版程序的权限。

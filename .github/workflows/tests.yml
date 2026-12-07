@@ -1,11 +1,17 @@
 name: Tests
 
-# main 通过三端验证后，向已配置的分发渠道发布。
+# 推送到任何分支只跑测试，不自动发布。
+# 发布（打 tag + 建 Release）由用户明确要求后，手动触发本 workflow（可指定 tag）。
 on:
   push:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布 tag；留空则用 build-<run号>'
+        required: false
+        default: ''
 
 jobs:
   test:
@@ -126,7 +132,7 @@ jobs:
           python -B -m unittest test_core test_workspace_apps test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests test_sysmon_compact test_temperature_sidecar.TemperatureSidecarTests.test_two_second_committed_points_replay_and_seal_past_native_file_limit test_temperature_sidecar.TemperatureSidecarTests.test_reference_rejects_records_crossing_their_file_budget test_coreprofile_graphics.NativeRecordFilterTests test_coreprofile_graphics.OwnedCaptureTests.test_manual_entry_calls_native_batch_and_preserves_logical_record_positions
 
   publish-internal:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PERFCOLLECT_UPDATE_SHARE != ''
+    if: github.event_name == 'workflow_dispatch' && vars.PERFCOLLECT_UPDATE_SHARE != ''
     needs: [test, harmony, ios]
     runs-on: [self-hosted, Windows, perfcollect-release]
     concurrency:
@@ -161,7 +167,7 @@ jobs:
           [IO.File]::Move($pending, $current, $true)
 
   publish-github:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch'
     needs: [test, harmony, ios]
     runs-on: windows-latest
     permissions:
@@ -189,6 +195,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = $env:RELEASE_REPO
@@ -198,8 +205,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $releases = $list | ConvertFrom-Json
           $latest = $releases | Where-Object isLatest
-          if ($latest.tagName -match '^build-(\d+)$' -and [long]$Matches[1] -ge [long]$env:GITHUB_RUN_ID) { exit 0 }
-          $tag = "build-$env:GITHUB_RUN_ID"
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.Trim() } else { "build-$env:GITHUB_RUN_ID" }
+          if (-not $env:RELEASE_TAG -and $latest.tagName -match '^build-(\d+)$' -and [long]$Matches[1] -gt [long]$env:GITHUB_RUN_ID) { exit 0 }
           $output = Join-Path $env:RUNNER_TEMP update
           $manifest = Get-Content "$output/latest.json" -Raw | ConvertFrom-Json
           if (-not ($releases | Where-Object { $_.tagName -eq $tag -and $_.isDraft })) {
