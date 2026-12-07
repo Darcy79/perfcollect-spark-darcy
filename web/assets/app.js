@@ -271,7 +271,80 @@
   // ---------------- 图表联动（2026-08-14 优化项②） ----------------
   // 同一 group 的图表在鼠标悬停/点击时同步显示垂直线与 tooltip，便于纵向对比
   function enableLink(group) {
+    var el=document.getElementById('chart-fps');
+    var frame=el && echarts.getInstanceByDom(el);
+    if (frame && frame.group===group) {
+      if(frame.__androidLinks) return;
+      var linked=[];
+      document.querySelectorAll('.chart').forEach(function(node){
+        var instance=echarts.getInstanceByDom(node);
+        if(instance && instance.group===group) linked.push(instance);
+      });
+      frame.__androidLinks=true;
+      linkAndroidPointers(linked);
+      return;
+    }
     try { echarts.connect(group); } catch (e) {}
+  }
+
+  function projectAxisPointer(target, value) {
+    if (!Number.isFinite(value)) {
+      target.dispatchAction({type:'updateAxisPointer',currTrigger:'leave',escapeConnect:true});
+      return;
+    }
+    var dom=target.getDom(), model=target.getModel();
+    var gridModel=model && model.getComponent('grid');
+    if (!dom.clientWidth || !dom.clientHeight || !gridModel || !gridModel.coordinateSystem) return;
+    var grid=gridModel.coordinateSystem.getRect(), px=target.convertToPixel({xAxisIndex:0},value);
+    if (!Number.isFinite(px)) return;
+    target.dispatchAction({type:'updateAxisPointer',x:px,y:grid.y+grid.height/2,
+      axesInfo:[{axisDim:'x',axisIndex:0,value:value}],escapeConnect:true});
+  }
+
+  // Platform cards share elapsed time. Their independently sampled series do not
+  // share row indices. Bind as each chart mounts, including after a deferred draw.
+  function linkPlatformPointer(state, source) {
+    source.on('updateAxisPointer',function(event){
+      if (state.disposed || state.linkingPointer) return;
+      var axis=(event.axesInfo||[]).find(a => a.axisDim==='x' && !a.axisIndex);
+      var time=axis ? axis.value : NaN;
+      state.linkingPointer=true;
+      try {
+        state.cards.forEach(function(card){
+          // Leave also clears a mounted card that just scrolled out of view.
+          if (card.chart && card.chart!==source && (card.inView!==false || !Number.isFinite(time)) && !card.chart.isDisposed())
+            projectAxisPointer(card.chart,time);
+        });
+      } finally {state.linkingPointer=false;}
+    });
+  }
+
+  // Relate frame windows between report ticks to the nearest resource sample,
+  // including on a decimated Android report.
+  function linkAndroidPointers(charts) {
+    var updating=false;
+    charts.forEach(function(source) {
+      source.on('updateAxisPointer',function(event){
+        if(updating || !_catTimes.length) return;
+        var axis=(event.axesInfo||[]).find(function(a){return a.axisDim==='x' && !a.axisIndex;});
+        var framePoint=axis && source.__framePoints && nearestFramePoint(source.__framePoints,source.__frameTime(Number(axis.value)));
+        source.__frameHoverPoint=framePoint||null;
+        var sec=axis ? framePoint ? framePoint.time : Number(_catTimes[axis.value]) : NaN;
+        updating=true;
+        try {
+          charts.forEach(function(target){
+            if(target===source || target.isDisposed() || !target.__rangeSource) return;
+            if(!Number.isFinite(sec)){
+              projectAxisPointer(target,NaN);
+              return;
+            }
+            var point=target.__framePoints && nearestFramePoint(target.__framePoints,sec);
+            var value=point ? target.__frameX(point.time) : Math.round(timeToCategoryIndex(_catTimes,sec));
+            projectAxisPointer(target,value);
+          });
+        } finally {updating=false;}
+      });
+    });
   }
 
   // ---------------- 点击锁定贯穿线（2026-08-14 优化项④，v18 DOM 覆盖层方案） ----------------
@@ -282,6 +355,7 @@
   // 线用 DOM 元素画（独立于 ECharts），坐标换算失败时按像素比例兜底。
   var _pinCharts = [];
   var _pinIdx = null;
+  var _pinFramePoint = null;
   if(window.addEventListener)window.addEventListener('keydown',function(e){
     if(e.key==='Escape' && _pinIdx!==null)_pinUnlockAll();
   });
@@ -380,6 +454,13 @@
       dom.__pinBound = true;
 
       if (getComputedStyle(dom).position === 'static') dom.style.position = 'relative';
+      var pressedFrame=null;
+      dom.addEventListener('pointerdown',function(e) {
+        var shown=chart.__frameHoverPoint;
+        var x=e.clientX-dom.getBoundingClientRect().left;
+        pressedFrame=e.button===0 && shown && Math.abs(chart.__rangeSource.pixel(shown.time)-x)<2 ? shown : null;
+      },true);
+      dom.addEventListener('pointercancel',function(){pressedFrame=null;},true);
 
       // v43：事件链路不变（DOM click/dblclick，与 v42 及更早版本一致，
       // 保留"点空白也能锁定"等既有行为），仅把 legend 判定从"包围盒坐标变换"
@@ -397,8 +478,15 @@
         console.log('[PerfCollect] 点击 x=' + Math.round(x) + ' y=' + Math.round(y) +
                     ' → idx=' + idx + ' localX=' + Math.round(localX));
         if (idx === null || idx < 0) return;
-        if (pinClickTarget(_pinIdx, idx) === null) { console.log('[PerfCollect] 再点同点 → 解锁'); _pinUnlockAll(); }
-        else { console.log('[PerfCollect] 锁定 index=' + idx); _pinLockAll(idx); }
+        var frame=chart.__framePoints ? nearestFramePoint(chart.__framePoints,chart.__rangeSource.seconds(localX)) : null;
+        var hover=pressedFrame || chart.__frameHoverPoint;
+        pressedFrame=null;
+        if(frame && hover && Math.abs(chart.__rangeSource.pixel(hover.time)-localX)<2) {
+          frame=hover;
+          idx=Math.round(timeToCategoryIndex(_catTimes,frame.time));
+        }
+        if (_pinIdx===idx && (_pinFramePoint && _pinFramePoint.time)===(frame && frame.time)) _pinUnlockAll();
+        else _pinLockAll(idx,frame);
       });
       dom.addEventListener('dblclick', function () { console.log('[PerfCollect] 双击 → 解锁'); _pinUnlockAll(); });
     });
@@ -457,6 +545,10 @@
     // v58：用缓存的 _catTimes（显示类目）替代 getOption() 深拷贝
     if (!_catTimes.length) return null;
     var n = _catTimes.length;
+    if (chart.__framePoints) {
+      var point=nearestFramePoint(chart.__framePoints,chart.__rangeSource.seconds(x));
+      return point ? Math.round(timeToCategoryIndex(_catTimes,point.time)) : null;
+    }
     // v66：ECharts 5.5.0 正向换算中 {xAxisIndex:0} 会返回 null；
     // series/grid finder 可正确返回类目索引。反向 convertToPixel 仍保持 xAxis finder。
     var finders = [{ seriesIndex: 0 }, { gridIndex: 0 }];
@@ -489,8 +581,9 @@
     return current === next ? null : next;
   }
 
-  function _pinLockAll(idx) {
+  function _pinLockAll(idx,frame) {
     _pinIdx = idx;
+    _pinFramePoint = frame || null;
     _pinCharts.forEach(function (c) {
       if (!c) return;
       var dom = c.getDom();
@@ -505,7 +598,7 @@
       _pinPlaceLine(c, line, idx);
     });
     _pinShowData(idx, null);   // 浮层与蓝线共同吸附到命中的采样点
-    _pinNotify(_buildPinSnapshot(_pinRows[_pinFullIdx(idx)]));   // v52（需求 B）：锁定 → 通知快照条显示
+    _pinNotify(_buildPinSnapshot(_pinRows[_pinFullIdx(idx)],_pinFramePoint));
   }
 
   // 锁定时刻各模块数据浮层（仿 tooltip 样式，DOM 实现，独立于 ECharts tooltip 不与白线冲突）
@@ -541,11 +634,7 @@
   }
 
   var _PIN_FIELDS = {
-    'chart-fps':       function (r) { var f = r.fps || {}; return _pinSortParts([
-      [f.fps, 'FPS ' + formatFps(f.fps)],
-      [fpsMetric(r, 'jank_rate') != null ? fpsMetric(r, 'jank_rate') * 100 : null,
-       fpsMetric(r, 'jank_rate') != null ? 'Jank ' + (fpsMetric(r, 'jank_rate') * 100).toFixed(1) + '%' : null],
-    ]); },
+    'chart-fps': function(row, framePoint) { return framePinText(row, framePoint); },
     'chart-frametime': function (r) { var f = r.fps || {}; return _pinSortParts([
       [f.frame_p50_ms, 'P50 ' + f.frame_p50_ms + 'ms'],
       [fpsMetric(r, 'frame_p95_ms'), 'P95 ' + fpsMetric(r, 'frame_p95_ms') + 'ms'],
@@ -582,7 +671,17 @@
   // v54（可读性）：按模块分组多行——groups 顺序固定（FPS→帧时间→CPU→内存→网络→温度），
   // 组内仍按数值降序。返回 { t:'12.3s', groups:[{name,text},...], text:'...'(兼容拼接) }；
   // 无行数据/无任何有效指标返回 null。
-  function _buildPinSnapshot(row) {
+  function framePinText(row, point) {
+    if (!point) {
+      var points = androidFrameRow(row);
+      point = points[points.length - 1];
+    }
+    if (!point) return '';
+    function count(value) { return Number.isSafeInteger(value) ? value + ' 次' : '—'; }
+    return 'FPS ' + formatFps(point.fps) + ' · Jank ' + count(point.jank) + '，其中 BigJank ' + count(point.big);
+  }
+
+  function _buildPinSnapshot(row, framePoint) {
     if (!row) return null;
     var f = row.fps || {}, c = row.cpu || {}, m = row.mem || {}, n = row.net || {}, th = row.therm || {};
     // 每项 [数值, 文本]；数值仅用于组内排序（与 _pinSortParts 同口径），null 项过滤
@@ -591,12 +690,10 @@
       arr.sort(function (a, b) { return b[0] - a[0]; });
       return arr.length ? { name: name, text: arr.map(function (it) { return it[1]; }).join(' · ') } : null;
     }
-    var fpsG = [], ftG = [], cpuG = [], memG = [], netG = [], tempG = [];
-    push(fpsG, f.fps, 'FPS ' + formatFps(f.fps));
-    var jankRate = fpsMetric(row, 'jank_rate');
+    var ftG = [], cpuG = [], memG = [], netG = [], tempG = [];
+    var frameText = framePinText(row, framePoint);
     var frameP95 = fpsMetric(row, 'frame_p95_ms');
     var frameMax = fpsMetric(row, 'frame_max_ms');
-    if (jankRate != null) push(fpsG, jankRate * 100, 'Jank ' + (jankRate * 100).toFixed(1) + '%');
     push(ftG, f.frame_p50_ms, 'P50 ' + f.frame_p50_ms + 'ms');
     push(ftG, frameP95, 'P95 ' + frameP95 + 'ms');
     push(ftG, frameMax, 'Max ' + frameMax + 'ms');
@@ -610,12 +707,13 @@
     push(tempG, th.temp_c, th.temp_c + '°C');
     push(tempG, th.voltage_v, th.voltage_v + 'V');
 
-    var groups = [group('FPS', fpsG), group('帧时间', ftG), group('CPU', cpuG),
+    var groups = [frameText ? {name:'帧率与卡顿', text:frameText} : null, group('帧时间', ftG), group('CPU', cpuG),
                   group('内存', memG), group('网络', netG), group('温度', tempG)]
                  .filter(Boolean);
     if (!groups.length) return null;
-    var t = row.t_ms != null ? (row.t_ms / 1000).toFixed(1) + 's' : '';
-    return { t: t, t_ms: row.t_ms, groups: groups,
+    var timeMs = framePoint ? framePoint.time * 1000 : row.t_ms;
+    var t = timeMs != null ? (timeMs / 1000).toFixed(1) + 's' : '';
+    return { t: t, t_ms: timeMs, groups: groups,
              text: groups.map(function (g) { return g.text; }).join(' · ') };
   }
   function _pinShowData(idx, localX) {
@@ -627,7 +725,8 @@
       if (!c) return;
       var dom = c.getDom();
       var fn = _PIN_FIELDS[dom.id];
-      var t = row.t_ms != null ? (row.t_ms / 1000).toFixed(1) + 's' : '';
+      var t = _pinFramePoint && c.__framePoints ? _pinFramePoint.time.toFixed(1)+'s' :
+        row.t_ms != null ? (row.t_ms / 1000).toFixed(1) + 's' : '';
 
       // ① 标题行右侧数据卡（V22 效果，稳定常驻展示）
       var card = dom.parentElement;
@@ -641,7 +740,7 @@
               pd.className = 'pin-data';
               head.appendChild(pd);
             }
-            pd.textContent = '📌 t=' + t + ' ' + fn(row);
+            pd.textContent = '📌 t=' + t + ' ' + fn(row,_pinFramePoint);
             pd.style.display = 'inline-block';
           } else if (pd) {
             pd.style.display = 'none';
@@ -657,7 +756,7 @@
         tip.className = 'pin-tip';
         dom.appendChild(tip);
       }
-      tip.textContent = 't=' + t + '\n' + fn(row);
+      tip.textContent = 't=' + t + '\n' + fn(row,_pinFramePoint);
       tip.style.display = 'block';
       _pinPlaceTip(c, tip, idx, localX);   // v58：抽成独立函数，缩放后复用重定位
     });
@@ -670,7 +769,7 @@
     var x = (typeof localX === 'number' && isFinite(localX)) ? Math.round(localX) : null;
     if (x === null) {
       try {
-        var px = chart.convertToPixel({ xAxisIndex: 0 }, idx);
+        var px = pinPixel(chart,idx);
         if (typeof px === 'number' && isFinite(px)) x = px;
       } catch (e) {}
     }
@@ -685,10 +784,19 @@
     tip.style.left = left + 'px';
   }
 
+  function pinPixel(chart,idx) {
+    var axisValue=idx;
+    if(chart.__framePoints) {
+      var row=_pinRows[_pinFullIdx(idx)];
+      axisValue=chart.__frameX(_pinFramePoint ? _pinFramePoint.time : row ? row.t_ms/1000 : Number(_catTimes[idx]));
+    }
+    return chart.convertToPixel({xAxisIndex:0},axisValue);
+  }
+
   function _pinPlaceLine(chart, line, idx) {
     var x = null;
     try {
-      var px = chart.convertToPixel({ xAxisIndex: 0 }, idx);
+      var px = pinPixel(chart,idx);
       if (typeof px === 'number' && isFinite(px)) x = px;
     } catch (e) {}
     if (x === null) {
@@ -703,6 +811,7 @@
   function _pinUnlockAll() {
     clearChartRange();
     _pinIdx = null;
+    _pinFramePoint = null;
     document.querySelectorAll('.pin-line').forEach(function (l) { l.style.left = '-9999px'; });
     document.querySelectorAll('.pin-tip').forEach(function (tip) { tip.style.display = 'none'; });
     document.querySelectorAll('.pin-data').forEach(function (pd) { pd.style.display = 'none'; });
@@ -815,6 +924,8 @@
       var chart = el._chart;
       var opt = chart.getOption();
       var data = (opt.series && opt.series[0] && opt.series[0].data) || [];
+      var framePoints = chart.__framePoints;
+      if (framePoints) data = framePoints.map(p => p.fps);
       var canvas = el.querySelector('.pd-wave');
       if (!canvas) return;
       var w = canvas.clientWidth || el.clientWidth || 0;
@@ -845,7 +956,10 @@
       for (var j = 0; j < data.length; j++) {
         var vv = data[j];
         if (typeof vv !== 'number' || !isFinite(vv)) { first = true; continue; }
-        var x = w * (j / (data.length - 1));
+        var fraction = framePoints
+          ? (chart.__frameX(framePoints[j].time) - opt.xAxis[0].min) / (opt.xAxis[0].max - opt.xAxis[0].min || 1)
+          : j / (data.length - 1 || 1);
+        var x = w * fraction;
         var y = h - 2 - (vv - lo) / span * (h - 4);
         if (first) { ctx.moveTo(x, y); first = false; }
         else ctx.lineTo(x, y);
@@ -890,8 +1004,20 @@
     _dz.charts.forEach(function (c) {
       try {
         // animation:false → 缩放无过渡动画，拖动即时生效不滞后（v29）
-        c.dispatchAction({ type: 'dataZoom', dataZoomIndex: 0,
-                           start: _dz.start, end: _dz.end, animation: false });
+        var start=_dz.start,end=_dz.end;
+        if(c.__framePoints && _catTimes.length) {
+          var windowIdx=zoomCategoryWindow(_catTimes.length,start,end);
+          // The visible Android category axis rounds its end points and leaves
+          // half a band on each edge. Include exactly those bands on the data axis.
+          c.dispatchAction({type:'dataZoom',batch:[
+            {dataZoomIndex:1,start:start,end:end},
+            {dataZoomIndex:0,start:100*Math.round(windowIdx.start)/_catTimes.length,
+              end:100*(Math.round(windowIdx.end)+1)/_catTimes.length}
+          ],escapeConnect:true,animation:false});
+          return;
+        }
+        c.dispatchAction({type:'dataZoom',dataZoomIndex:0,start:start,end:end,
+                          escapeConnect:true,animation:false});
       } catch (e) {}
     });
     _refreshPinAfterZoom();   // v58（任务1）：缩放/平移后重算锁定蓝线位置，所见=所报
@@ -912,14 +1038,20 @@
     _pinCharts.forEach(function (c) {
       if (!c) return;
       var dom = c.getDom();
+      var within=visible;
+      if(c.__framePoints && _pinFramePoint) {
+        var bounds=c.getModel().getComponent('xAxis',0).axis.scale.getExtent();
+        var position=c.__frameX(_pinFramePoint.time);
+        within=position>=bounds[0] && position<=bounds[1];
+      }
       var line = dom.querySelector('.pin-line');
       if (line) {
-        if (visible) { _pinPlaceLine(c, line, _pinIdx); line.style.display = ''; }
+        if (within) { _pinPlaceLine(c, line, _pinIdx); line.style.display = ''; }
         else line.style.left = '-9999px';   // 窗口外 → 隐藏蓝线
       }
       var tip = dom.querySelector('.pin-tip');
       if (tip) {
-        if (visible) { tip.style.display = 'block'; _pinPlaceTip(c, tip, _pinIdx, null); }
+        if (within) { tip.style.display = 'block'; _pinPlaceTip(c, tip, _pinIdx, null); }
         else tip.style.display = 'none';
       }
     });
@@ -1066,7 +1198,6 @@
     }
     if (device.connection && device.connection.label) {
       lines.push({ label: '连接', value: device.connection.label });
-      if (device.connection.network_note) lines.push({ label: '网络口径', value: device.connection.network_note });
     }
     // ② 芯片行（硬件型号 / 主频先组，核数仅在有芯片信息时追加）
     var chip = [];
@@ -1187,7 +1318,7 @@
   // cannot move a statistic. Keep separate FPS sources and their scope labels intact.
   var reportMetricOrder = [
     /^fps\.coreprofile_system_graphics$/, /^fps\.object_/, /^fps$/, /^fps\./,
-    /^jank$/, /^big_jank$/, /^jank_rate$/, /^stutter(?:\.|$)/,
+    /^jank$/, /^big_jank$/, /^stutter(?:\.|$)/,
     /^frame_p95_ms$/, /^low1$/, /^low5$/,
     /^cpu[._]/, /^(mem_|memory\.)/, /^(therm_|temperature\.)/
   ];
@@ -1464,56 +1595,280 @@
     return Array.isArray(axis) ? axis.map(styleOne) : styleOne(axis);
   }
 
-  function metricOption(spec) {
+  function metricDatum(value) {
+    return Array.isArray(value) ? value[1] : value;
+  }
+
+  var metricTickNumber;
+
+  // Peaks and the 95% test use every observation. Only the choice of the
+  // transition constant is approximate; sorting at most 65 values per series
+  // avoids a full-array copy/sort on report open.
+  function profileMetricAxis(lines, extremaOnly) {
+    var peak = -Infinity, peakIndex = -1, peakIndices = [], minIndices = [], minimum = Infinity;
+    var summaries = [];
+    for (var line of lines) {
+      var data = line.data, read = line.read || metricDatum;
+      var count = 0, linePeak = -Infinity, index = -1, lineMin = Infinity, minIndex = -1, minPositive = Infinity;
+      for (var i = 0; i < data.length; i++) {
+        var value = read(data[i]);
+        if (!Number.isFinite(value)) continue;
+        count++;
+        if (value < lineMin) { lineMin = value; minIndex = i; }
+        if (value > 0 && value < minPositive) minPositive = value;
+        if (value > linePeak) { linePeak = value; index = i; }
+      }
+      peakIndices.push(index);
+      minIndices.push(minIndex);
+      minimum = Math.min(minimum, lineMin);
+      if (linePeak > peak) { peak = linePeak; peakIndex = index; }
+      if (!count || extremaOnly) continue;
+      summaries.push({data:data, read:read, count:count, peak:linePeak, minPositive:minPositive});
+    }
+    if (peakIndex < 0) return null;
+    if (extremaOnly) return {peak:peak, min:minimum, peakIndices:peakIndices, minIndices:minIndices};
+    // Use the same threshold across all curves on this axis, but count each
+    // separately: a sparse sustained high series must not be diluted by peers.
+    var cutoff = peak / 8;
+    var auto = minimum >= 0 && summaries.some(s => s.peak === peak && s.count >= 20 && s.minPositive <= cutoff);
+    if (auto) {
+      for (var s of summaries) {
+        if (s.peak <= cutoff) continue;
+        var high = 0;
+        for (var n = 0; n < s.data.length; n++) {
+          var v = s.read(s.data[n]);
+          if (Number.isFinite(v) && v > cutoff && ++high > s.count * .05) { auto = false; break; }
+        }
+        if (!auto) break;
+      }
+    }
+    // Keep references to the existing raw series only until the first log
+    // render. A chart that opens linear need not sample or sort typical values.
+    var canLog = minimum >= 0 && peak > 0;
+    return {peak:peak, peakIndex:peakIndex, peakIndices:peakIndices, auto:auto,
+      min:minimum, minIndices:minIndices,
+      canLog:canLog, k:canLog ? null : 0, logInputs:canLog ? summaries : null};
+  }
+
+  function logAxisConstant(profile) {
+    if (profile.k !== null) return profile.k;
+    var k = 0, cutoff = profile.peak / 8;
+    for (var series of profile.logInputs) {
+      if (series.minPositive === Infinity) continue;
+      var middle = series.minPositive;
+      if (series.peak !== middle) {
+        var sample = [], stride = Math.max(1, Math.ceil(series.data.length / 65));
+        for (var j = 0; j < series.data.length; j += stride) {
+          var sampled = series.read(series.data[j]);
+          if (sampled > 0 && Number.isFinite(sampled) && (!profile.auto || sampled <= cutoff)) sample.push(sampled);
+        }
+        sample.sort((a,b) => a-b);
+        if (sample.length) middle = sample[sample.length >> 1];
+      }
+      k = Math.max(k, middle);
+    }
+    if (k > 0) {
+      var magnitude = Math.pow(10, Math.floor(Math.log10(k)));
+      var rounded = [1,2,3,5,10].reduce((best,v) =>
+        Math.abs(v * magnitude - k) < Math.abs(best - k) ? v * magnitude : best, magnitude);
+      if (rounded > 0 && Number.isFinite(rounded)) k = rounded;
+    }
+    profile.k = Number.isFinite(profile.peak / k) ? k : 0;
+    profile.canLog = profile.k > 0;
+    profile.logInputs = null;
+    return profile.k;
+  }
+
+  // Resolving the available views must not sample data for a mode we may never draw.
+  function availableAxisMode(profile, requested) {
+    if (requested === 'capped') return profile && profile.auto ? 'capped' : 'linear';
+    return profile && profile.canLog && (requested === 'symlog' || (requested !== 'linear' && profile.auto))
+      ? 'symlog' : 'linear';
+  }
+
+  function metricAxisMode(profile, requested) {
+    var mode = availableAxisMode(profile, requested);
+    return mode === 'symlog' && !logAxisConstant(profile) ? 'linear' : mode;
+  }
+
+  function applyScaleToAxis(axis, profile, mode) {
+    // ECharts merges axes on update. Restore both bounds and the unit formatter
+    // when returning from a capped/logarithmic view to the physical scale.
+    if (profile && profile.min < 0 && axis.min === 0) axis.min = null;
+    if (axis.max == null) axis.max = null;
+    axis.interval = null;
+    axis.axisLabel = Object.assign({hideOverlap:false}, axis.axisLabel,
+      {formatter:axis.axisLabel && axis.axisLabel.formatter || null});
+    var identity = v => v;
+    if (mode === 'linear') return {plot:identity, limit:null};
+    if (mode === 'capped') {
+      var limit = profile.peak / 8;
+      if (axis.minInterval === 1) limit = Math.ceil(limit);
+      axis.max = limit;
+      axis.name = axis.name ? axis.name + ' · 限幅' : '限幅';
+      return {plot:identity, limit:limit};
+    }
+    var k = profile.k;
+    var plot = v => Math.log1p(v / k) / Math.LN2;
+    var unit = Math.pow(10, Math.floor(Math.log10(profile.peak)) - 1);
+    var roundedTop = Math.ceil(profile.peak / unit) * unit;
+    var ceiling = Number.isFinite(roundedTop / k) ? Math.max(profile.peak, roundedTop) : profile.peak;
+    if (axis.minInterval === 1) ceiling = Math.ceil(ceiling);
+    var top = plot(ceiling);
+    var originalFormat = axis.axisLabel.formatter;
+    axis.min = 0;
+    axis.max = top;
+    axis.interval = Math.max(1, Math.ceil(top / 5));
+    axis.name = axis.name ? axis.name + ' · 保零对数' : '保零对数';
+    axis.axisLabel.hideOverlap = true;
+    axis.axisLabel.formatter = function (tick) {
+      var raw = tick === top ? ceiling : k * Math.expm1(tick * Math.LN2);
+      var value = Number(raw.toPrecision(12));
+      if (typeof originalFormat === 'function') return originalFormat(value);
+      if (!metricTickNumber) metricTickNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:5});
+      return metricTickNumber.format(value);
+    };
+    return {plot:plot, limit:null};
+  }
+
+  function networkPeak(line, profile) {
+    if (profile !== undefined) return profile ? Math.max(0, profile.peak) : 0;
+    var peak = 0;
+    for (var point of line.data) {
+      var value = metricDatum(point);
+      if (Number.isFinite(value) && value > peak) peak = value;
+    }
+    return peak;
+  }
+
+  function networkTick(value) {
+    if (value && (Math.abs(value) < 0.0001 || Math.abs(value) >= 1e9))
+      return Number(value.toPrecision(6)).toExponential().replace('e+', 'e');
+    if (!metricTickNumber) metricTickNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:5});
+    return metricTickNumber.format(value);
+  }
+
+  function networkRateAxes(lines, profiles) {
+    var peaks = lines.map((line, i) => networkPeak(line, profiles?.[i]));
+    var strong = Math.max(...peaks), weak = Math.min(...peaks);
+    var ratio = weak > 0 ? strong / weak : 1, multiplier = 1;
+    if (ratio >= 8) {
+      // Keep the weaker peak at most one third as high as the stronger one.
+      var limit = Number.isFinite(ratio) ? ratio / 3 : Math.min(Number.MAX_VALUE, strong / 3 / weak);
+      var unit = Math.pow(10, Math.floor(Math.log10(limit)));
+      multiplier = unit * ([5, 2, 1].find(n => n * unit <= limit) || 1);
+    }
+    var span = strong || 1;
+    var target = span / 5 || span;
+    var magnitude = Math.pow(10, Math.floor(Math.log10(target))) || Number.MIN_VALUE;
+    var step = magnitude * ([1, 2, 5, 10].find(n => n * magnitude >= target) || 10);
+    var count = Math.ceil(span / step);
+    var top = Math.max(span, count * step);
+    if (!Number.isFinite(top)) { top = span; step = top / count; }
+    return lines.map(function(line, index) {
+      var factor = peaks[index] < strong ? multiplier : 1;
+      var title = line.rateDirection + ' KB/s';
+      if (factor > 1) title += ' · 刻度放大 ×' + (factor >= 1e9 ? networkTick(factor) : factor);
+      return metricAxisStyle({type:'value', position:index?'right':'left', min:0,
+        max:top / factor, interval:Math.max(Number.MIN_VALUE, step / factor),
+        name:title, nameLocation:'end', nameGap:10,
+        nameTextStyle:{color:line.color,fontSize:10,align:index?'right':'left'},
+        axisLabel:{color:line.color,fontSize:10,formatter:networkTick}, splitLine:{show:index===0}});
+    });
+  }
+
+  function metricOption(spec, state) {
     var opt = baseOption(spec.zoom);
     if (spec.xAxis) opt.xAxis = spec.xAxis;
     if (spec.yAxis) opt.yAxis = spec.yAxis;
     opt.xAxis = metricAxisStyle(opt.xAxis);
     opt.yAxis = metricAxisStyle(opt.yAxis);
-    // ECharts loses its value extent when every legend entry is deselected.
-    // Keep an empty grid readable without adding dummy observations.
-    if (spec.yAxis && !Array.isArray(spec.yAxis) && spec.yAxis.min === 0 && spec.yAxis.max == null) {
-      var fallbackMax = 1;
-      (spec.series || []).forEach(function (series) {
-        (series.data || []).forEach(function (row) {
-          var value = Array.isArray(row) ? row[1] : row;
-          if (typeof value === 'number' && isFinite(value)) fallbackMax = Math.max(fallbackMax, value);
-        });
-      });
-      opt.yAxis = Object.assign({}, opt.yAxis, {max: function (extent) {
-        return isFinite(extent.max) ? null : fallbackMax;
-      }});
-    }
     var networkAxes = ['下行','上行'].map(function(direction) {
       return (spec.series||[]).find(function(line){return line.rateDirection===direction;});
     });
-    if (networkAxes.every(Boolean)) {
-
-      opt.legend=Object.assign({},opt.legend,{right:106});
-      opt.yAxis=networkAxes.map(function(line,index) {
-        return metricAxisStyle({type:'value',position:index?'right':'left',min:0,
-          name:line.rateDirection+' KB/s',nameLocation:'end',nameGap:10,
-          nameTextStyle:{color:line.color,fontSize:10},axisLabel:{color:line.color,fontSize:10},
-          splitLine:{show:index===0}});
-      });
+    var dualNetwork = networkAxes.every(Boolean);
+    if (dualNetwork) {
+      opt.yAxis = networkRateAxes(networkAxes, spec.axisProfiles);
+      // Keep the legend on the line above the axis titles, even in a narrow card.
+      opt.legend = Object.assign({}, opt.legend, {top:1, right:GRID_PAD.right, padding:[0,5]});
     }
     opt.series = (spec.series || []).map(function (s) {
       var color = s.color || (s.lineStyle && s.lineStyle.color);
       return Object.assign({}, baseLine, s, {
-        yAxisIndex: networkAxes.every(Boolean) ? networkAxes.indexOf(s) : (s.yAxisIndex||0),
+        yAxisIndex: dualNetwork ? networkAxes.indexOf(s) : (s.yAxisIndex||0),
         color: color,
         lineStyle: Object.assign({}, baseLine.lineStyle, s.lineStyle, {color: color}),
         connectNulls: false,
         emphasis: {disabled: true}
       });
     });
-    opt.tooltip.formatter = function (params) { return axisTooltipHtml(opt.series, params); };
+    var axes = [].concat(opt.yAxis), profiles = [], modes = [];
+    axes.forEach(function (axis, index) {
+      var lines = opt.series.filter(s => s.yAxisIndex === index);
+      var eligible = spec.frameTimeMs && spec.scaleEligible && !networkAxes.some(Boolean);
+      var profile = eligible ? (spec.axisProfiles && index in spec.axisProfiles
+        ? spec.axisProfiles[index] : profileMetricAxis(lines)) : null;
+      profiles.push(profile);
+      var mode = metricAxisMode(profile, spec.axisMode);
+      modes.push(mode);
+      var scale = eligible ? applyScaleToAxis(axis, profile, mode) : null;
+      // X dataZoom filters the series before ECharts computes this extent.
+      // Keep the report's scale transform and apply it to the visible extent.
+      if (spec.frameTimeMs && spec.zoom && mode !== 'linear') {
+        var fullMax = axis.max;
+        axis.max = extent => Number.isFinite(extent.max)
+          ? Math.min(fullMax, Math.max(1, Math.ceil(extent.max))) : 1;
+        axis.interval = null;
+      }
+      if (mode === 'capped') {
+        var limit = scale.limit;
+        lines.forEach(function (line) {
+          var peaks = [];
+          line.data.forEach(function (point, i) {
+            if (metricDatum(point) > limit) peaks.push({coord:[Array.isArray(point) ? point[0] : i, limit]});
+          });
+          line.markPoint = {silent:true, animation:false, symbol:'triangle', symbolSize:6,
+            symbolOffset:[0,3], label:{show:false}, data:peaks};
+        });
+        return;
+      }
+      if (mode === 'linear') {
+        if (axis.min === 0 && axis.max == null) {
+          // A legend with no visible series needs a real fallback extent.
+          var bounds = profile || spec.axisProfiles?.[index];
+          var fallback = bounds && !(spec.frameTimeMs && spec.zoom) ? Math.max(1, bounds.peak) : 1;
+          var signed = bounds && bounds.min < 0;
+          if (!bounds) lines.forEach(line => line.data.forEach(raw => {
+            var value = metricDatum(raw);
+            if (Number.isFinite(value) && value < 0) signed = true;
+            if (Number.isFinite(value) && value > fallback) fallback = value;
+          }));
+          if (signed) axis.min = null;
+          axis.max = extent => Number.isFinite(extent.max) ? null : fallback;
+        }
+        return;
+      }
+
+      var plot = scale.plot;
+      lines.forEach(function (line) {
+        line.data = line.data.map(point => {
+          var value = metricDatum(point);
+          if (!Number.isFinite(value)) return point;
+          return Array.isArray(point) ? [point[0], plot(value)] : plot(value);
+        });
+      });
+    });
+    if (state) { state.axes = modes; state.profiles = profiles; }
+    // All hover values come from the input series, including independently
+    // timed observations on the two network axes.
+    var tooltipSeries = spec.frameTimeMs ? spec.series.map(function (line) {
+      return Object.assign({}, line, {valueFormatter:line.valueFormatter || (ms => ms.toFixed(2)+' ms')});
+    }) : spec.series;
+    opt.tooltip.formatter = function (params) { return axisTooltipHtml(tooltipSeries, params); };
     return opt;
   }
 
-  function glowSegments(seriesModel) {
-    // ECharts' line renderer uses this packed, zoom-filtered pixel layout.
-    var pixels = seriesModel.getData().getLayout('points') || [];
+  function glowSegments(pixels) {
     var segments = [], current = [];
     for (var i=0; i+1<pixels.length; i+=2) {
       var x=pixels[i], y=pixels[i+1];
@@ -1590,8 +1945,10 @@
     ctx.save(); ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.width, rect.height); ctx.clip();
     model.eachSeries(function(seriesModel) {
       var series = state.series[seriesModel.seriesIndex];
-      if (!series || !series.color) return;
-      paintGlowSegments(ctx, glowSegments(seriesModel), rect.y + rect.height, series.color);
+      if (seriesModel.subType !== 'line' || !series || !series.color) return;
+      var pixels = chart.__perfAxisMotion?.lines.get(seriesModel.id)?.points ||
+        seriesModel.getData().getLayout('points') || [];
+      paintGlowSegments(ctx, glowSegments(pixels), rect.y + rect.height, series.color);
     });
     ctx.restore();
     var output = canvas.getContext('2d');
@@ -1602,12 +1959,175 @@
   }
 
   var glowHookRegistered = false;
+  var axisMotionDuration = 240;
+
+  function metricPolylines(chart, visit) {
+    chart.getModel().eachSeries(function (series) {
+      if (series.subType !== 'line') return;
+      chart.getViewOfSeriesModel(series).group.traverse(function (element) {
+        if (element.type === 'ec-polyline' && element.shape.points) visit(series.id, element);
+      });
+    });
+  }
+
+  function stopAxisMotion(chart) {
+    var motion = chart.__perfAxisMotion;
+    if (!motion) return;
+    chart.getZr().animation.off('frame', motion.frame);
+    motion.lines.forEach(function (line) {
+      if (line.element.shape.points === line.points) line.element.setShape('points', line.to);
+    });
+    chart.__perfAxisMotion = null;
+    chart.__perfGlowPaintedKey = null;
+  }
+
+  function startAxisMotion(chart, previous) {
+    var lines = new Map();
+    metricPolylines(chart, function (id, element) {
+      var from = previous.get(id), to = element.shape.points;
+      if (!from || from.length !== to.length) return;
+      var moved = false;
+      for (var i = 0; i < to.length; i += 2) {
+        if (from[i] !== to[i] && !(Number.isNaN(from[i]) && Number.isNaN(to[i]))) return;
+        if (Number.isFinite(from[i+1]) && Number.isFinite(to[i+1]) && from[i+1] !== to[i+1]) moved = true;
+      }
+      if (!moved) return;
+      lines.set(id, {element:element, from:from, to:to, points:to.slice()});
+    });
+    if (!lines.size) return;
+    var start = performance.now();
+    function interpolate(progress) {
+      lines.forEach(function (line) {
+        for (var i = 1; i < line.to.length; i += 2) {
+          var from = line.from[i], to = line.to[i];
+          if (Number.isFinite(from) && Number.isFinite(to)) line.points[i] = from + (to - from) * progress;
+        }
+        line.element.setShape('points', line.points);
+      });
+    }
+    function frame() {
+      var progress = (performance.now() - start) / axisMotionDuration;
+      if (progress >= 1) stopAxisMotion(chart);
+      else interpolate(progress);
+      chart.__perfGlowPaintedKey = null;
+      paintMetricGlow(chart);
+    }
+    chart.__perfAxisMotion = {lines:lines, frame:frame};
+    interpolate(0);
+    // ZRender dispatches frame before flushing the canvas. Both layers use
+    // the same interpolated points in that paint.
+    chart.getZr().animation.on('frame', frame);
+  }
+
+  function frameTimeViewport(model, scaleState) {
+    var zoom = model.getComponent('dataZoom');
+    var grid = model.getComponent('grid');
+    var axis = model.getComponent('yAxis');
+    if (!grid || !axis) return null;
+    var rect = grid.coordinateSystem.getRect();
+    var extent = axis.axis.scale.getExtent();
+    var slope = -rect.height / (extent[1] - extent[0]);
+    var logConstant = scaleState.axes[0] === 'symlog' ? scaleState.profiles[0].k : 0;
+    var intercept = rect.y - extent[1] * slope;
+    return {range:zoom ? zoom.getPercentRange().join(':') : null, extent:extent.slice(), axis:axis,
+      slope:slope, intercept:intercept, logConstant:logConstant,
+      project:raw => intercept + slope * (logConstant ? Math.log1p(raw / logConstant) / Math.LN2 : raw)};
+  }
+
+  function frameTimeAxisMotion(chart, model, manualSource) {
+    var before = chart.__perfFrameTimeViewport;
+    var frameTimeScale = chart.__perfGlowSpec.frameTimeScale;
+    if (!before && !frameTimeScale) return;
+    var next = frameTimeScale ? frameTimeViewport(model, frameTimeScale) : null;
+    chart.__perfFrameTimeViewport = next;
+    var zr = chart.getZr();
+    if (chart.__perfFrameTimeExitTicks) {
+      zr.remove(chart.__perfFrameTimeExitTicks);
+      chart.__perfFrameTimeExitTicks = null;
+    }
+    if (!next) return;
+    next.revision = chart.__perfGlowRevision;
+    var ticks = new Map();
+    chart.getViewOfComponentModel(next.axis).group.traverse(function (element) {
+      if (typeof element.anid === 'string' && /^(label_|line_)/.test(element.anid)) {
+        ticks.set(element.anid, {element:element, style:Object.assign({}, element.style),
+          shape:element.shape && Object.assign({}, element.shape),
+          x:element.x, y:element.y, rotation:element.rotation});
+      }
+    });
+    next.ticks = ticks;
+    if (manualSource || !before || (next.range !== null && next.range === before.range) ||
+        !next.slope || !before.slope ||
+        !Number.isFinite(next.slope) || !Number.isFinite(before.slope) ||
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    // A streaming update with the same actual vertical scale only moves X.
+    if (next.range === null && (next.revision === before.revision ||
+        (next.logConstant === before.logConstant &&
+          next.extent.every((value, index) => value === before.extent[index])))) return;
+    var now = performance.now(), slope = before.slope, intercept = before.intercept;
+    var project = before.project;
+    if (before.transition && before.logConstant === next.logConstant && before.transition.linearInPlot) {
+      var progress = Math.min(1, (now - before.transition.start) / axisMotionDuration);
+      slope = before.transition.slope + (slope - before.transition.slope) * progress;
+      intercept = before.transition.intercept + (intercept - before.transition.intercept) * progress;
+    }
+    var linearInPlot = before.logConstant === next.logConstant;
+    if (linearInPlot && slope === next.slope && intercept === next.intercept) return;
+    next.transition = {start:now, slope:slope, intercept:intercept, linearInPlot:linearInPlot};
+    var oldSpan = before.extent[1] - before.extent[0];
+    var newSpan = next.extent[1] - next.extent[0];
+    var direction = newSpan < oldSpan ? -6 : 6;
+    var exiting = new echarts.graphic.Group({silent:true});
+    next.ticks.forEach(function (tick, id) {
+      if (!before.ticks.has(id)) tick.element.animateFrom(
+        {y:tick.y + direction, style:{opacity:0}}, {duration:axisMotionDuration,easing:'linear'});
+    });
+    before.ticks.forEach(function (tick, id) {
+      if (next.ticks.has(id)) return;
+      var Graphic = tick.shape ? echarts.graphic.Line : echarts.graphic.Text;
+      exiting.add(new Graphic({
+        x:tick.x, y:tick.y, rotation:tick.rotation, style:tick.style, shape:tick.shape,
+        z:tick.element.z, z2:tick.element.z2
+      }));
+    });
+    if (exiting.childCount()) {
+      zr.add(exiting);
+      chart.__perfFrameTimeExitTicks = exiting;
+      var cleanup = function () {
+        if (chart.__perfFrameTimeExitTicks !== exiting) return;
+        chart.__perfFrameTimeExitTicks = null;
+        zr.remove(exiting);
+      };
+      exiting.eachChild(function (element, index) {
+        element.animateTo({y:element.y - direction, style:{opacity:0}},
+          {duration:axisMotionDuration,easing:'linear',done:index === 0 ? cleanup : undefined});
+      });
+    }
+    var source = new Map();
+    metricPolylines(chart, function (id, element) {
+      var points = element.shape.points.slice();
+      for (var i = 1; i < points.length; i += 2) {
+        var value = (points[i] - next.intercept) / next.slope;
+        points[i] = linearInPlot ? intercept + value * slope :
+          project(next.logConstant ? next.logConstant * Math.expm1(value * Math.LN2) : value);
+      }
+      source.set(id, points);
+    });
+    return source;
+  }
+
   function bindMetricGlow(chart) {
     if (!glowHookRegistered) {
       // Layout is final here, but zrender has not painted the line yet.
       echarts.registerPostUpdate(function(model,api) {
         var instance=echarts.getInstanceByDom(api.getDom());
-        if (instance && instance.__perfGlowSpec) paintMetricGlow(instance);
+        if (!instance || !instance.__perfGlowSpec) return;
+        var previous = instance.__perfAxisMotionSource;
+        stopAxisMotion(instance);
+        var frameTimeSource = frameTimeAxisMotion(instance, model, previous);
+        previous = previous || frameTimeSource;
+        if (previous) startAxisMotion(instance, previous);
+        paintMetricGlow(instance);
       });
       glowHookRegistered=true;
     }
@@ -1641,16 +2161,331 @@
     chart.__perfAxisTicks = next;
   }
 
+  // Keep overrides with this chart and its current report. A mode switch uses
+  // the same raw series and axis profiles as the render that is on screen.
+  var chartScales = new WeakMap();
+
+  function scaleChart(target) {
+    if (!target) return null;
+    var chart = typeof target.setOption === 'function' ? target
+      : target.nodeType === 1 && window.echarts ? window.echarts.getInstanceByDom(target) : null;
+    return chart && !(chart.isDisposed && chart.isDisposed()) ? chart : null;
+  }
+
+  function getAxisScale(target) {
+    var state = chartScales.get(scaleChart(target));
+    return state ? {mode:state.mode, axes:state.axes.slice()} : null;
+  }
+
+  function forgetAxisScales(charts) {
+    Object.values(charts).forEach(forgetAxisScale);
+  }
+
+  var pendingScaleButtons = new Set();
+  var scaleButtonsScheduled = false;
+  var axisModeNames = {auto:'自动', capped:'限幅', symlog:'保零对数', linear:'线性全景'};
+  var scaleCycle = ['capped', 'symlog', 'linear', 'auto'];
+
+  function nextButtonMode(state) {
+    // Order distinct *visible* axis combinations. The default occupies its own
+    // place in that cycle, including a mixed pair on a two-direction network chart.
+    var views = new Map();
+    for (var mode of scaleCycle) {
+      var axes = state.profiles.map(profile => availableAxisMode(profile, mode)).join('/');
+      if (!views.has(axes) || mode === 'auto') views.set(axes, mode);
+    }
+    if (views.size === 1) return null;
+    var modes = Array.from(views.values());
+    var current = views.get(state.axes.join('/'));
+    return modes[(modes.indexOf(current) + 1) % modes.length];
+  }
+
+  function drawScaleButton(chart, state) {
+    var dom = chart.getDom && chart.getDom();
+    var card = dom && dom.closest && dom.closest('.chart-card');
+    var head = card && card.querySelector('.chart-head');
+    if (head) syncScaleButton(head, state);
+  }
+
+  function flushScaleButtons() {
+    scaleButtonsScheduled = false;
+    pendingScaleButtons.forEach(function (chart) {
+      pendingScaleButtons.delete(chart);
+      if (scaleChart(chart)) drawScaleButton(chart, chartScales.get(chart));
+    });
+  }
+
+  function notifyAxisScale(chart, detail, firstRender) {
+    var dom = chart.getDom && chart.getDom();
+    if (dom && dom.closest) {
+      if (!detail) {
+        pendingScaleButtons.delete(chart);
+        drawScaleButton(chart, null);
+      } else if (firstRender) {
+        // Charts paint first. Create all newly visible controls in one task;
+        // the current state is read at mount so a report switch cannot revive an old control.
+        pendingScaleButtons.add(chart);
+        if (!scaleButtonsScheduled) {
+          scaleButtonsScheduled = true;
+          if (window.requestAnimationFrame && !document.hidden) {
+            window.requestAnimationFrame(() => setTimeout(flushScaleButtons, 0));
+          } else setTimeout(flushScaleButtons, 0);
+        }
+      } else if (!pendingScaleButtons.has(chart)) drawScaleButton(chart, chartScales.get(chart));
+    }
+    if (dom && dom.dispatchEvent && typeof CustomEvent === 'function') {
+      dom.dispatchEvent(new CustomEvent('perfcollect:axis-scale', {bubbles:true, detail:detail}));
+    }
+  }
+
+  function syncScaleButton(head, state) {
+    var button = head.querySelector('.axis-cycle');
+    if (!state || !state.nextMode) {
+      if (button) button.remove();
+      return;
+    }
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'axis-cycle';
+      button.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24">' +
+        [0,120,240].map(angle => '<path transform="rotate('+angle+' 12 12)" d="M10 4.5a7.8 7.8 0 0 1 9.2 5.4m.6-3.9-.6 3.9-3.6-1.7"/>').join('') + '</svg>';
+      head.appendChild(button);
+      button.onclick = function (event) {
+        event.stopPropagation();
+        var plot = head.closest('.chart-card').querySelector('.chart');
+        var current = chartScales.get(scaleChart(plot));
+        if (!current || !current.nextMode || !setAxisScale(plot, current.nextMode)) return;
+        button.dataset.turn = String(Number(button.dataset.turn || 0) + 120);
+        button.firstChild.style.transform = 'rotate(' + button.dataset.turn + 'deg)';
+      };
+    }
+    button.title = '当前' + axisModeNames[state.mode] + '，切换至' + axisModeNames[state.nextMode];
+    button.setAttribute('aria-label', head.querySelector('h2').textContent + '，' + button.title);
+  }
+
+  function forgetAxisScale(chart) {
+    if (chartScales.delete(chart)) {
+      chart.__perfFrameTimeViewport = null;
+      notifyAxisScale(chart, null);
+    }
+  }
+
+  function publishAxisScale(chart, state, previous) {
+    state.nextMode = nextButtonMode(state);
+    chartScales.set(chart, state);
+    if (previous && previous.mode === state.mode && previous.nextMode === state.nextMode && previous.axes.length === state.axes.length &&
+        previous.axes.every((mode, index) => mode === state.axes[index])) return;
+    notifyAxisScale(chart, {mode:state.mode, axes:state.axes.slice()}, !previous);
+  }
+
+  function setAxisScale(target, mode) {
+    var chart = scaleChart(target), current = chartScales.get(chart);
+    if (!current || !['auto', 'capped', 'linear', 'symlog'].includes(mode)) return null;
+    if (current.mode !== mode) {
+      var next = {spec:current.spec, mode:mode, profiles:current.profiles,
+        axes:current.profiles.map(profile => metricAxisMode(profile, mode))};
+      if (next.axes.some((value, i) => value !== current.axes[i])) {
+        var opt = metricOption(Object.assign({}, current.spec, {axisMode:mode, axisProfiles:current.profiles}), next);
+        // Merging only these components preserves the user's horizontal zoom,
+        // legend selections, pinned time and annotations on this chart.
+        if (typeof chart.getViewOfSeriesModel === 'function' &&
+            !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          var previous = new Map();
+          metricPolylines(chart, (id, element) => previous.set(id, element.shape.points.slice()));
+          chart.__perfAxisMotionSource = previous;
+        }
+        try {
+          applyMetricOption(chart, {yAxis:opt.yAxis, series:opt.series, tooltip:opt.tooltip}, current.spec.live,
+            undefined, next);
+        } finally {
+          chart.__perfAxisMotionSource = null;
+        }
+      }
+      publishAxisScale(chart, next, current);
+    }
+    return getAxisScale(chart);
+  }
+
   function renderMetric(chart, spec, updateOptions) {
-    var opt = metricOption(spec);
+    var next, opt, current = chartScales.get(chart);
+    if (spec.frameTimeMs && spec.scaleEligible) {
+      var initialMode = spec.axisMode || 'auto';
+      next = {spec:spec, mode:current ? current.mode : initialMode};
+      opt = metricOption(next.mode === initialMode ? spec : Object.assign({}, spec, {axisMode:next.mode}), next);
+    } else {
+      forgetAxisScale(chart);
+      opt = metricOption(spec);
+    }
+    // Network updates can gain or lose a direction. A regular ECharts merge
+    // leaves the removed axis visible when the chart returns to a single axis.
+    var axisCount = Array.isArray(opt.yAxis) ? opt.yAxis.length : 1;
+    if (chart.__perfMetricAxisCount != null && chart.__perfMetricAxisCount !== axisCount) {
+      var replace = [].concat((updateOptions && updateOptions.replaceMerge) || []);
+      if (!replace.includes('yAxis')) replace.push('yAxis');
+      updateOptions = Object.assign({}, updateOptions, {replaceMerge:replace});
+    }
+    chart.__perfMetricAxisCount = axisCount;
+    applyMetricOption(chart, opt, spec.live, updateOptions, next);
+    if (next) publishAxisScale(chart, next, current);
+  }
+
+  function applyMetricOption(chart,opt,live,updateOptions,frameTimeScale) {
+    // ECharts merges markers into the series. An empty marker component is
+    // only needed to remove a cap that this chart actually painted.
+    if (chart.__perfCappedMarkers) opt.series.forEach(function (line) {
+      if (!line.markPoint) line.markPoint = {data:[]};
+    });
+    chart.__perfCappedMarkers = opt.series.some(line => line.markPoint && line.markPoint.data.length);
     if (chart && typeof chart.getZr === 'function' && typeof chart.on === 'function') {
       bindMetricGlow(chart);
-      chart.__perfGlowSpec = {series: opt.series};
+      chart.__perfGlowSpec = {series: opt.series, frameTimeScale:frameTimeScale};
       chart.__perfGlowRevision++;
     }
     chart.setOption(opt, updateOptions);
-    if ((chart.group === 'live' || spec.live === true) && typeof chart.getModel === 'function' &&
+    if (!frameTimeScale && (chart.group === 'live' || live === true) && typeof chart.getModel === 'function' &&
         !window.matchMedia('(prefers-reduced-motion: reduce)').matches) animateExpandedAxes(chart);
+  }
+
+  function nearestFramePoint(points, seconds) {
+    if (!points || !points.length || !Number.isFinite(seconds)) return null;
+    var lo=0, hi=points.length-1;
+    while (lo<hi) {
+      var mid=(lo+hi)>>>1;
+      if (points[mid].time<seconds) lo=mid+1; else hi=mid;
+    }
+    return lo && seconds-points[lo-1].time<=points[lo].time-seconds ? points[lo-1] : points[lo];
+  }
+
+  function frameCount(value) {
+    return Number.isSafeInteger(value) && value>=0 ? value : null;
+  }
+
+  function validBigCount(point) {
+    var big=frameCount(point.big), total=frameCount(point.jank);
+    return big!==null && total!==null && big<=total ? big : null;
+  }
+
+  function frameRangeLines(points,a,b,spec) {
+    var selected=points.filter(function(p){return p.time>=a && p.time<=b;});
+    var windows=selected.filter(function(p){return 'jank' in p;});
+    return [rangeStatsLine(spec.fpsName||'FPS',selected.map(function(p){return p.fps;}),'fps',
+      spec.fpsWeighted?'weighted_mean':'mean',selected.map(function(p){return p.weight;}))].concat(
+      ['Jank','BigJank'].map(function(label,i) {
+        var values=windows.map(function(p){return i ? validBigCount(p) : frameCount(p.jank);});
+        var line=rangeStatsLine(label,values,'次','sum');
+        var missing=values.filter(function(v){return v===null;}).length;
+        return line+(missing?'（'+missing+' 窗缺测）':'');
+      }));
+  }
+
+  function renderFrameChart(chart,spec,updateOptions) {
+    var points=spec.points, xAxis=spec.xAxis;
+    var categories=xAxis.type==='category' ? xAxis.data : null;
+    // Android labels occupy report-row bands. Interpolate each native frame
+    // window inside its band so two windows never get merged for display.
+    var last=categories ? categories.length-1 : 0;
+    var left,right;
+    if(categories) {
+      left=Math.min(points[0].time,categories[0]-(last?categories[1]-categories[0]:1)/2);
+      right=Math.max(points[points.length-1].time,categories[last]+(last?categories[last]-categories[last-1]:1)/2);
+    }
+    function frameX(t) {
+      if(!categories)return t;
+      if(t<categories[0])return -.5*(categories[0]-t)/(categories[0]-left || 1);
+      if(t>categories[last])return last+.5*(t-categories[last])/(right-categories[last] || 1);
+      return timeToCategoryIndex(categories,t);
+    }
+    function frameTime(x) {
+      if(!categories)return x;
+      if(x<=0)return categories[0]+2*x*(categories[0]-left);
+      if(x>=last)return categories[last]+2*(x-last)*(right-categories[last]);
+      var i=Math.floor(x);
+      return categories[i]+(x-i)*(categories[i+1]-categories[i]);
+    }
+    chart.__frameX=frameX;
+    chart.__frameTime=frameTime;
+    var windows=points.filter(function(p){return 'jank' in p;});
+    var fpsPoints=points.filter(function(p){return 'fps' in p;});
+    var intervals=[],fps=[];
+    for(var k=1;k<fpsPoints.length;k++) {
+      var dt=fpsPoints[k].time-fpsPoints[k-1].time;
+      if(dt>0) intervals.push(dt);
+    }
+    intervals.sort(function(a,b){return a-b;});
+    var gapLimit=intervals.length?3*intervals[intervals.length>>1]:Infinity;
+    fpsPoints.forEach(function(p,i){
+      if(i && p.time-fpsPoints[i-1].time>gapLimit) fps.push([frameX((p.time+fpsPoints[i-1].time)/2),null]);
+      fps.push([frameX(p.time),p.fps]);
+    });
+    var ordinary=[], severe=[], totals=[], hasUnsplit=false;
+    windows.forEach(function(p) {
+      var total=frameCount(p.jank), big=validBigCount(p);
+      // ECharts stacks the first numeric dimension when both axes are numeric.
+      var x=frameX(p.time);
+      ordinary.push([big===null?null:total-big,x]);
+      severe.push([big,x]);
+      totals.push([big===null?total:null,x]);
+      if (total>0 && big===null) hasUnsplit=true;
+    });
+    var fpsName=spec.fpsName || 'FPS', normalName='普通卡顿', bigName='BigJank', totalName='Jank（未分级）';
+    function bar(id,name,color,values) {
+      return {id:id,name:name,type:'bar',yAxisIndex:1,stack:'frame-events',
+        dimensions:['count','seconds'],encode:{x:'seconds',y:'count'},
+        itemStyle:{color:color,opacity:.8},color:color,barMinWidth:1,barMaxWidth:12,data:values,
+        emphasis:{disabled:true},connectNulls:false};
+    }
+    var opt=baseOption(spec.zoom);
+    // Use the page's time axis unchanged. On Android only, a hidden numeric
+    // coordinate carries fractional positions within the visible report-row bands.
+    opt.xAxis=categories ? [
+      {type:'value',show:false,min:-.5,max:last+.5,axisPointer:{show:true,label:{show:false}}},
+      Object.assign({},xAxis,{position:'bottom',axisPointer:{show:false}})
+    ] : xAxis;
+    if(categories && opt.dataZoom)opt.dataZoom.push(Object.assign({},opt.dataZoom[0],{xAxisIndex:1}));
+    var maxFps=fps.reduce(function(v,p){return Number.isFinite(p[1])?Math.max(v,p[1]):v;},0);
+    opt.yAxis=metricAxisStyle([{type:'value',position:'left',name:'FPS',min:0,max:Math.max(30,Math.ceil(maxFps/20)*20),
+      splitNumber:4,nameGap:10,axisLabel:{fontSize:10,color:COLORS.fps},nameTextStyle:{fontSize:10,color:COLORS.fps}},
+      {type:'value',position:'right',name:'卡顿（次）',min:0,minInterval:1,splitNumber:4,nameGap:10,
+        max:function(extent){return extent.max>0?null:1;},splitLine:{show:false},
+        axisLabel:{fontSize:10,color:COLORS.jank},nameTextStyle:{fontSize:10,color:COLORS.jank}}]);
+    opt.series=[Object.assign({},baseLine,{id:'frame-fps',name:fpsName,color:COLORS.fps,z:4,
+      showSymbol:fps.length===1,symbolSize:5,lineStyle:{width:1.6,color:COLORS.fps},data:fps}),
+      bar('frame-ordinary',normalName,COLORS.jank,ordinary),
+      bar('frame-big',bigName,'#ed535f',severe)];
+    if (hasUnsplit) opt.series.push(bar('frame-total',totalName,'#d5bf8f',totals));
+    // Keep the time pin visible when the user hides a metric in the legend.
+    opt.series.push({id:'frame-pin',type:'line',data:[],silent:true,tooltip:{show:false,trigger:'none'}});
+    opt.legend.right=106;
+    opt.legend.data=[{name:fpsName},{name:normalName,icon:'rect'},{name:bigName,icon:'rect'}];
+    if(hasUnsplit) opt.legend.data.push({name:totalName,icon:'rect'});
+    opt.legend.itemWidth=16;
+    opt.tooltip.formatter=function(params) {
+      var first=Array.isArray(params)?params[0]:params;
+      if(!first)return '';
+      var sec=first.axisValue!=null?Number(first.axisValue):Array.isArray(first.value)?first.value[first.seriesType==='bar'?1:0]:NaN;
+      var p=nearestFramePoint(points,frameTime(sec));
+      if(!p)return '';
+      function count(n) {return n===null?'—':n+' 次';}
+      return '<b>'+Number(p.time.toFixed(3))+' 秒</b><br>'+_tooltipEscape(fpsName)+' '+formatFps(p.fps)+
+        '<br>Jank '+count(frameCount(p.jank))+'，其中 BigJank '+count(validBigCount(p));
+    };
+    chart.__framePoints=points;
+    var dom=chart.getDom && chart.getDom();
+    if(dom && dom.classList) dom.classList.add('frame-chart');
+    chart.__rangeSource={
+      origin:spec.origin||0,
+      pixel:function(sec){return chart.convertToPixel({xAxisIndex:0},frameX(sec));},
+      seconds:function(x){return frameTime(chart.convertFromPixel({xAxisIndex:0},x));},
+      lines:function(a,b){return frameRangeLines(points,a,b,spec);}
+    };
+    applyMetricOption(chart,opt,spec.live,updateOptions || {replaceMerge:['series']});
+  }
+
+  function setFramePin(chart,sec) {
+    var line={silent:true,symbol:'none',animation:false,label:{show:false},
+      lineStyle:{color:'#4fc3f7',width:2,type:'solid'},data:Number.isFinite(sec)?[{xAxis:chart.__frameX(sec)}]:[]};
+    chart.setOption({series:[{id:'frame-pin',markLine:line}]});
   }
 
   function androidTimeAxis(rows, idxArr) {
@@ -1666,60 +2501,56 @@
   }
 
   // ---------------- 各指标渲染 ----------------
-  function renderFps(chart, rows, zoom, idxArr, xAxis) {
-    var fps = series(rows, function (r) { return r.fps ? r.fps.fps : null; }, idxArr);
-    var jank = series(rows, function (r) {
-      var v = fpsMetric(r, 'jank_rate');
-      return v != null ? v * 100 : null;
-    }, idxArr);
-    var windowed = hasFpsWindowSummary(rows);
-    // FPS y 轴上限 = 实际数据最高帧率向上取 20 的倍数（不设 120 地板）：
-    // 设备能跑多少就显示多少——60Hz 划到 60，120Hz 划到 120，144Hz 划到 160，更高同理
-    var top = max(fps) || 60;
-    var maxFps = Math.max(30, Math.ceil(top / 20) * 20);
-    var step = Math.round(maxFps / 4 / 5) * 5 || 10;
-    renderMetric(chart, {
-      zoom: zoom, xAxis: xAxis,
-      series: [
-        { name: 'FPS', data: fps, valueFormatter: formatFps, yAxisIndex: 0, color: COLORS.fps, lineStyle: { width: 1.6, color: COLORS.fps } },
-        { name: windowed ? 'Jank%(短窗合并)' : 'Jank%', data: jank, yAxisIndex: 1, color: COLORS.jank, lineStyle: { width: 1.2, color: COLORS.jank } },
-      ],
-      yAxis: [
-        { type: 'value', min: 0, max: maxFps, interval: step, axisLabel: { fontSize: 10 } },
-        { type: 'value', name: 'Jank%', nameLocation: 'middle', nameGap: 36,
-          min: 0, max: 100, axisLabel: { fontSize: 10 }, splitLine: { show: false } },
-      ],
-    }, {replaceMerge:['series']});
+  var frameTimeReaders = ['frame_p50_ms', 'frame_p95_ms', 'frame_max_ms'].map(key => r => fpsMetric(r,key));
+  var cpuReaders = [r => r.cpu?.cpu_total_pct ?? null, r => r.cpu?.cpu_proc_pct ?? null];
+  function cpuOfDevice(r) {
+    var p = r.cpu?.cpu_proc_pct;
+    return Number.isFinite(p) ? Math.round(p / _cores * 100) / 100 : null;
+  }
+  var memoryReaders = ['pss_kb', 'vmrss_kb'].map(key => r => {
+    var kb = r.mem?.[key];
+    return kb == null ? null : Math.round(kb / 1024 * 10) / 10;
+  });
+  var networkReaders = [r => r.net?.rx_kbps ?? null, r => r.net?.tx_kbps ?? null];
+  var thermalReaders = [r => r.therm?.temp_c ?? null, r => r.therm?.power_w ?? null];
+
+  // All Android panels share one category axis. Reserve original timestamps of
+  // each line's peak and its preceding row, so a skipped gap can't hide a peak.
+  function retainMetricPeaks(indices, keep) {
+    var changed = false;
+    keep.forEach(function (index) {
+      if (indices.includes(index)) return;
+      var nearest = -1;
+      for (var i=1; i<indices.length-1; i++) {
+        if (keep.has(indices[i])) continue;
+        if (nearest < 0 || Math.abs(indices[i]-index) < Math.abs(indices[nearest]-index)) nearest = i;
+      }
+      if (nearest >= 0) { indices[nearest] = index; changed = true; }
+    });
+    if (changed) indices.sort((a,b) => a-b);
   }
 
-  function renderFrameTime(chart, rows, zoom, idxArr, xAxis) {
-    var p50 = series(rows, function (r) { return r.fps ? r.fps.frame_p50_ms : null; }, idxArr);
-    var p95 = series(rows, function (r) { return fpsMetric(r, 'frame_p95_ms'); }, idxArr);
-    var mx = series(rows, function (r) { return fpsMetric(r, 'frame_max_ms'); }, idxArr);
+  function renderFrameTime(chart, rows, zoom, idxArr, xAxis, profiles) {
+    var values = frameTimeReaders.map(read => series(rows,read,idxArr));
     var windowed = hasFpsWindowSummary(rows);
     renderMetric(chart, {
-      zoom: zoom, xAxis: xAxis,
+      zoom: zoom, xAxis: xAxis, frameTimeMs: true, scaleEligible: true, axisProfiles: profiles,
       yAxis: { type: 'value', name: 'ms', nameLocation: 'middle', nameGap: 36,
                min: 0, axisLabel: { fontSize: 10 } },
       series: [
-        { name: 'P50', data: p50, color: COLORS.p50, lineStyle: { width: 1.4, color: COLORS.p50 } },
-        { name: windowed ? 'P95(短窗峰值)' : 'P95', data: p95, color: COLORS.p95, lineStyle: { width: 1.6, color: COLORS.p95 } },
-        { name: windowed ? 'Max(短窗峰值)' : 'Max', data: mx, color: COLORS.max, lineStyle: { width: 1.2, color: COLORS.max } },
+        { name: 'P50', data: values[0], color: COLORS.p50, lineStyle: { width: 1.4, color: COLORS.p50 } },
+        { name: windowed ? 'P95(短窗峰值)' : 'P95', data: values[1], color: COLORS.p95, lineStyle: { width: 1.6, color: COLORS.p95 } },
+        { name: windowed ? 'Max(短窗峰值)' : 'Max', data: values[2], color: COLORS.max, lineStyle: { width: 1.2, color: COLORS.max } },
       ],
     });
   }
 
-  function renderCpu(chart, rows, zoom, idxArr, xAxis) {
-    var total = series(rows, function (r) { return r.cpu ? r.cpu.cpu_total_pct : null; }, idxArr);
-    var proc = series(rows, function (r) { return r.cpu ? r.cpu.cpu_proc_pct : null; }, idxArr);
+  function renderCpu(chart, rows, zoom, idxArr, xAxis, profiles) {
+    var total = series(rows, cpuReaders[0], idxArr);
+    var proc = series(rows, cpuReaders[1], idxArr);
     // v41：进程占整机% = cpu_proc_pct ÷ 核数。核数从 /api/status（实时）或 jsonl
     // meta 行（历史）取得；未知时不渲染该曲线（setCores 未注入 / meta 缺失）。
-    var procOfTotal = _cores
-      ? series(rows, function (r) {
-          var p = r.cpu ? r.cpu.cpu_proc_pct : null;
-          return (typeof p === 'number' && isFinite(p)) ? Math.round(p / _cores * 100) / 100 : null;
-        }, idxArr)
-      : null;
+    var procOfTotal = _cores ? series(rows, cpuOfDevice, idxArr) : null;
     var seriesList = [
       { name: '整机%', data: total, color: COLORS.cpu_total, lineStyle: { width: 1.6, color: COLORS.cpu_total } },
       { name: '进程%', data: proc, color: COLORS.cpu_proc, lineStyle: { width: 1.6, color: COLORS.cpu_proc } },
@@ -1731,22 +2562,18 @@
       });
     }
     renderMetric(chart, {
-      zoom: zoom, xAxis: xAxis,
+      zoom: zoom, xAxis: xAxis, axisProfiles: profiles,
       yAxis: { type: 'value', name: '%', nameLocation: 'middle', nameGap: 36,
                min: 0, axisLabel: { fontSize: 10 } },
       series: seriesList,
     });
   }
 
-  function renderMem(chart, rows, zoom, idxArr, xAxis) {
-    var pss = series(rows, function (r) {
-      return r.mem && r.mem.pss_kb != null ? Math.round(r.mem.pss_kb / 1024 * 10) / 10 : null;
-    }, idxArr);
-    var rss = series(rows, function (r) {
-      return r.mem && r.mem.vmrss_kb != null ? Math.round(r.mem.vmrss_kb / 1024 * 10) / 10 : null;
-    }, idxArr);
+  function renderMem(chart, rows, zoom, idxArr, xAxis, profiles) {
+    var pss = series(rows, memoryReaders[0], idxArr);
+    var rss = series(rows, memoryReaders[1], idxArr);
     renderMetric(chart, {
-      zoom: zoom, xAxis: xAxis,
+      zoom: zoom, xAxis: xAxis, axisProfiles: profiles,
       yAxis: { type: 'value', name: 'MB', nameLocation: 'middle', nameGap: 36,
                min: 0, axisLabel: { fontSize: 10 } },
       series: [
@@ -1756,11 +2583,11 @@
     });
   }
 
-  function renderNet(chart, rows, zoom, idxArr, xAxis) {
-    var rx = series(rows, function (r) { return r.net ? r.net.rx_kbps : null; }, idxArr);
-    var tx = series(rows, function (r) { return r.net ? r.net.tx_kbps : null; }, idxArr);
+  function renderNet(chart, rows, zoom, idxArr, xAxis, profiles) {
+    var rx = series(rows, networkReaders[0], idxArr);
+    var tx = series(rows, networkReaders[1], idxArr);
     renderMetric(chart, {
-      zoom: zoom, xAxis: xAxis,
+      zoom: zoom, xAxis: xAxis, axisProfiles: profiles,
       yAxis: { type: 'value', name: 'KB/s', nameLocation: 'middle', nameGap: 36,
                min: 0, axisLabel: { fontSize: 10 } },
       series: [
@@ -1770,15 +2597,15 @@
     });
   }
 
-  function renderTemp(chart, rows, zoom, idxArr, xAxis) {
-    var temp = series(rows, function (r) { return r.therm ? r.therm.temp_c : null; }, idxArr);
-    var power = series(rows, function (r) { return r.therm ? r.therm.power_w : null; }, idxArr);
+  function renderTemp(chart, rows, zoom, idxArr, xAxis, profiles) {
+    var values = thermalReaders.map(read => series(rows, read, idxArr));
+    profiles = profiles || values.map(data => profileMetricAxis([{data:data}], true));
     // v48（UI优化 2.3）：温度下界按数据自适应——原固定 25 在冬天/散热好的机型上
     // 会把曲线截断贴底；取数据最小值-2，无数据回退 25
-    var tMin = min(temp);
+    var tMin = profiles[0] && profiles[0].min;
     var tempAxisMin = (tMin != null) ? Math.floor(tMin - 2) : 25;
     renderMetric(chart, {
-      zoom: zoom, xAxis: xAxis,
+      zoom: zoom, xAxis: xAxis, axisProfiles: profiles,
       yAxis: [
         { type: 'value', name: '°C', nameLocation: 'middle', nameGap: 36,
           min: tempAxisMin, axisLabel: { fontSize: 10 } },
@@ -1786,8 +2613,8 @@
           min: 0, axisLabel: { fontSize: 10 }, splitLine: { show: false } },
       ],
       series: [
-        { name: '温度°C', data: temp, yAxisIndex: 0, color: COLORS.temp, lineStyle: { width: 1.6, color: COLORS.temp } },
-        { name: '功率W', data: power, yAxisIndex: 1, color: COLORS.power, lineStyle: { width: 1.2, color: COLORS.power } },
+        { name: '温度°C', data: values[0], yAxisIndex: 0, color: COLORS.temp, lineStyle: { width: 1.6, color: COLORS.temp } },
+        { name: '功率W', data: values[1], yAxisIndex: 1, color: COLORS.power, lineStyle: { width: 1.2, color: COLORS.power } },
       ],
     });
   }
@@ -1811,17 +2638,6 @@
       });
       return rangeStatsLine(label,values,unit);
     }
-    if (key==='fps') {
-      var result=[line('FPS','fps','fps','fps')];
-      var frames=0, janks=0;
-      rows.forEach(function(r) {
-        var w=r.fps_window_summary;
-        if (w && Number.isFinite(w.jank_count) && w.jank_total>0) { janks+=w.jank_count; frames+=w.jank_total; }
-      });
-      result.push(frames?'Jank　合计 '+janks+' 次　'+(100*janks/frames).toFixed(2)+'%':
-        line('Jank','fps','jank_rate','%',0.01));
-      return result;
-    }
     var fields={
       frametime:[['P50','fps','frame_p50_ms','ms'],['P95','fps','frame_p95_ms','ms'],['Max','fps','frame_max_ms','ms']],
       cpu:[['进程','cpu','cpu_proc_pct','%'],['整机','cpu','cpu_total_pct','%']],
@@ -1842,7 +2658,8 @@
     // 无数据指标自动隐藏对应卡片。
     // hasData 用 typeof number 判断（合法 0 值——静止 FPS/空载 CPU——不会隐藏卡片；
     // 2026-08-21 复核：getter 显式返回 null 代替 && 短路，语义等价且更清晰）
-    var fpsVisible = hasData(rows, function (r) { return r.fps ? r.fps.fps : null; });
+    var frameWindows = androidFrameWindows(rows);
+    var fpsVisible = frameWindows.some(p => p.fps != null || p.jank != null);
     var frameVisible = hasData(rows, function (r) { return r.fps ? r.fps.frame_p95_ms : null; });
     var cpuVisible = hasData(rows, function (r) { return r.cpu ? r.cpu.cpu_total_pct : null; });
     var memVisible = hasData(rows, function (r) { return r.mem ? r.mem.pss_kb : null; });
@@ -1850,7 +2667,7 @@
       if (!r.net) return null;
       return r.net.rx_kbps != null ? r.net.rx_kbps : r.net.tx_kbps;
     });
-    var tempVisible = hasData(rows, function (r) { return r.therm ? r.therm.temp_c : null; });
+    var tempVisible = rows.some(r => thermalReaders.some(read => Number.isFinite(read(r))));
 
     setCardVisible('chart-fps', fpsVisible);
     setCardVisible('chart-frametime', frameVisible);
@@ -1859,13 +2676,33 @@
     setCardVisible('chart-net', netVisible);
     setCardVisible('chart-temp', tempVisible);
 
+    var profiles = {};
+    if (idxArr) {
+      var keep = new Set();
+      function fullAxis(readers, keepMin, withScale) {
+        var profile = profileMetricAxis(readers.map(read => ({data:rows, read:read})), !withScale);
+        if (!profile) return null;
+        var extrema = keepMin ? profile.peakIndices.concat(profile.minIndices) : profile.peakIndices;
+        extrema.forEach(function(i) {
+          if (i > 0) { keep.add(i - 1); keep.add(i); }
+        });
+        return profile;
+      }
+      if (frameVisible && charts.frametime) profiles.frametime = [fullAxis(frameTimeReaders, false, true)];
+      if (cpuVisible && charts.cpu) profiles.cpu = [fullAxis(_cores ? cpuReaders.concat(cpuOfDevice) : cpuReaders)];
+      if (memVisible && charts.mem) profiles.mem = [fullAxis(memoryReaders)];
+      if (netVisible && charts.net) profiles.net = networkReaders.map(read => fullAxis([read]));
+      if (tempVisible && charts.temp) profiles.temp = thermalReaders.map(read => fullAxis([read], true));
+      retainMetricPeaks(idxArr, keep);
+    }
     var xAxis = androidTimeAxis(rows, idxArr);
-    if (fpsVisible && charts.fps) renderFps(charts.fps, rows, zoom, idxArr, xAxis);
-    if (frameVisible && charts.frametime) renderFrameTime(charts.frametime, rows, zoom, idxArr, xAxis);
-    if (cpuVisible && charts.cpu) renderCpu(charts.cpu, rows, zoom, idxArr, xAxis);
-    if (memVisible && charts.mem) renderMem(charts.mem, rows, zoom, idxArr, xAxis);
-    if (netVisible && charts.net) renderNet(charts.net, rows, zoom, idxArr, xAxis);
-    if (tempVisible && charts.temp) renderTemp(charts.temp, rows, zoom, idxArr, xAxis);
+    if (fpsVisible && charts.fps) renderFrameChart(charts.fps,
+      {points:frameWindows,zoom:zoom,live:charts.fps.group==='live',xAxis:xAxis});
+    if (frameVisible && charts.frametime) renderFrameTime(charts.frametime, rows, zoom, idxArr, xAxis, profiles.frametime);
+    if (cpuVisible && charts.cpu) renderCpu(charts.cpu, rows, zoom, idxArr, xAxis, profiles.cpu);
+    if (memVisible && charts.mem) renderMem(charts.mem, rows, zoom, idxArr, xAxis, profiles.mem);
+    if (netVisible && charts.net) renderNet(charts.net, rows, zoom, idxArr, xAxis, profiles.net);
+    if (tempVisible && charts.temp) renderTemp(charts.temp, rows, zoom, idxArr, xAxis, profiles.temp);
 
     // 只操作当前可见图表。ECharts 在 display:none 的 0×0 容器上重建类目轴时
     // 可能拿不到 coordinateSystem 并抛错，进而中断后续统计/汇总/完整度渲染。
@@ -1883,7 +2720,7 @@
     visibleChartIds.forEach(function (k) {
       var c = charts[k];
       if (!c) return;
-      c.__rangeSource = {
+      if (k !== 'fps') c.__rangeSource = {
         pixel:function(sec) {
           if (sec<rows[0].t_ms/1000) return -1;
           var i=timeToCategoryIndex(_catTimes,sec);
@@ -1903,22 +2740,42 @@
   }
 
   // ---------------- 统计栏 ----------------
+  function updateNetworkTotals(container, totals, estimated, hint, colors) {
+    function volume(bytes) {
+      if (!Number.isFinite(bytes) || bytes < 0) return '—';
+      var mb = bytes / 1000000;
+      var value = mb > 0 && mb < 0.01 ? '<0.01' : mb.toLocaleString('zh-CN', {maximumFractionDigits:2});
+      return (estimated ? '约 ' : '') + value + ' MB';
+    }
+    container.children[0].textContent = '上行总计 ' + volume(totals && totals.up);
+    container.children[1].textContent = '下行总计 ' + volume(totals && totals.down);
+    container.children[0].style.color = colors && colors.up || COLORS.tx;
+    container.children[1].style.color = colors && colors.down || COLORS.rx;
+    container.title = hint;
+  }
+
   function updateStats(charts, rows, options) {
     function put(id, text) { var el = document.getElementById(id); if (el) el.textContent = text; }
     // v61：FPS 统计栏附带缺数构成——区分"链路读取失败(probe_fail)"与"无渲染层(no_layer)"，
     // 避免只看到一条空白曲线却不知道缺了多少点、为什么缺（2026-09-11 事故复盘）
     put('stat-fps', 'FPS ' + statText(freshSeries(rows, 'fps', function (r) { return r.fps ? r.fps.fps : null; }), '').split(' · P95')[0] +
+        (options && Number.isFinite(options.jankRate) ? ' · 卡顿率 '+options.jankRate.toFixed(2)+'%' : '') +
         ((options && options.history) ? '' : fpsMissingNote(rows) + fpsQualityNote(rows)));
     put('stat-frametime', (hasFpsWindowSummary(rows) ? '帧时间P95(短窗峰值) ' : '帧时间P95 ') +
         statText(freshSeries(rows, 'fps', function (r) { return fpsMetric(r, 'frame_p95_ms'); }), 'ms', 1));
     put('stat-cpu', '进程CPU ' + statText(freshSeries(rows, 'cpu', function (r) { return r.cpu ? r.cpu.cpu_proc_pct : null; }), '%'));
     put('stat-mem', 'PSS ' + statText(freshSeries(rows, 'mem', function (r) { return r.mem && r.mem.pss_kb != null ? r.mem.pss_kb / 1024 : null; }), ' MB'));
     put('stat-net', '下行 ' + statText(freshSeries(rows, 'net', function (r) { return r.net ? r.net.rx_kbps : null; }), 'KB/s', 1));
+    var traffic = document.getElementById('net-totals');
+    if (traffic) {
+      updateNetworkTotals(traffic, options && options.networkTotals, true,
+          '全程整机流量按相邻有效网络采样的速率和时长估算。复用读数、缺测及采样序号断档跳过。1 MB = 1,000,000 字节。');
+    }
     put('stat-temp', '温度 ' + statText(freshSeries(rows, 'therm', function (r) { return r.therm ? r.therm.temp_c : null; }), '°C', 1));
   }
 
   // ---------------- 统计汇总 ----------------
-  function androidJankDurations(rows) {
+  function androidJankDurations(rows, onWindow) {
     const missing = {bigJankCount: null, stutterPct: null};
     if (!Array.isArray(rows)) return missing;
 
@@ -1987,6 +2844,7 @@
 
         // The k Jank intervals are the k longest within this window's own threshold.
         const end = offset + total;
+        const previousBig = bigJankCount;
         const ranked = count > 0 && count < total ? [] : null;
         for (; offset < end; offset++) {
           const ns = intervals[offset];
@@ -2007,6 +2865,7 @@
             if (ns > 125000000) bigJankCount++;
           }
         }
+        if (onWindow) onWindow(window, bigJankCount - previousBig);
         rowJank += count;
       }
       if (offset !== intervals.length || (summary && (
@@ -2018,6 +2877,57 @@
     return intervalTime > 0 && Number.isSafeInteger(intervalTime)
       ? {bigJankCount, stutterPct: jankTime / intervalTime * 100}
       : missing;
+  }
+
+  // Live repaints reuse the same immutable report rows. Verify their intervals
+  // once, using the same window classification as the full-report overview.
+  var androidFrameRowCache = new WeakMap();
+  function androidFrameRow(row) {
+    if (androidFrameRowCache.has(row)) return androidFrameRowCache.get(row);
+    var result = [];
+    function add(timeMs, data, counts, big, seq) {
+      if (!Number.isFinite(timeMs)) return;
+      var valid = counts && !counts.error && Number.isSafeInteger(counts.jank_count) &&
+        Number.isSafeInteger(counts.jank_total) && counts.jank_total > 0 &&
+        counts.jank_count >= 0 && counts.jank_count <= counts.jank_total;
+      result.push({time:timeMs / 1000, fps:data && !data.error && Number.isFinite(data.fps) && data.fps >= 0 ? data.fps : null,
+        jank:valid ? counts.jank_count : null, big:valid && Number.isSafeInteger(big) ? big : null, seq:seq});
+    }
+    var windows = row.fps_windows;
+    if (Array.isArray(windows) && windows.length && windows.every(w => w && Number.isFinite(w.sampled_t_ms))) {
+      var bigByWindow = new Map();
+      var checked = androidJankDurations([row], (window, big) => bigByWindow.set(window, big));
+      windows.forEach(function(w) {
+        add(w.sampled_t_ms, w.data, w.data, checked.bigJankCount == null ? null : bigByWindow.get(w), w.seq);
+      });
+    } else if (metricIsFresh(row, 'fps') || row.fps_window_summary?.window_count > 0) {
+      // Older files only carry a report-time observation or a rollup of short
+      // windows. A rate alone cannot supply an event count.
+      var fresh = metricIsFresh(row, 'fps') ? row.fps : null;
+      add(row.t_ms, fresh, row.fps_window_summary || fresh, null, null);
+    }
+    androidFrameRowCache.set(row, result);
+    return result;
+  }
+
+  function androidFrameWindows(rows) {
+    var observations = [], lastSeq = null, previousTime = null, ordered = true;
+    rows.forEach(function(row) {
+      if (!row || row.event) return;
+      androidFrameRow(row).forEach(function(window) {
+        if (Number.isSafeInteger(window.seq)) {
+          if (lastSeq != null && window.seq <= lastSeq) return;
+          if (lastSeq != null && window.seq > lastSeq + 1 && previousTime < window.time) {
+            observations.push({time:(previousTime + window.time) / 2, fps:null, jank:null, big:null});
+          }
+          lastSeq = window.seq;
+        }
+        if (previousTime != null && window.time < previousTime) ordered = false;
+        previousTime = window.time;
+        observations.push(window);
+      });
+    });
+    return ordered ? observations : observations.sort((a,b) => a.time - b.time);
   }
 
   function computeStats(rows, targetSwitched) {
@@ -2091,13 +3001,6 @@
       if (v >= 30) return 'kpi-warn';
       return 'kpi-bad';
     }
-    // Jank：<1% 绿 / 1~5% 黄 / >5% 红
-    function jankGrade(v) {
-      if (v == null) return '';
-      if (v < 1) return 'kpi-good';
-      if (v <= 5) return 'kpi-warn';
-      return 'kpi-bad';
-    }
     // 帧时间 P95：≤2×周期 绿 / ≤4×周期 黄 / >4×周期 红
     function ftGrade(v) {
       if (v == null) return '';
@@ -2121,8 +3024,7 @@
       stat('fps','min','最低帧率(除静止)',fpsMinActive,1,'FPS'),
       stat('jank','sum','Jank · 本次累计',stats.jank_count,0,'次'),
       stat('big_jank','sum','BigJank · 本次累计',stats.big_jank_count,0,'次'),
-      stat('jank_rate','mean',stats.jank_frame_weighted ? '卡顿率（帧加权）' : '卡顿率（均值）',stats.jank_avg,2,'%',jankGrade(stats.jank_avg),true),
-      stat('stutter','weighted_mean','Stutter · 卡顿时长占比',stats.stutter_pct,2,'%'),
+      stat('stutter','weighted_mean','Stutter',stats.stutter_pct,2,'%'),
       stat('frame_p95_ms','p95','帧时间 P95',stats.frame_tails.p95_ms,1,'ms',ftGrade(stats.frame_tails.p95_ms),true),
       stat('low1','low1','1% Low',stats.frame_tails.low1,1,'FPS','',true),
       stat('low5','low5','5% Low',stats.frame_tails.low5,1,'FPS','',true),
@@ -2348,7 +3250,7 @@
     gaps.slice(0, 40).forEach(function (g) {
       var a = nearestCat(times, g.from * 1000), b = nearestCat(times, g.to * 1000);
       if (a == null || b == null) return;
-      data.push([{ xAxis: a }, { xAxis: b }]);
+      data.push([{ xAxis: chart.__frameX ? chart.__frameX(a) : a }, { xAxis: chart.__frameX ? chart.__frameX(b) : b }]);
     });
     try {
       chart.setOption({ series: [{ markArea: {
@@ -2808,19 +3710,30 @@
     var card=append('section',spec.cardClass || 'chart-card',parent);
     if(spec.id)card.id=spec.id;
     var header=append('div','chart-head',card);
-    var heading=append('h2','',header);
+    var titleGroup=spec.networkTotals ? append('div','network-heading',header) : header;
+    var heading=append('h2','',titleGroup);
     heading.textContent=spec.title;
     if(spec.help){
       var help=append('span','h2-q',heading);
       help.textContent='?';help.title=spec.help;
     }
+    var totals=null;
+    if (spec.networkTotals) {
+      totals=append('div','network-totals',titleGroup);
+      if (spec.statId==='stat-net') totals.id='net-totals';
+      append('span','',totals); append('span','',totals);
+    }
     var value=append('div','stat-line',header);
     if(spec.statId)value.id=spec.statId;
     var plot=append('div','chart',card);plot.id=spec.plotId;
-    return {card:card,heading:heading,value:value,plot:plot};
+    return {card:card,heading:heading,value:value,plot:plot,totals:totals};
   }
 
   window.PerfCharts = {
+    getAxisScale: getAxisScale,
+    setAxisScale: setAxisScale,
+    forgetAxisScales: forgetAxisScales,
+    updateNetworkTotals: updateNetworkTotals,
     rangeStatsLine: rangeStatsLine,
     formatFps: formatFps,
     isFpsUnit: isFpsUnit,
@@ -2831,6 +3744,9 @@
     createLiveBuffer: createLiveBuffer,
     makeChart: makeChart,
     metricOption: metricOption,
+    renderFrameChart: renderFrameChart,
+    setFramePin: setFramePin,
+    nearestFramePoint: nearestFramePoint,
     metricSignature: metricSignature,
     isProcessDiskRate: diskRate,
     renderMetric: renderMetric,
@@ -2850,6 +3766,7 @@
     paintTimeRange: paintTimeRange,
     initSortable: initSortable,
     enableLink: enableLink,
+    linkPlatformPointer: linkPlatformPointer,
     enableClickPin: enableClickPin,
     clearPin: _pinUnlockAll,
     createTimeSliders: createTimeSliders,
@@ -2879,6 +3796,7 @@
     updateStats: updateStats,
     computeStats: computeStats,
     androidJankDurations: androidJankDurations,
+    androidFrameWindows: androidFrameWindows,
     renderSummary: renderSummary,
     // v61：数据完整度（缺数率/原因/区间）+ 图上缺数灰带
     computeCompleteness: computeCompleteness,
@@ -3050,25 +3968,28 @@
     if(platform==='android'){
       row('FPS','SurfaceFlinger 使用目标图层的呈现时间戳，连续读取确认没有新增帧时记 0。滚动缓冲按超过 0.5 秒的间隔切段，在帧数最多的一段用间隔数除以时长。gfxinfo 通道使用应用系统帧计数增量除以查询时长。');
       row('Jank','SurfaceFlinger 统计新增间隔，超过正常帧节奏的 2 × 1.1 倍计一次。节奏取新增间隔中位数并匹配标准刷新档，新增帧不足 8 帧时采用刷新周期的 2 倍阈值。gfxinfo 通道使用系统卡顿帧增量。');
-      if (mode!=='live') row('BigJank / Stutter','Android 总览把已判为 Jank 且严格超过 125 ms 的呈现间隔计为 BigJank，次数已包含在 Jank 中。卡顿率按间隔个数计算，Stutter 是所有 Jank 间隔的时长之和除以全部有效呈现间隔的时长之和。只有逐帧间隔与短窗计数可核对时才显示这两项。仅有 gfxinfo 计数、缺少逐帧证据或混合目标的报告会跳过。');
+      row('BigJank / Stutter','已判为 Jank 且严格超过 125 ms 的呈现间隔计为 BigJank。图头的卡顿率按间隔个数计算，报告总览的 Stutter 是所有卡顿间隔时长之和除以全部有效呈现间隔时长之和。只有逐帧间隔与短窗计数可核对时才计算 BigJank 和 Stutter。');
       row('CPU 与内存','进程 CPU 以单核满载为 100%，进程占整机容量再除以核数。整机 CPU 统计所有核的忙碌比例。PSS 按比例分摊共享内存，RSS 为目标进程的驻留内存。微信小游戏跟随选定的 appbrand 进程。');
       row('温度与网络','温度总览显示电池传感器读数。网络速率汇总设备可见的非回环接口，包含其他应用流量及经这些接口传输的无线调试流量。');
       row('报告统计','新报告按各指标的新样本计算均值，排除重复引用；卡顿率按卡顿间隔总数除以有效间隔总数。旧报告缺少新鲜度或计数字段时按已有报告点统计。帧时间趋势使用新增帧的短窗分位数。');
     }else if(platform==='ios'){
       row('FPS','CoreProfile 使用系统图形事件的设备时间戳，窗口 FPS 为间隔数除以总时长，全程按有效窗长加权。Activity 对象 FPS 按对应进程、图形对象分别计算。旧 CoreAnimation 读数属于整屏，微信宿主队列读数是队列采样参考。');
       row('Jank / BigJank / Stutter','CoreProfile 当前间隔同时超过前三个间隔均值的 2 倍和 83⅓ ms 时计 Jank，同时超过 3 倍和 125 ms 时计 BigJank。Jank 次数已包含 BigJank。Stutter 是卡顿间隔时长占有效观测总时长的百分比。');
-      row('CPU 与内存','进程 CPU 以单核满载为 100%。占整机容量的进程百分比再除以设备逻辑核数。整机 CPU 展示与逐核负载核对后的系统忙碌比例。内存主项为目标进程的物理占用（physFootprint），驻留、私有及共享内存分别统计。线程数为同一目标进程的瞬时计数。');
+      row('CPU 与内存','进程 CPU 以单核满载为 100%。占整机容量的进程百分比再除以设备逻辑核数。整机 CPU 按设备时间匹配系统窗和进程窗，核对逐核负载后显示系统忙碌比例。首窗预热，缺少匹配或校验失败时留空。内存主项为目标进程的物理占用（physFootprint），驻留、私有及共享内存分别统计。线程数为同一目标进程的瞬时计数。');
       row('温度与网络','温度来自独立的电池温度观测。进程网络速率用上下行累计字节的增量除以实际间隔；微信网络计数跟随已核验的宿主进程。GPU 和系统图形节奏各有自己的设备范围。');
       row('进程磁盘','同一进程实例的累计读、写字节分别按设备进程年龄的时间差换算。首次取数、实例变化或计数回退时重新建立基线。图表以 MB/s 显示（1 MB = 1,000,000 字节），CSV 保留 bytes/s。');
     }else{
       var game=descriptors && descriptors.fps && descriptors.fps.source==='RenderService.wagame_buffer';
       row(game?'游戏图层 FPS':'FPS',game?'使用同一可见小游戏图层及缓冲队列，相邻读取间新增帧数除以实测时长。平均帧率按有效窗长加权，确认的零帧窗计入，缺少窗长时均值显示缺测。':'普通应用使用 SmartPerf 的 fps 字段，历史均值按有效观测计算。');
       row('Jank / BigJank',game?'游戏图层使用同一图层和队列相邻读取中可核验的连续呈现时间戳。新增间隔达到 100 ms 计 Jank，达到 300 ms 同时计 BigJank。缺少连续间隔时保留缺测。旧报告的计数以指标声明的来源为准。':'普通应用使用 SmartPerf 每轮 fpsJitters 的有效间隔。达到 100 ms 计 Jank，达到 300 ms 同时计 BigJank。无可靠间隔的窗口保留缺测。');
+      if(mode!=='live')row('Stutter','将达到 100 ms 的有效帧间隔时长相加，除以同一帧源全部有效间隔的总时长。BigJank 的时长只计一次。没有新帧间隔的静止窗、缺测窗均不进入分母。缺少可核对的逐帧依据时，总览跳过这一项。');
       row('CPU 与内存','SmartPerf 上报被测进程 CPU 百分比，分母尚未确认；整机与各核在 CPU 明细图查看。进程 PSS 包含按比例分摊的共享内存。微信根据实例证据标明宿主或子进程；同一宿主可能承载其他工作。SmartPerf 内存原始 kB 除以 1024 后显示为 MB。');
       row('温度与网络','温度总览使用电池读数；SoC 与机身传感器在明细图中分别显示。网络为整机上下行速率，设备原生 bytes/s 除以 1024 显示为 KB/s。GPU 频率和 GPU 负载分别读数。');
       row('进程磁盘','跟随已核验的进程实例，读、写分别以累计字节差除以设备实际采样间隔，并核验主机到达间隔。权限不足、实例变化或时钟不可信时留空。图表以 MB/s 显示（1 MB = 1,000,000 字节），CSV 保留 bytes/s。');
     }
+    row('帧率与卡顿','沿左轴读蓝色 FPS 折线，沿右轴读同一时间窗的卡顿次数。柱高为 Jank 总数，红色部分是其中的 BigJank。柱宽随时间轴缩放，仅用于区分采样窗口；卡顿持续时间须查看逐帧间隔。零次和缺测都留白，悬停或锁定时分别显示 0 次和 —。FPS 独立显示。只有总数的窗口标为未分级。');
     row('帧时间 P95 / 1% Low / 5% Low','顶部 P95 取全程有效逐帧间隔的第 95 百分位；Low 将最慢对应比例间隔的平均耗时折算为 FPS。少于 100 个间隔显示缺测，100～999 个标低置信，跨断档不拼接。');
+    row('纵轴刻度','仅帧时间图提供三箭头，少量长帧压低常规波动时可用保零对数。缩放或平移时，刻度随可见帧时间收放。网络下行读左轴，上行读右轴；双向量级相近时同尺，差距较大时在较小方向标明刻度放大倍率。两侧数字和悬停值都是实际 KB/s。其他指标使用线性刻度。');
     row('读数与缺测',mode==='live'?'当前观测随各数据源独立更新。会话累计覆盖开始以来的有效窗口；曲线只绘制最近一段。— 表示缺少有效观测，数值 0 表示实际测得零。':'顶部统计整份报告的有效观测，缩放只改变绘图区间。— 表示缺少有效观测，数值 0 表示实际测得零。');
     row('图表操作','悬停联动，点击锁定读数；再次点击同一时刻、双击或按 Esc 解锁。点击图例切换曲线，拖动卡片调整顺序。'+(mode==='live'?'':'拖动顶部时间条两端缩放，拖动中间平移。'));
     if(platform==='android' && mode!=='offline'){
@@ -3149,6 +4070,92 @@
     if(gameLayerFps(fps) || gameJankKeys.some(k=>descriptors[k]))return gameJankKeys;
     if(fps.source==='SP_daemon.fps' || smartPerfJankKeys.some(k=>descriptors[k]))return smartPerfJankKeys;
     return [];
+  }
+  function harmonyReportStutter(samples, points, changed, chartWindows) {
+    if(!Array.isArray(samples)||!Array.isArray(points)||samples.length!==points.length)return null;
+    var source=null,total=0,delayed=0,jankCount=0,bigJankCount=0,frameTargetEpoch=0;
+    var targetIdentity={},seen=new Map();
+    function sameIdentity(fields) {
+      return Object.keys(fields).every(function(key){
+        var value=fields[key];
+        if(value==null)return true;
+        if(typeof value!=='string'&&!Number.isSafeInteger(value))return false;
+        if(Object.prototype.hasOwnProperty.call(targetIdentity,key))return targetIdentity[key]===value;
+        targetIdentity[key]=value;return true;
+      });
+    }
+    for(var i=0;i<samples.length;i++){
+      var sample=samples[i],point=points[i];
+      if(!sample||!sample.metrics||!point||point.time!==sample.source_timestamp?.value)return null;
+      var metrics=sample.metrics,fps=metrics.fps||{},frame=sample.frame_interval_observation;
+      var native=metrics.frame_intervals_ns,intervals=point.frame_intervals_ns;
+      var game=gameLayerFps(fps),smartFps=fps.source==='SP_daemon.fps'&&fps.unit==='fps';
+      var smart=smartFps||native?.source==='SP_daemon.fpsJitters';
+      if(game&&fps.reason_code==='layer_changed')frameTargetEpoch++;
+      var gameCounts=gameJankKeys.map(key=>metrics[key]?.value),smartCounts=smartPerfJankKeys.map(key=>metrics[key]?.value);
+      var hasGameCount=gameCounts.some(value=>value!=null),hasSmartCount=smartCounts.some(value=>value!=null);
+      if(intervals!=null&&!Array.isArray(intervals))return null;
+      var hasFrames=intervals?.length>0;
+      var active=fps.value!=null&&fps.value!==0;
+      if(!hasFrames&&!active&&!hasGameCount&&!hasSmartCount&&!frame&&!native?.value?.length)continue;
+      if((!game&&!smart)||(game&&hasSmartCount)||(!game&&hasGameCount)||(!game&&active&&!smartFps))return null;
+      if(!game&&!hasFrames&&!hasSmartCount&&!frame)continue;
+      var kind=game?'game':'smartperf';
+      if(source&&source!==kind)return null;
+      source=kind;
+      var counts=game?gameCounts:smartCounts;
+      if(game&&(!Number.isFinite(fps.value)||fps.value<=0||fps.reason_code))return null;
+      var target=sample.target||{};
+      if(typeof target.app_id!=='string'||!target.app_id||!sameIdentity({app:target.app_id}))return null;
+      if(!game&&!sameIdentity({pid:target.process_id,generation:target.target_generation,
+                              instance:target.recording_process_instance??target.process_instance?.value}))return null;
+      if(!hasFrames){
+        if(hasGameCount||hasSmartCount||frame||native?.value?.length)return null;
+        continue;
+      }
+      var timestamp;
+      if(game){
+        var stamp=frame?.source_timestamp,duration=frame?.window_duration_ns,end=frame?.window_end_host_monotonic_ns;
+        var fpsWindow=fps.native_window;
+        if(frame?.source!=='RenderService.wagame_buffer.presentTime'||frame.scope!=='game_render_layer'||
+           stamp?.unit!=='ns'||stamp.clock_domain!=='RenderService_present'||!Number.isSafeInteger(stamp.value)||stamp.value<=0||
+           !Number.isSafeInteger(end)||!Number.isSafeInteger(duration)||duration<=0||duration>end||
+           ('observed_host_monotonic_ns' in fps&&fps.observed_host_monotonic_ns!==end)||
+           (fpsWindow!=null&&(fpsWindow.duration_ns!==duration||fpsWindow.end_host_monotonic_ns!==end))||
+           (native&&native.source==='SP_daemon.fpsJitters'&&native.value?.length))return null;
+        var layer=frame.layer;
+        if(!sameIdentity({layer:typeof layer==='string'?layer:layer?.name,node:frame.node_id??layer?.node_id,
+                          layerId:frame.layer_id??layer?.layer_id,queue:frame.buffer_queue_id??layer?.buffer_queue_id,
+                          frameGeneration:frame.target_generation,frameTargetEpoch:frameTargetEpoch}))return null;
+        timestamp=stamp.value;
+      }else{
+        if(frame||native?.source!=='SP_daemon.fpsJitters'||native.unit!=='ns'||native.reason_code||
+           !Array.isArray(native.value)||native.value.length!==intervals.length||
+           (native.raw!=null&&native.raw!==intervals.join(';;')))return null;
+        var clock=sample.source_timestamp;
+        if(!Number.isFinite(clock?.value)||clock.value<=0||!clock.unit||!clock.clock_domain||
+           !sameIdentity({clock:clock.clock_domain,timeUnit:clock.unit}))return null;
+        timestamp=clock.value;
+      }
+      var previous=seen.get(timestamp),frameTotal=0,jankTime=0,janks=0,big=0;
+      if(previous&&previous.length!==intervals.length)return null;
+      for(var j=0;j<intervals.length;j++){
+        var ns=intervals[j];
+        if(!Number.isSafeInteger(ns)||ns<=0||(previous&&previous[j]!==ns)||(!game&&native.value[j]!==ns))return null;
+        frameTotal+=ns;
+        if(ns>=100000000){jankTime+=ns;janks++;if(ns>=300000000)big++;}
+      }
+      if((counts[0]!=null&&counts[0]!==janks)||(counts[1]!=null&&counts[1]!==big))return null;
+      if(chartWindows && (previous || counts.some(value=>value==null)))
+        chartWindows.set(point,previous?false:[janks,big]);
+      if(previous)continue;
+      seen.set(timestamp,intervals);
+      total+=frameTotal;delayed+=jankTime;jankCount+=janks;bigJankCount+=big;
+    }
+    var relevant=source==='game'?['fps','frame_interval_observation'].concat(gameJankKeys):
+      ['frame_intervals_ns'].concat(smartPerfJankKeys);
+    return total>0&&Number.isSafeInteger(total)&&!(changed||[]).some(key=>relevant.includes(key))
+      ? {source:source,jankCount:jankCount,bigJankCount:bigJankCount,stutterPct:delayed/total*100} : null;
   }
   function metricView(key, metric) {
     // Older Harmony reports may carry their own view definitions for retired sensors.
@@ -3302,7 +4309,8 @@
   var diskRateFormat = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:4});
   function formatDiskRate(value) { return diskRateFormat.format(value); }
   function displayUnit(m,key) {
-    if(m.unit==='count' && (gameJankKeys.includes(key)||smartPerfJankKeys.includes(key)))return '次';
+    if(m.unit==='count' && (gameJankKeys.includes(key)||smartPerfJankKeys.includes(key)||
+       key==='jank.coreprofile_system_graphics'||key==='jank.coreprofile_system_graphics_big'))return '次';
     if(diskRate(key)&&m.unit==='bytes/s')return 'MB/s';
     if(key==='process.thread_count'&&m.unit==='count')return '个';
     return m.unit==='Hz'&&m.source==='SP_daemon.gpuFrequency' ? 'MHz' : m.unit==='bytes/s'&&m.statistic==='native_rate' ? 'KB/s' : smartPerfMemory(m) ? 'MB' : m.unit==='ratio' ? '%' : (m.unit==='c'||m.unit==='C') ? '°C' : m.unit==='bytes'&&m.statistic==='cumulative_counter' ? 'bytes' : m.unit==='KiB' || m.unit==='bytes' ? 'MiB' : m.unit; }
@@ -3328,7 +4336,7 @@
       mode==='weighted_mean'?points.map(function(p){return (p.weights||{})[key];}):null,
       diskRate(key)?formatDiskRate:null);
   }
-  function summaryItems(descriptors,points,changed) {
+  function summaryItems(descriptors,points,changed,forReport) {
     var cache={},items=[];changed=changed||[];
     function stats(key) {
       if(cache[key])return cache[key];
@@ -3349,7 +4357,8 @@
       var value=stats(key);if(!value||!finite(value[field]))return;
       var pssLabel=key==='mem_pss_kb' && gamePssLabel(descriptors[key],field==='max'?'峰值':'平均',false);
       var unit=descriptors[key].unit;
-      var display=isFpsUnit(unit) ? formatFps(value[field])
+      var display=forReport && key==='stutter.coreprofile_system_graphics' ? value[field].toFixed(2)
+        : isFpsUnit(unit) ? formatFps(value[field])
         : diskRate(key)?formatDiskRate(value[field]):Number(value[field].toFixed(unit==='ratio'?2:1)).toLocaleString();
       items.push({key:key,field:field,numericValue:value[field],signature:window.PerfCharts.metricSignature(descriptors[key],key),label:pssLabel||attributedLabel(label,descriptors[key]),value:display,unit:displayUnit(descriptors[key],key),hero:!!hero});
     }
@@ -3379,7 +4388,11 @@
       }
       if((k==='fps' && gameLayerFps(descriptors[k])) || k==='cpu_total_pct' || k==='cpu.system_total_pct' ||
          (k.startsWith('therm_') && k!=='therm_battery_c'))return;
-      v.summary.forEach(function(s){add(k,s,v.label+' · '+({mean:'平均',min:'最低',max:'最高',sum:'合计',weighted_mean:'时长加权平均'}[s]),false,true);});});
+      v.summary.forEach(function(s){
+        var suffix=forReport && s==='weighted_mean' ? '' : ' · '+({mean:'平均',min:'最低',max:'最高',sum:'合计',weighted_mean:'时长加权平均'}[s]);
+        add(k,s,v.label+suffix,false,true);
+      });
+    });
     return items;
   }
   function node(tag, cls, text, parent) {
@@ -3392,6 +4405,29 @@
       {key:'low5',label:'5% Low',numericValue:tails.low5,value:formatFps(tails.low5),unit:'FPS'}
     ];
   }
+  // The chart legends still name the aggregation. Report cards and comparison rows
+  // use the short metric name without changing its field or its source signature.
+  function reportSummaryItems(descriptors, points, changed, aggregates) {
+    var items=summaryItems(descriptors,points,changed,true);
+    var frame=aggregates && aggregates.harmonyStutter;
+    if(!frame)return items;
+    var counts=frame.source==='game'?gameJankKeys:smartPerfJankKeys;
+    var intervalMetric=descriptors[counts[0]] || descriptors.frame_intervals_ns || descriptors.fps || {};
+    var signature='harmony-jank-100ms-big-300ms-v1|'+frame.source+'|'+(intervalMetric.scope||'unknown');
+    // Earlier SmartPerf reports can have the original intervals without saved counts.
+    [frame.jankCount,frame.bigJankCount].forEach(function(value,i){
+      var item=items.find(item=>item.key===counts[i] && item.field==='sum');
+      if(!item){
+        item={key:counts[i],field:'sum',signature:signature,label:(i?'BigJank':'Jank')+' · 合计',unit:'次'};
+        items.push(item);
+      }
+      item.value=String(value);
+      item.numericValue=value;
+    });
+    items.push({key:'stutter.'+frame.source,field:'weighted_mean',signature:signature,label:'Stutter',
+      value:frame.stutterPct.toFixed(2),numericValue:frame.stutterPct,unit:'%'});
+    return items;
+  }
   function overviewItems(descriptors, points, changed, history, aggregates, platform, tails) {
     changed=changed||[];
     var jankKeys=platform==='harmonyos'?harmonyJankKeys(descriptors):[];
@@ -3402,7 +4438,7 @@
       });
     }
     if(history){
-      return window.PerfCharts.orderedReportItems(summaryItems(descriptors,points,changed)
+      return window.PerfCharts.orderedReportItems(reportSummaryItems(descriptors,points,changed,aggregates)
         .concat(frameTailCards(tails || window.PerfCharts.frameTails(points))));
     }
     var result=[];
@@ -3443,15 +4479,19 @@
     add('network.process_rx_bytes','网络接收');
     add('gpu_load','GPU');
     add(descriptors.therm_battery_c?'therm_battery_c':'temperature.battery_c','温度');
-    ['net_down_delta','net_up_delta'].forEach(function(k){if(descriptors[k]&&descriptors[k].statistic==='native_rate')add(k);});
-    if(!result.length)return summaryItems(descriptors,points,changed);
+    if(descriptors.net_down_delta?.statistic==='native_rate')add('net_down_delta');
+    if(!result.length)return summaryItems(descriptors,points,changed).filter(function(item){
+      return item.key!=='net_up_delta' && item.key!=='network.process_tx_bytes';
+    });
     return result;
   }
   function dispose(root) {
     window.PerfCharts.clearChartRange();
     var old=owners.get(root);
     if(old && old.closeHelp)old.closeHelp();
-    if(old) { old.disposed=true;if(old.visibility)old.visibility.disconnect();if(old.cancelDrag)old.cancelDrag();old.cards.forEach(function(c){if(c.chart)c.chart.dispose();});echarts.disconnect(old.group); }
+    if(old) { old.disposed=true;if(old.visibility)old.visibility.disconnect();if(old.cancelDrag)old.cancelDrag();
+      window.PerfCharts.forgetAxisScales(old.cards.map(c => c.chart));
+      old.cards.forEach(function(c){if(c.chart)c.chart.dispose();}); }
     owners.delete(root);
   }
   // Annotation sidecars use elapsed milliseconds, with the same source origin as plots.
@@ -3506,7 +4546,16 @@
     if(clicked && point && window.PerfCharts.pinClickTarget(previous,point.time)===null)point=null;
     state.pinTime=point ? point.time : null;
     var groups=[];
-    if(point)state.cards.forEach(function(c){if(c.card.hidden||!c.drawable.length)return;
+    if(point)state.cards.forEach(function(c){
+      if(c.card.hidden)return;
+      if(c.frameKeys){
+        var sec=(point.time-state.origin)/state.scale,frame=window.PerfCharts.nearestFramePoint(c.frameRows,sec);
+        if(!frame || Math.abs(frame.time-sec)>1e-7){groups.push({name:c.title,text:'本事件未采样'});return;}
+        groups.push({name:c.title,text:'FPS '+(finite(frame.fps)?formatFps(frame.fps):'—')+
+          ' · Jank '+(finite(frame.jank)?frame.jank+' 次':'—')+'，其中 BigJank '+(finite(frame.big)?frame.big+' 次':'—')});
+        return;
+      }
+      if(!c.drawable.length)return;
       groups.push({name:c.title,text:c.drawable.map(function(item){var m=state.descriptors[item.key],v=point.values[item.key];
         return metricName(item.key,m,state.descriptors)+' '+(point.observation_mode==='metric_update'&&!Object.prototype.hasOwnProperty.call(point.values,item.key)?'本事件未采样':displayText(v,m,item.key));}).join(' · ')});});
     var snapshot=point?{t:fmt((point.time-state.origin)/state.scale)+' '+state.timeLabel,groups:groups}:null;
@@ -3517,7 +4566,13 @@
       state.snapshot.hidden=!point;
       state.snapshot.innerHTML=window.PerfCharts.pinSnapshotHtml(snapshot);
     }
-    state.cards.forEach(function(c){if(c.chart)c.chart.setOption({series:c.drawable.map(function(item){return {id:item.key,markLine:{silent:true,symbol:'none',animation:false,label:{show:false},lineStyle:{color:'#4fc3f7',width:2,type:'solid'},data:point?[{xAxis:(point.time-state.origin)/state.scale}]:[]}};})});});
+    state.cards.forEach(function(c){
+      if(!c.chart)return;
+      if(c.frameKeys){window.PerfCharts.setFramePin(c.chart,point?(point.time-state.origin)/state.scale:null);return;}
+      // An offscreen chart may still show the previous update's series. Adding
+      // a markLine for a newly arrived metric would create an untyped series.
+      if(c.plottedItems)c.chart.setOption({series:c.plottedItems.map(function(item){return {id:item.key,markLine:{silent:true,symbol:'none',animation:false,label:{show:false},lineStyle:{color:'#4fc3f7',width:2,type:'solid'},data:point?[{xAxis:(point.time-state.origin)/state.scale}]:[]}};})});
+    });
   }
   function sliderUI(state) {
     window.PerfCharts.paintTimeRange(state.start,state.end,{selection:state.selection,left:state.leftHandle,right:state.rightHandle});
@@ -3627,6 +4682,56 @@
       return values?Object.assign({},p,{values:values}):p;
     })};
   }
+  var coreFrameKeys=['fps.coreprofile_system_graphics','jank.coreprofile_system_graphics','jank.coreprofile_system_graphics_big'];
+  function platformFrameKeys(platform,descriptors,aggregates) {
+    if(platform==='harmonyos'){
+      var counts=harmonyJankKeys(descriptors);
+      if(!counts.length && aggregates?.harmonyStutter?.source==='smartperf')counts=smartPerfJankKeys;
+      return descriptors.fps || counts.length ? ['fps'].concat(counts) : [];
+    }
+    if(platform!=='ios')return [];
+    if(coreFrameKeys.some(key=>descriptors[key]))return coreFrameKeys;
+    // Independent Activity objects do not share an event stream. Preserve their
+    // original charts when an older capture has more than one possible FPS source.
+    var fps=objectKeys(descriptors).concat(descriptors.fps?['fps']:[]);
+    return fps.length===1?[fps[0]]:[];
+  }
+  function platformFramePoints(points,keys,descriptors,changed,origin,scale) {
+    var rows=new Map(),fpsKey=keys[0];
+    // Some recordings deliver complementary metrics in separate events with
+    // exactly the same source clock. Fuse only that instant, never nearby points.
+    function merge(row,name,value){
+      if(!finite(row[name])){if(!row.conflicts?.has(name))row[name]=value;return;}
+      if(finite(value)&&row[name]!==value){
+        (row.conflicts||(row.conflicts=new Set())).add(name);
+        row[name]=null;
+      }
+    }
+    points.forEach(function(point){
+      var values=point.values,verified=point.harmonyJankWindow;
+      if(verified===false || (!verified && !keys.some(key=>Object.hasOwn(values,key))))return;
+      var row=rows.get(point.time);
+      if(!row){row={time:(point.time-origin)/scale};rows.set(point.time,row);}
+      if(Object.hasOwn(values,fpsKey)){
+        var fps=values[fpsKey],unit=descriptors[fpsKey]?.unit;
+        merge(row,'fps',!changed.includes(fpsKey) && isFpsUnit(unit) && finite(fps) && fps>=0 ? fps : null);
+        if(point.weights?.[fpsKey]>0)row.weight=point.weights[fpsKey];
+      }
+      [1,2].forEach(function(i){
+        var key=keys[i];if(!key || (!verified && !Object.hasOwn(values,key)))return;
+        var value=verified?verified[i-1]:values[key];
+        merge(row,i===1?'jank':'big',!changed.includes(key) && (verified || descriptors[key]?.unit==='count') &&
+          Number.isSafeInteger(value) && value>=0 ? value : null);
+      });
+    });
+    return Array.from(rows.values(),function(row){
+      if(!finite(row.fps))row.fps=null;
+      if(!finite(row.jank))row.jank=null;
+      if(!finite(row.big) || !finite(row.jank) || row.big>row.jank)row.big=null;
+      delete row.conflicts;
+      return row;
+    }).sort((a,b)=>a.time-b.time);
+  }
   function render(root, descriptors, points, origin, unit, changed, history, session, platform, labels, networkObservations, aggregates) {
     var groups=metricGroups;
     var jankKeys=platform==='harmonyos'?harmonyJankKeys(descriptors):[];
@@ -3638,15 +4743,33 @@
         return g;
       });
     }
-    groups=viewGroups(descriptors,groups);
+    var frameKeys=platformFrameKeys(platform,descriptors,aggregates);
+    var objects=objectKeys(descriptors);
+    groups=objects.filter(function(k){return !metricView(k,descriptors[k]);}).map(function(k){return [metricName(k,descriptors[k],descriptors),[k],['#4fc3f7']];}).concat(viewGroups(descriptors,groups));
+    var frameMetrics=new Set(frameKeys.concat(platform==='ios'?['stutter.coreprofile_system_graphics']:[]));
+    groups=groups.map(function(g){
+      var remaining=g[1].map((key,i)=>({key:key,color:g[2][i]})).filter(item=>!frameMetrics.has(item.key));
+      return [g[0],remaining.map(item=>item.key),remaining.map(item=>item.color)];
+    }).filter(g=>g[1].length);
     groups.sort(function(a,b){
       function rank(g){return g[1].some(function(k){return k.indexOf('fps')===0;})?0:g[1].some(function(k){return /^(jank|stutter)\./.test(k);})?1:2;}
       return rank(a)-rank(b);
     });
-    var objects=objectKeys(descriptors), active=keys.filter(function(k){return descriptors[k];}).concat(objects,registeredKeys(descriptors)).filter(function(k,i,a){return a.indexOf(k)===i;});
-    var signature=session+'|'+jankKeys.join(',')+'|'+active.map(function(k){return k+':'+descriptors[k].unit+':'+descriptors[k].scope+':'+!!descriptors[k].attribution_varied+':'+JSON.stringify(metricView(k,descriptors[k]));}).join('|'), state=owners.get(root);
-    if(!state || state.signature!==signature){
-      dispose(root);root.textContent='';state={signature:signature,cards:[],group:'platform-'+(++nextId),start:0,end:100,pinTime:null};owners.set(root,state);
+    var active=keys.filter(function(k){return descriptors[k];}).concat(objects,registeredKeys(descriptors)).filter(function(k,i,a){return a.indexOf(k)===i;});
+    var signature=session+'|'+frameKeys.join(',')+'|'+active.map(function(k){return k+':'+descriptors[k].unit+':'+descriptors[k].scope+':'+!!descriptors[k].attribution_varied+':'+JSON.stringify(metricView(k,descriptors[k]));}).join('|'), state=owners.get(root);
+    // A source may temporarily disappear or publish its first metric mid-run.
+    // Keep only the user's preference for the same session, card and unit.
+    function rememberScale(c) {
+      if (!c.scaleKey || !c.chart) return;
+      var axis = window.PerfCharts.getAxisScale(c.chart);
+      if (axis && axis.mode !== 'auto') state.scaleModes.set(c.scaleKey, axis.mode);
+      else state.scaleModes.delete(c.scaleKey);
+    }
+    if(!state || state.signature!==signature || state.platform!==platform){
+      var sameSession = state && state.session === session && state.platform === platform;
+      if (sameSession) state.cards.forEach(rememberScale);
+      var scaleModes = sameSession ? state.scaleModes : new Map();
+      dispose(root);root.textContent='';state={signature:signature,session:session,platform:platform,scaleModes:scaleModes,cards:[],group:'platform-'+(++nextId),start:0,end:100,pinTime:null};owners.set(root,state);
       var summaryClass=history && platform==='harmonyos'?'summary harmony-report-summary':
         jankKeys.length?'summary harmony-frame-summary':'summary';
       var summary=node('div',summaryClass,null,root);state.summary=summary;
@@ -3661,37 +4784,28 @@
       state.unavailable=node('details','platform-unavailable',null,root);
       state.unavailableTitle=node('summary',null,null,state.unavailable);
       state.unavailableBody=node('div',null,null,state.unavailable);
-      objects.filter(function(k){return !metricView(k,descriptors[k]);}).map(function(k){return [metricName(k,descriptors[k],descriptors),[k],['#4fc3f7']];}).concat(groups).forEach(function(group){
+      if(frameKeys.length){
+        // Keep the FPS card ID so existing saved chart order survives the merge.
+        var id='platform-'+(history?'history':'live')+'-'+frameKeys[0].replace(/[^a-z0-9_-]/gi,'_');
+        var combined=window.PerfCharts.createMetricCard(plotRoot,{id:id,plotId:id+'-plot',
+          cardClass:'chart-card platform-metric-card frame-chart-card',title:'帧率与卡顿'});
+        combined.frameKeys=frameKeys;combined.title='帧率与卡顿';combined.items=[];
+        state.cards.push(combined);
+      }
+      groups.forEach(function(group){
         var byUnit={};group[1].forEach(function(k,i){if(descriptors[k]){var u=displayUnit(descriptors[k],k)||'unknown';(byUnit[u]||(byUnit[u]=[])).push({key:k,color:group[2][i]});}});
         Object.keys(byUnit).forEach(function(u){
           var id='platform-'+(history?'history':'live')+'-'+byUnit[u][0].key.replace(/[^a-z0-9_-]/gi,'_');
           var parts=window.PerfCharts.createMetricCard(plotRoot,{
             id:id,plotId:id+'-plot',cardClass:'chart-card platform-metric-card',
+            networkTotals:group[0]==='进程网络速率'||group[0]==='网络流量',
             title:group[0]+(Object.keys(byUnit).length>1?' · '+u:'')
           });
           var card=parts.card,heading=parts.heading,value=parts.value,plot=parts.plot;
           var diskNote=byUnit[u].every(function(item){return diskRate(item.key);})?node('p','platform-chart-note',null,card):null;
-          state.cards.push({items:byUnit[u],unit:u,title:group[0],heading:heading,card:card,value:value,plot:plot,chart:null,diskNote:diskNote});
+          state.cards.push({items:byUnit[u],unit:u,title:group[0],scaleKey:JSON.stringify([group[0],u]),heading:heading,card:card,value:value,plot:plot,chart:null,diskNote:diskNote,totals:parts.totals});
         });
       });
-      var adjacentJank=null;
-      if(jankKeys.length){
-        var fpsCard=state.cards.find(c=>c.items.some(item=>item.key==='fps'));
-        var jankCard=state.cards.find(c=>c.items.some(item=>jankKeys.includes(item.key)));
-        if(!jankCard){
-          // The old recording identified the FPS source but did not store counts or usable intervals.
-          var id='platform-'+(history?'history':'live')+'-'+jankKeys[0].replace(/\./g,'_');
-          jankCard=window.PerfCharts.createMetricCard(plotRoot,{
-            id:id,plotId:id+'-plot',cardClass:'chart-card platform-metric-card',title:'卡顿'});
-          jankCard.items=[];state.cards.push(jankCard);
-        }
-        jankCard.heading.textContent='卡顿（Jank / BigJank）';
-        jankCard.jankNote=node('p','platform-chart-note',null,jankCard.card);
-        if(fpsCard){
-          adjacentJank={predecessor:fpsCard.card,card:jankCard.card};
-          fpsCard.card.after(jankCard.card);
-        }
-      }
       if ((!history || state.labelHistory) && typeof IntersectionObserver === 'function') {
         var byCard = new Map(state.cards.map(function(c){return [c.card,c];}));
         state.visibility = new IntersectionObserver(function(entries){
@@ -3714,7 +4828,7 @@
         }, {rootMargin:'200px'});
         state.cards.forEach(function(c){if(history)c.inView=false;state.visibility.observe(c.card);});
       }
-      window.PerfCharts.initSortable(plotRoot,'platform-main',adjacentJank);
+      window.PerfCharts.initSortable(plotRoot,'platform-main');
     }
     state.points=points;state.descriptors=descriptors;state.origin=origin;state.unit=unit;state.changed=changed;
     state.scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;state.timeLabel=({ns:1,us:1,ms:1,s:1}[unit]?'秒':unit||'源时间差');
@@ -3724,7 +4838,7 @@
     });});
     var unavailable=[];
     active.forEach(function(k){
-      if(diskRate(k)||jankKeys.includes(k))return;
+      if(diskRate(k)||frameKeys.includes(k)||k==='stutter.coreprofile_system_graphics')return;
       var m=descriptors[k];
       var has=observedCounts[k];
       if(!has || !m.unit || m.unit==='unknown' || changed.indexOf(k)>=0)
@@ -3746,14 +4860,29 @@
     state.cards.forEach(function(c){
       var drawable=c.items.filter(function(item){var m=descriptors[item.key];return m.unit&&m.unit!=='unknown'&&changed.indexOf(item.key)<0&&observedCounts[item.key];});
       c.drawable=drawable;
-      c.card.hidden=!drawable.length&&!c.diskNote&&!c.jankNote;
-      if(c.jankNote){
-        var missing=jankKeys.filter(key=>!drawable.some(item=>item.key===key));
-        c.jankNote.hidden=!missing.length;
-        var names=missing.map(key=>key.endsWith('_big')?'BigJank':'Jank').join(' / ');
-        c.jankNote.textContent=missing.length?names+' 暂无数据 · '+
-          (missing.some(key=>changed.includes(key))?'会话内指标口径发生变化':'当前范围没有可核验的帧间隔计数'):'';
-        c.plot.hidden=c.value.hidden=!drawable.length;
+      if(c.frameKeys)c.frameRows=platformFramePoints(points,c.frameKeys,descriptors,changed,origin,state.scale);
+      var hasData=c.frameKeys?c.frameRows.length>0:drawable.length>0;
+      c.card.hidden=!hasData&&!c.diskNote;
+      if(c.totals){
+        var nativeRate=platform==='harmonyos',traffic=aggregates&&aggregates.network_totals;
+        var trafficKeys=nativeRate?['net_up_delta','net_down_delta']:['network.process_tx_bytes','network.process_rx_bytes'];
+        var totals={},colors={};
+        trafficKeys.forEach(function(key,i){
+          var direction=i?'down':'up', item=c.items.find(function(it){return it.key===key;});
+          if(!item)return;
+          colors[direction]=item.color;
+          var metric=descriptors[key];
+          if(metric && changed.indexOf(key)<0 && metric.statistic===(nativeRate?'native_rate':'counter_rate')){
+            totals[direction]=traffic?.[direction];
+          }
+        });
+        var trafficHint=nativeRate?'按相邻有效观测的源时间差和本窗整机速率估算，间隔超过 3 秒跳过。':
+          '累计同一进程实例相邻有效收发计数的增量。缺测和计数重置后重新建立基线。';
+        trafficHint+=' 范围为本次采集，缩放只改变曲线；1 MB = 1,000,000 字节。';
+        window.PerfCharts.updateNetworkTotals(c.totals,totals,nativeRate,trafficHint,colors);
+        if(!hasData)c.value.textContent='';
+        c.plot.hidden=!hasData;
+        if(finite(totals.up)||finite(totals.down))c.card.hidden=false;
       }
       if(c.diskNote){
         var missing=c.items.filter(function(item){return !drawable.includes(item);});
@@ -3767,11 +4896,49 @@
       }
       c.pendingDraw=null;
       if(c.title==='FPS')c.heading.textContent=metricName('fps',descriptors.fps);
-      if(!drawable.length){if(c.chart){c.chart.dispose();c.chart=null;}return;}
+      if(!hasData){
+        if(c.chart){
+          rememberScale(c);
+          window.PerfCharts.forgetAxisScales([c.chart]);
+          c.chart.dispose();c.chart=null;
+        }
+        return;
+      }
       function drawCard(){
-        var statsItems=c.jankNote?drawable:drawable.slice(0,1);
+        if(!c.chart){
+          c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
+          window.PerfCharts.linkPlatformPointer(state,c.chart);
+          c.chart.getZr().on('click',function(e){var pos=[e.offsetX,e.offsetY];
+            if(!c.chart.containPixel({gridIndex:0},pos))return;
+            var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);
+            if(c.frameKeys){var frame=window.PerfCharts.nearestFramePoint(c.frameRows,value);if(!frame)return;value=frame.time;}
+            setPin(state,state.origin+value*state.scale,true);});
+          c.chart.getZr().on('dblclick',function(){setPin(state,null);});
+          c.chart.on('datazoom',function(e){
+            var range=e.batch?e.batch[0]:e;
+            if(!state.slider||!finite(range.start)||!finite(range.end))return;
+            if(range.start===state.start&&range.end===state.end)return;
+            zoom(state,range.start,range.end);
+          });
+        }
+        var scale=state.scale;
+        var axis={type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1};
+        if(c.frameKeys){
+          var fpsKey=c.frameKeys[0],fpsMetric=descriptors[fpsKey],totals=[null,null];
+          c.frameRows.forEach(function(row){[row.jank,row.big].forEach(function(n,i){if(finite(n))totals[i]=(totals[i]||0)+n;});});
+          var weighted=gameLayerFps(fpsMetric)||metricView(fpsKey,fpsMetric)?.summary.includes('weighted_mean');
+          var details=[fpsMetric?window.PerfCharts.rangeStatsLine(metricName(fpsKey,fpsMetric,descriptors),
+            c.frameRows.map(row=>row.fps),'FPS',weighted?'weighted_mean':'mean',weighted?c.frameRows.map(row=>row.weight):null):null,
+            'Jank '+(totals[0]===null?'—':totals[0]+' 次')+'，其中 BigJank '+(totals[1]===null?'—':totals[1]+' 次')];
+          c.value.textContent=details.filter(Boolean).join('  /  ');
+          c.value.title='按当前曲线的有效窗口统计，BigJank 已计入 Jank。';
+          window.PerfCharts.renderFrameChart(c.chart,{points:c.frameRows,xAxis:axis,zoom:history,live:!history,origin:state.origin/scale,fpsWeighted:weighted,
+            fpsName:fpsMetric?metricName(fpsKey,fpsMetric,descriptors):'FPS'}, {replaceMerge:['series']});
+          if(!c.chart.getWidth || c.chart.getWidth()!==c.plot.clientWidth || c.chart.getHeight()!==c.plot.clientHeight)c.chart.resize();
+          return;
+        }
+        var statsItems=drawable.slice(0,1);
         c.value.textContent=statsItems.map(function(item){var m=descriptors[item.key];
-          if(c.jankNote || (item.key==='fps' && gameLayerFps(m)))return rangeStats(item.key,m,descriptors,points);
           var view=metricView(item.key,m);
           if(view&&view.summary.some(function(s){return s==='sum'||s==='weighted_mean';})){
             var selected={};selected[item.key]=m;
@@ -3783,21 +4950,7 @@
           if(systemMemory(m)){var st=window.PerfCharts.valueStats(values);statsText='平均 '+memoryText(st.mean)+' · 最低 '+memoryText(st.min)+' · 最高 '+memoryText(st.max);}
           if(m.unit==='fps')statsText=statsText.split(' · P95')[0];
           return metricName(item.key,m,descriptors)+' '+statsText;}).join('  /  ');
-        c.value.title=c.jankNote?'统计栏汇总当前曲线中的有效窗口。BigJank 已计入 Jank。':
-          '统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
-        if(!c.chart){
-          c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
-          c.chart.getZr().on('click',function(e){if(!c.chart.containPixel({gridIndex:0},[e.offsetX,e.offsetY]))return;
-            var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);setPin(state,state.origin+value*state.scale,true);});
-          c.chart.getZr().on('dblclick',function(){setPin(state,null);});
-          c.chart.on('datazoom',function(e){
-            var range=e.batch?e.batch[0]:e;
-            if(!state.slider||!finite(range.start)||!finite(range.end))return;
-            if(range.start===state.start&&range.end===state.end)return;
-            state.start=range.start;state.end=range.end;sliderUI(state);drawLabels(state);
-          });
-        }
-        var scale={ns:1e9,us:1e6,ms:1e3,s:1}[unit]||1;
+        c.value.title='统计栏为首个有效指标，按指标声明汇总；其他序列见图例、悬停和原始观测统计。';
         c.chart.__rangeSource = {
           origin:state.origin/state.scale,
           pixel:function(sec) {return c.chart.convertToPixel({xAxisIndex:0},sec);},
@@ -3807,13 +4960,24 @@
             return c.drawable.map(function(item){return rangeStats(item.key,state.descriptors[item.key],state.descriptors,selected);});
           }
         };
+        var frameTimeMs = c.unit === 'ms' && (c.title === '帧时间' ||
+          drawable.every(item => item.key.startsWith('frame_time.')));
+        var integerAxis = drawable.every(function(item){
+          var m=descriptors[item.key];
+          return factor(m,item.key)===1 && (m.unit==='count' || (m.unit==='bytes' && m.statistic==='cumulative_counter'));
+        });
+        var tickFormat = c.title==='系统内存' ? memoryText :
+          integerAxis ? value => Number.isInteger(value) ? fmt(value) : '' : undefined;
         window.PerfCharts.renderMetric(c.chart, {
           zoom: history, live: !history,
-          xAxis: {type:'value',splitLine:{show:false},name:state.timeLabel,nameTextStyle:{fontSize:10},axisLabel:{fontSize:10,formatter:fmt},min:points.length?(points[0].time-origin)/scale:0,max:points.length>1?(points[points.length-1].time-origin)/scale:(points.length?(points[0].time-origin)/scale:0)+1},
-          yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,axisLabel:{fontSize:10,formatter:c.title==='系统内存'?memoryText:undefined}},
-          series: drawable.flatMap(function(item){var m=descriptors[item.key];var line={
+          frameTimeMs: frameTimeMs, scaleEligible: frameTimeMs, axisMode: frameTimeMs ? state.scaleModes.get(c.scaleKey) : undefined,
+          xAxis: axis,
+          yAxis: {type:'value',name:c.title==='系统内存'?'':c.unit,nameLocation:'middle',nameGap:36,min:0,
+            minInterval:integerAxis?1:undefined,axisLabel:{fontSize:10,formatter:tickFormat}},
+          series: drawable.map(function(item){var m=descriptors[item.key];var line={
             id:item.key,name:metricName(item.key,m,descriptors),
-            valueFormatter:isFpsUnit(m.unit)?formatFps:diskRate(item.key)?function(v){return formatDiskRate(v)+' '+c.unit;}:systemMemory(m)?memoryText:undefined,
+            missingLabel:diskRate(item.key)?'—':undefined,
+            valueFormatter:isFpsUnit(m.unit)?formatFps:diskRate(item.key)?function(v){return formatDiskRate(v)+' '+c.unit;}:systemMemory(m)?memoryText:integerAxis?v=>fmt(v)+' '+c.unit:undefined,
             showSymbol:observedCounts[item.key]===1,symbolSize:6,
             color:item.color,
             data:data(points,item.key,origin,unit).map(function(row){return [row[0],finite(row[1])?row[1]/factor(m,item.key):null];})
@@ -3822,9 +4986,10 @@
               if(item.key==='network.process_rx_bytes'||item.key==='net_down_delta')line.rateDirection='下行';
               if(item.key==='network.process_tx_bytes'||item.key==='net_up_delta')line.rateDirection='上行';
             }
-            return [line];
+            return line;
           })
         }, {replaceMerge:['series']});
+        c.plottedItems=drawable;
         if(!c.chart.getWidth || c.chart.getWidth()!==c.plot.clientWidth || c.chart.getHeight()!==c.plot.clientHeight)c.chart.resize();
       }
       if(c.inView===false)c.pendingDraw=drawCard;
@@ -3833,11 +4998,10 @@
     state.networkObservations=networkObservations||[];
     if(history){zoom(state,state.start,state.end);drawWave(state);}else drawLabels(state);
     if(state.pinTime!=null)setPin(state,state.pinTime);
-    window.PerfCharts.enableLink(state.group);
   }
   if(window.addEventListener)window.addEventListener('resize',function(){owners.forEach(function(state){drawWave(state);setPin(state,state.pinTime);drawLabels(state);});});
   if(window.addEventListener)window.addEventListener('keydown',function(e){if(e.key==='Escape')owners.forEach(function(s){if(s.pinTime!==null)setPin(s,null);});});
-  window.PerfPlatformCards={displayText:displayText,displayUnit:displayUnit,factor:factor,metricView:metricView,viewGroups:viewGroups,labelRows:labelRows,iosChartData:iosChartData,keys:keys,requestKeys:requestKeys,render:render,dispose:dispose,data:data,summaryItems:summaryItems,overviewItems:overviewItems,metricName:metricName};
+  window.PerfPlatformCards={displayText:displayText,displayUnit:displayUnit,factor:factor,metricView:metricView,viewGroups:viewGroups,labelRows:labelRows,iosChartData:iosChartData,keys:keys,requestKeys:requestKeys,render:render,dispose:dispose,data:data,summaryItems:summaryItems,reportSummaryItems:reportSummaryItems,overviewItems:overviewItems,metricName:metricName,harmonyReportStutter:harmonyReportStutter};
 })();
 // One projection for historical rows and embedded offline samples. Legacy
 // auxiliary envelopes are handled here, never by individual report pages.
@@ -3889,8 +5053,17 @@
            old.value.join(';;')===old.raw)point.frame_intervals_ns=old.value;
       }
       if(Object.keys(weights).length)point.weights=weights;return point;});
+    var aggregates=meta?.network_totals?{network_totals:meta.network_totals}:null;
+    if(meta && meta.platform==='harmonyos'){
+      // Publish the very same verified windows used by the report totals. Discard
+      // the whole provisional map if stream identity or interval validation failed.
+      var windows=new Map();
+      var frame=window.PerfPlatformCards.harmonyReportStutter(samples,points,changed,windows);
+      if(frame)windows.forEach(function(counts,point){point.harmonyJankWindow=counts;});
+      aggregates=Object.assign(aggregates||{},{harmonyStutter:frame});
+    }
     if(samples.some(function(s){return !!s.observation_source;}))points.sort(function(a,b){return a.time-b.time;});
-    return {samples:samples,descriptors:descriptors,points:points,changed:changed,
+    return {samples:samples,descriptors:descriptors,points:points,changed:changed,aggregates:aggregates,
       origin:points.length?points[0].time:0,unit:samples.length?samples[0].source_timestamp.unit:null};
   }
   function fromRows(rows) {

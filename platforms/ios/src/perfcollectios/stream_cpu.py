@@ -1,4 +1,5 @@
 """Source-defined process CPU: one core=100; no inferred timebase or calibration."""
+from fractions import Fraction
 import math
 from .transport import TransportError
 
@@ -122,7 +123,15 @@ def cpu_metric(observation,*,synthetic,source_version,timing):
         "sampling":timing,"scale":SCALE,"native_observation":observation}
 
 
-def system_cpu_metric(row, process_window, last_end, *, first_window=False):
+def _mach_window(start, end):
+    return type(start) is int and type(end) is int and 0 <= start < end < 2**64
+
+
+def _window_overlap(start, end, proc_start, proc_end):
+    return min(end, proc_end) - max(start, proc_start)
+
+
+def system_cpu_metric(row, process_window, last_end, *, first_window=False, missing_reason=None):
     """Normalize aggregate single-core loads only with corroborating per-core data."""
     metric = {"value": None, "display_name": "Device CPU utilization", "unit": "%", "scope": "device",
               "source": "pymobiledevice3.sysmontap.SystemCPUUsage.CPU_TotalLoad",
@@ -134,23 +143,24 @@ def system_cpu_metric(row, process_window, last_end, *, first_window=False):
         return {**metric, "reason": reason}
 
     if row is None:
-        return missing("No system CPU window paired in this Sysmon packet")
+        return missing(missing_reason or "No system CPU window paired in the recent Sysmon data")
     start, end = row.get("StartMachAbsTime"), row.get("EndMachAbsTime")
-    proc_start, proc_end = process_window["start"], process_window["end"]
     if first_window:
-        if type(start) is int and type(end) is int and 0 <= start < end < 2**64:
+        if _mach_window(start, end):
             metric["native_window"] = {"clock_domain": "device.mach_absolute_time", "start": start,
                                        "end": end, "unit": "ticks", "timebase": None}
         return missing("First system CPU window is warm-up")
-    if type(start) is not int or type(end) is not int or not 0 <= start < end < 2**64:
+    if not _mach_window(start, end):
         return missing("Invalid system CPU native window")
     if last_end is not None and start < last_end:
         return missing("System CPU window repeats or overlaps a previous window")
-    if proc_start is None or proc_end is None or proc_start >= proc_end:
-        return missing("No valid process window to align with system CPU")
-    overlap = min(end, proc_end) - max(start, proc_start)
-    if 2*overlap < max(end-start, proc_end-proc_start):
-        return missing("System CPU window does not sufficiently overlap the current process window")
+    if process_window is not None:
+        proc_start, proc_end = process_window["start"], process_window["end"]
+        if not _mach_window(proc_start, proc_end):
+            return missing("No valid process window to align with system CPU")
+        overlap = _window_overlap(start, end, proc_start, proc_end)
+        if 2*overlap < max(end-start, proc_end-proc_start):
+            return missing("System CPU window does not sufficiently overlap the current process window")
     metric["native_window"] = {"clock_domain": "device.mach_absolute_time", "start": start,
                                "end": end, "unit": "ticks", "timebase": None}
     count = row.get("CPUCount")
@@ -169,3 +179,100 @@ def system_cpu_metric(row, process_window, last_end, *, first_window=False):
             "reason": "Native total agrees with the sum of all advertised per-core percentages",
             "native_observation": {"CPU_TotalLoad": total, "CPUCount": count,
                                    "per_cpu_total_load": loads, "formula": "CPU_TotalLoad / CPUCount"}}
+
+
+class SystemCpuWindows:
+    """Match one-use Mach windows from the current and previous Sysmon data packet."""
+
+    def __init__(self):
+        self.target = None
+        self.reset()
+
+    def reset(self):
+        self.current = {}
+        self.recent = {}
+        self.warmup = None
+        self.warmup_consumed = False
+        self.last_end = None
+        self.last_process = None
+        self.invalid_window = False
+
+    def stage(self, rows, entry, target):
+        if self.target != target:
+            self.reset()
+            self.target = target
+        if not any("Processes" in row or "SystemCPUUsage" in row for row in rows):
+            return  # Heartbeats do not count as data packets.
+        self.recent = dict(sorted(self.current.items())[-8:])
+        self.current = {}
+        self.invalid_window = False
+        windows = []
+        for index, row in enumerate(rows):
+            if "SystemCPUUsage" in row:
+                start, end = row.get("StartMachAbsTime"), row.get("EndMachAbsTime")
+                if _mach_window(start, end):
+                    windows.append(((start, end), index, row))
+                else:
+                    self.invalid_window = True
+        if self.warmup is None and windows:
+            self.warmup = min(window for window, _, _ in windows)
+        for window, index, row in windows:
+            if window == self.warmup and self.warmup_consumed:
+                continue
+            if self.last_end is not None and window[0] < self.last_end:
+                continue
+            metric = system_cpu_metric(row, None, None, first_window=window == self.warmup)
+            previous = self.current.get(window) or self.recent.get(window)
+            ref = entry["native_ref"]
+            if previous is None:
+                self.current[window] = metric, ref, index, None
+                continue
+            first, first_ref, first_index, conflict = previous
+            if conflict is None and first != metric:
+                first = system_cpu_metric(None, None, None,
+                    missing_reason="Conflicting system CPU rows for the same Mach window")
+                first["native_window"] = metric["native_window"]
+                conflict = ref, index
+            self.current[window] = first, first_ref, first_index, conflict
+
+    def match(self, process_window):
+        start, end = process_window["start"], process_window["end"]
+        if not _mach_window(start, end):
+            self.reset()
+            return system_cpu_metric(None, None, None,
+                missing_reason="No valid process window to align with system CPU")
+        if self.last_process is not None and end < self.last_process:
+            self.reset()
+            self.last_process = end
+            return system_cpu_metric(None, None, None, missing_reason="Process Mach clock regressed")
+        if end == self.last_process:
+            return system_cpu_metric(None, None, None, missing_reason="Process Mach window repeats")
+        self.last_process = end
+        best = None
+        for window, candidate in (self.recent | self.current).items():
+            begin, finish = window
+            if self.last_end is not None and begin < self.last_end:
+                continue
+            overlap = _window_overlap(begin, finish, start, end)
+            qualifies = 2*overlap >= max(finish-begin, end-start)
+            if overlap <= 0 or (window != self.warmup and not qualifies):
+                continue
+            score = (candidate[0]["value"] is not None,
+                     Fraction(overlap, max(finish, end)-min(begin, start)), -abs(finish-end), -finish)
+            if best is None or score > best[0]:
+                best = score, window, candidate, qualifies
+        if best is None:
+            reason = "Invalid system CPU native window" if self.invalid_window else "No eligible overlapping system CPU window"
+            return system_cpu_metric(None, None, None, missing_reason=reason)
+        _, window, (metric, ref, index, conflict), qualifies = best
+        for candidates in (self.recent, self.current):
+            candidates.pop(window, None)
+        if window == self.warmup:
+            self.warmup_consumed = True
+        # A weakly overlapping warm-up point is diagnostic evidence only.
+        if qualifies:
+            self.last_end = window[1]
+        result = {**metric, "native_ref": ref, "native_row_index": index}
+        if conflict is not None:
+            result["conflicting_native_ref"], result["conflicting_native_row_index"] = conflict
+        return result

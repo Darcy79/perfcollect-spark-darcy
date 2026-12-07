@@ -13,6 +13,7 @@ import logging
 from itertools import chain
 from contextlib import ExitStack
 from metric_registry import event_samples
+from network_traffic import NetworkTraffic
 
 
 def ensure_report_exports(report):
@@ -386,6 +387,8 @@ def _chart_rows(rows, compact):
         yield from chain([meta], stream)
         return
     packer = ChartMetricPacker() if compact else None
+    traffic = NetworkTraffic()
+    meta = {**meta, 'network_totals': traffic.totals}
     if packer:
         meta = {**meta, "chart_metric_templates": packer.templates}
     yield meta
@@ -394,6 +397,8 @@ def _chart_rows(rows, compact):
         payload = row.get('payload') or {}
         samples = event_samples(row)
         if samples:
+            for sample in samples:
+                traffic.add(sample)
             if meta.get('platform') == 'harmonyos' and not (meta.get('device_info') or {}).get('cpu_count'):
                 from platform_live import harmony_cpu_device
                 device = harmony_cpu_device(meta.get('device_info'), samples)
@@ -422,7 +427,13 @@ def render_platform_html(rows, assets_dir=None):
     # The standalone viewer consumes normalized metrics and frame intervals.
     # Per-metric native evidence remains in the original session JSONL.
     packer = ChartMetricPacker()
-    model['samples'] = [packer.pack(chart_sample(sample, model['meta'].get('platform'))) for sample in model['samples']]
+    traffic = NetworkTraffic()
+    packed = []
+    for sample in model['samples']:
+        traffic.add(sample)
+        packed.append(packer.pack(chart_sample(sample, model['meta'].get('platform'))))
+    model['meta'] = {**model['meta'], 'network_totals': traffic.totals}
+    model['samples'] = packed
     return _platform_html(model, packer.templates, assets_dir)
 
 
@@ -470,6 +481,6 @@ body{padding:20px;box-sizing:border-box}main{width:100%;max-width:1600px;margin:
  if(!samples.length)document.getElementById('empty').textContent='没有有效样本，无法绘图。'+((end.failure||{}).reason||end.reason||'');
  var model=window.PerfReportModel.fromSamples(samples,meta);
  window.PerfPlatformSummary.render(document.getElementById('quality'),samples);
- if(samples.length)window.PerfPlatformCards.render(document.getElementById('cards'),model.descriptors,model.points,model.origin,model.unit,model.changed,true,meta.session_id,meta.platform,false,d.network_observations);
+ if(samples.length)window.PerfPlatformCards.render(document.getElementById('cards'),model.descriptors,model.points,model.origin,model.unit,model.changed,true,meta.session_id,meta.platform,false,d.network_observations,model.aggregates);
 })().catch(function(error){document.getElementById('empty').textContent='离线报告加载失败：'+error.message;});
 </script></body></html>'''

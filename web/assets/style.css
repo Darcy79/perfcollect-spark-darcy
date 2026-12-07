@@ -89,6 +89,30 @@ main { flex: 1; padding: 16px 20px; display: flex; flex-direction: column; gap: 
   min-height: 22px;
 }
 .chart-head h2 { font-size: 14px; color: #b0bec5; font-weight: 600; flex: 0 0 auto; white-space: nowrap; }
+.chart-head { position: relative; }
+.chart-head .axis-cycle {
+  position: absolute; z-index: 2; left: -5px; top: 100%;
+  width: 24px; height: 24px; min-width: 0; padding: 0;
+  display: grid; place-items: center; border: 0; border-radius: 50%;
+  background: transparent; color: #6e8291; box-shadow: none; cursor: pointer;
+}
+.axis-cycle svg {
+  width: 14px; height: 14px; fill: none; stroke: currentColor;
+  stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round;
+  transition: transform 240ms cubic-bezier(.2,.75,.25,1);
+}
+.axis-cycle path:first-child { stroke: #8098a7; }
+.chart-head .axis-cycle:is(:hover,:focus-visible) { color: #afc4d1; background: transparent; }
+.axis-cycle:is(:hover,:focus-visible) path:first-child { stroke: #b0d5e7; }
+.axis-cycle:focus-visible { outline: 1px solid #92cee6; }
+@media (prefers-reduced-motion: reduce) { .axis-cycle svg { transition: none; } }
+.network-heading {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 14px; max-width: 100%;
+}
+.network-totals {
+  display: grid; row-gap: 1px; font-size: 11px; line-height: 1.25;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
 /* v60：指标口径提示（如 FPS 上屏口径 vs 引擎渲染循环口径），悬停显示说明 */
 .h2-q {
   display: inline-block;
@@ -324,6 +348,13 @@ footer a { color: #4fc3f7; text-decoration: none; }
 }
 .run-item:hover { background: #1c2a38; }
 .run-item.active { background: #22374a; border-color: #4fc3f7; }
+.history-ui #runs { overflow-anchor: none; }
+.run-filter-exits {
+  position: fixed; z-index: 10; overflow: hidden; pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .history-ui #runs .run-item { transition: none; }
+}
 .run-name { font-size: 13px; color: #cfd8dc; word-break: break-all; display: flex; align-items: center; }
 /* v52（需求 A）：重命名内联输入框——沿用 .filter-input 观感，占满标题可用宽度 */
 .run-rename-input {
@@ -1026,7 +1057,82 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 @media(max-width:640px){.workbench-ui header{padding:14px 12px}.workbench-ui main{padding:14px 12px}.workbench-ui header h1 small{display:none}.workbench-ui header #tb-select{min-width:0;flex:1}.workbench-ui header #tb-stop{margin-left:0}.workbench-ui .summary{grid-template-columns:repeat(2,minmax(0,1fr))}.workbench-ui .summary .item:nth-child(2n){border-right:0}.workbench-ui .workspace-grid{grid-template-columns:1fr}.workbench-ui .workspace-steps{gap:12px}.workbench-ui .run-list{width:100%;flex-basis:auto}.workbench-ui .report-layout{flex-direction:column}}
 @media(prefers-reduced-motion:reduce){.workbench-ui .summary .item{transition:none}}
 
-.platform-report-meta h2{font-size:16px;margin:0 0 6px}
+.history-ui .report-header {
+  margin: 0 0 14px; padding: 0;
+  border-color: #324453; border-radius: 9px;
+  background: #17222d; color: #e4edf4; line-height: 1.55;
+}
+.report-header-heading {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px 18px; padding: 14px 16px 12px;
+}
+.report-header-identity {
+  display: flex; flex: 1 1 0; flex-wrap: wrap; align-items: center;
+  min-width: 0; gap: 7px 14px;
+}
+.report-header-identity h2 {
+  min-width: 0; max-width: 100%; margin: 0; overflow-wrap: anywhere;
+  font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  font-size: 20px; font-weight: 650; line-height: 1.38;
+}
+.report-header-tags, .report-header .dev-info {
+  display: flex; flex-wrap: wrap; gap: 6px; min-width: 0;
+}
+.report-header .dev-info { align-items: flex-start; margin: 0; padding: 0 16px 12px; }
+.report-header-tag, .report-header .dev-info-line {
+  display: inline-flex; align-items: baseline; gap: 6px;
+  min-width: 0; max-width: 100%; padding: 3px 7px;
+  border: 1px solid #314553; border-radius: 4px; background: #1b2a36;
+  color: #dbe8f0; font-size: 11px; overflow-wrap: anywhere;
+}
+.report-header-tag > span, .report-header .dev-info-value { min-width: 0; }
+.report-header-label, .report-header .dev-info-label { color: #9db1c2; white-space: nowrap; }
+.report-header-platform.is-filter-match {
+  color: #72cfef; border-color: #365b6f; background: #1b3341;
+}
+.report-header-heading .report-detail-actions {
+  flex: 0 0 auto; max-width: 100%; gap: 6px; margin: 0;
+}
+.report-header-heading .report-detail-actions button {
+  min-height: 30px; padding: 4px 9px; border-radius: 5px;
+  border-color: #42596b; white-space: nowrap;
+}
+.report-header-heading .report-detail-actions .report-zip-button {
+  position: relative; padding-inline-start: 25px;
+}
+.report-zip-button::before, .report-zip-button::after {
+  content: ""; position: absolute; inset-inline-start: 8px; top: 50%;
+  width: 13px; height: 13px; translate: 0 -50%; background: currentColor;
+  mask: var(--zip-arrow) center / contain no-repeat;
+}
+.report-zip-button::before {
+  --zip-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6 2h4v5h3l-5 6-5-6h3z' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.report-zip-button::after {
+  --zip-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6 2h4v5h3l-5 6-5-6h3z'/%3E%3C/svg%3E");
+  clip-path: inset(0 0 100% 0);
+}
+.report-zip-button.zip-started::after { clip-path: inset(0); }
+@media (prefers-reduced-motion: no-preference) {
+  .report-zip-button:not(:disabled):hover::after { animation: report-zip-fill .85s linear infinite; }
+}
+@keyframes report-zip-fill {
+  from { clip-path: inset(0 0 100% 0); }
+  to { clip-path: inset(0); }
+}
+.report-header-heading .report-detail-actions button:focus-visible {
+  outline: 2px solid #92daff; outline-offset: 2px;
+}
+.history-ui #platform-report > .platform-chart-note {
+  margin: 0 0 12px; padding: 8px 12px;
+  border-left: 2px solid #e0ad64; border-radius: 3px; background: #2c2a26; color: #f0cf9d;
+}
+@media (max-width: 640px) {
+  .report-header-heading { flex-direction: column; align-items: flex-start; padding: 12px 12px 8px; }
+  .report-header-identity { flex: 0 1 auto; width: 100%; gap: 8px 10px; }
+  .report-header-identity h2 { font-size: 17px; }
+  .report-header .dev-info { padding-inline: 12px; }
+}
 
 .transport-glyph { width:14px; height:14px; margin-right:4px; vertical-align:-2px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
 .network-status .network-symbol { order:1; }

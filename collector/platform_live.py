@@ -8,6 +8,7 @@ from statistics import median
 from uuid import uuid4
 
 from frame_tails import FrameTails
+from network_traffic import NetworkTraffic
 
 
 _DISK_RATE_KEYS = {'io.process_disk_read_bytes_per_second', 'io.process_disk_write_bytes_per_second'}
@@ -54,6 +55,7 @@ class LiveBatchProjection:
         # accept is called only for acknowledged, non-duplicate batches.
         self.aggregates = {}
         self.frame_tails = FrameTails()
+        self.network_traffic = NetworkTraffic()
         self.total = 0
         self.origin = None
         self.source_intervals = deque(maxlen=120)
@@ -68,6 +70,7 @@ class LiveBatchProjection:
                readonly_status=False):
         updated_intervals = set()
         for sample in samples:
+            self.network_traffic.add(sample)
             intervals = sample.get('frame_intervals_ns') if 'frame_intervals_ns' in sample else (sample.get('payload') or {}).get('frame_intervals_ns')
             self.frame_tails.add(intervals)
             stamp = sample['source_timestamp']
@@ -165,6 +168,7 @@ class LiveBatchProjection:
             self.metric_medians[key] = median(self.metric_intervals[key])
         aggregates = {key: value.copy() for key, value in self.aggregates.items()}
         aggregates['frame_tails'] = self.frame_tails.summary()
+        aggregates['network_totals'] = self.network_traffic.totals.copy()
         arrivals = list(self.points)
         # Each latest metric is detached from its input and replaced on update.
         # The web status encoder only reads these nested values.

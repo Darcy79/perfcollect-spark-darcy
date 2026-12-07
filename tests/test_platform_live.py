@@ -8,6 +8,56 @@ def sample(t,value,unit='widgets'):
     return {'source_timestamp':{'value':t,'unit':'ms'},'metrics':{'custom':{'value':value,'unit':unit}}}
 
 class LiveProjectionTests(unittest.TestCase):
+    def assert_network_totals(self, platform, samples, expected):
+        from platform_export import chart_report_rows, render_platform_html
+        import json
+        live = LiveBatchProjection(1)
+        for i, point in enumerate(samples):
+            state = live.accept([point], i)
+        self.assertEqual(state['platform_session_aggregates']['network_totals'], expected)
+        events = [{'event':'meta','format':'perfcollect-platform-v1','platform':platform},
+                  {'event':'sample_batch','payload':{'samples':samples}},
+                  {'event':'session_end','payload':{'status':'complete'}}]
+        self.assertEqual(chart_report_rows(events, compact=True)[0]['network_totals'], expected)
+        html = render_platform_html(events)
+        data = html.split('<script id="report-data" type="application/json">', 1)[1].split('</script>', 1)[0]
+        self.assertEqual(json.loads(data)['meta']['network_totals'], expected)
+
+    def test_ios_network_deltas_reset_per_direction_and_process_instance(self):
+        def point(t, up, down, instance='first'):
+            fields = {'tx':up, 'rx':down}
+            return {'source_timestamp':{'unit':'s','value':t}, 'observation_mode':'metric_update',
+                    'target':{'process_id':17,'process_instance':{'value':instance}},
+                    'metrics':{f'network.process_{direction}_bytes':{
+                        'value':v, 'unit':'bytes', 'statistic':'cumulative_counter', 'scope':'process',
+                        'source':f'pymobiledevice3.network_statistics.net.{direction}.bytes'
+                    } for direction,v in fields.items()}}
+        points = [point(0, 350, 900), point(1, 450, 950), point(2, 5, None),
+                  point(3, 10, 1100), point(4, 1000, 2000, 'new'), point(5, 1000, 2500, 'new')]
+        points.insert(1, sample(500, 12))
+        self.assert_network_totals('ios', points, {'up':105, 'down':550})
+
+    def test_harmony_network_integrates_only_observed_native_rates(self):
+        def point(t, rate):
+            return {'source_timestamp':{'unit':'ms','value':t}, 'metrics':{
+                'net_up_delta':{'value':rate, 'unit':'bytes/s','statistic':'native_rate',
+                                'source':'SP_daemon.networkUp','scope':'device'},
+                'net_down_delta':{'value':8192, 'unit':'bytes','source':'legacy','scope':'device'}}}
+        points = [point(0, 200), point(500, 400), point(1000, None), point(1500, 400),
+                  point(1700, 500), point(6000, 500), point(7000, 0)]
+        self.assert_network_totals('harmonyos', points, {'up':300, 'down':None})
+        from network_traffic import NetworkTraffic
+        traffic = NetworkTraffic()
+        for item in points:
+            traffic.add(item)
+        for stamp in (None, {'unit':[], 'value':9000}, {'unit':'ms', 'value':'bad'}):
+            traffic.add({'source_timestamp':stamp, 'metrics':{'net_up_delta':{'value':2}}})
+        traffic.add({'source_timestamp':{'unit':'ms', 'value':9000}, 'metrics':{'net_down_delta':'bad'}})
+        traffic.add(point(9500, 500))
+        self.assertEqual(traffic.totals['up'], 300)
+        traffic.add(point(10000, 500))
+        self.assertEqual(traffic.totals, {'up':550, 'down':None})
+
     def test_render_attribution_can_expire_while_the_recorded_process_is_stable(self):
         def observation(t, instance, scope):
             row = sample(t, 10)

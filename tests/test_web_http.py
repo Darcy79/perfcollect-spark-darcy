@@ -24,6 +24,54 @@ from run_lock import CaptureRunLock  # noqa: E402
 
 
 class TestWebHttp(unittest.TestCase):
+    def test_android_network_totals_cover_the_session_history_and_export(self):
+        from pathlib import Path
+        from export_report import export_html, script_safe_json
+
+        def point(seq, rx, tx, *, error=None, reused=False, target="game"):
+            net = {"scope": "device", "rx_kbps": rx, "tx_kbps": tx}
+            if error:
+                net["error"] = error
+            return {"target": target, "t_ms": seq * 1000, "net": net,
+                    "metric_meta": {"net": {"seq": seq, "sampled_at_ms": seq * 1000, "is_reused": reused}}}
+
+        header = {"event": "meta", "platform": "android", "schema_version": 3,
+                  "frame_interval_mode": "surfaceflinger_observed"}
+        rows = [header, point(1, None, None), point(2, 1, 2), point(2, 1, 2, reused=True),
+                point(3, None, 3, error="counter_reset"), point(5, 999, 999),
+                point(6, 0, None), point(7, None, None, error="read_fail"), point(8, 999, 999),
+                {"event": "target_switch", "to": "other"}, point(9, 999, 999, target="other"),
+                point(10, 2, 1, target="other")]
+        expected = {"up": 6144.0, "down": 3072.0}
+        with patch("web.RING_SIZE", 1):
+            for row in rows[1:]:
+                if row.get("event") == "target_switch":
+                    self.server.clear_latest()
+                else:
+                    self.server.add_sample(dict(row))
+        self.assertEqual(len(self.server.latest), 1)
+        for _ in range(2):
+            self.assertEqual(self.request_json("GET", "/api/status")[1]["android_network_totals"], expected)
+
+        name, filename = self.make_timestamp_run("20261204_160208", "android/20261204_160208")
+        report = Path(filename)
+        def history():
+            return self.request_json("GET", "/api/report?" + urlencode({
+                "name": name, "view": "charts", "compact": 1}))[1]
+        report.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        with patch("history_chart_cache.MIN_REPORT", 0):
+            self.assertEqual(history()[0]["android_network_totals"], expected)
+            self.assertEqual(history()[0]["android_network_totals"], expected)
+        self.assertNotIn("android_network_totals", self.request_json("GET", "/api/report?" + urlencode({"name":name}))[1][0])
+        exported = report.with_suffix(".html")
+        export_html(rows, str(exported))
+        self.assertIn("networkTotals:" + script_safe_json(expected), exported.read_text(encoding="utf-8"))
+        self.server.set_status(phase="initializing")
+        self.assertNotIn("android_network_totals", self.request_json("GET", "/api/status")[1])
+        report.write_text(json.dumps(header) + '\n{"t_ms":0,"net":{"rx_kbps":1,"tx_kbps":2}}\n',
+                          encoding="utf-8")
+        self.assertNotIn("android_network_totals", history()[0])
+
     def test_favorite_follows_rename_and_delete_without_changing_report(self):
         from pathlib import Path
         name, filename = self.make_timestamp_run("20261201_093657", "harmonyos/20261201_093657")

@@ -13,7 +13,7 @@ async function check(base, names) {
       document.addEventListener('animationstart', event => {
         if (event.animationName === 'label-track-in') {
           window.labelEntrances.push({
-            report: document.querySelector('#runs .active .run-name span[title]')?.title,
+            report: event.target.closest('#report-body, #platform-report')?.querySelector('[data-report-title]')?.dataset.reportTitle,
             segments: event.target.querySelectorAll('.label-segment').length,
             duration: getComputedStyle(event.target).animationDuration,
           });
@@ -37,8 +37,23 @@ async function check(base, names) {
     for (const name of names) {
       await page.emulateMedia({ reducedMotion: 'reduce' });
       await page.goto(base + '/report.html#name=' + encodeURIComponent(name));
-      await page.reload();
-      await page.waitForSelector('.report-reveal .label-reveal .label-segment');
+      // A direct link may finish drawing before the report list supplies the remark.
+      let releaseList;
+      const listReady = new Promise(resolve => { releaseList = resolve; });
+      await page.route('**/api/runs', async route => { await listReady; await route.continue(); });
+      try {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await page.waitForSelector('.report-reveal .label-reveal .label-segment');
+      } finally {
+        releaseList();
+      }
+      await page.waitForFunction(name => {
+        const row = document.querySelector('#runs .active .run-name span[title]');
+        const title = document.querySelector('.report-reveal [data-report-title]');
+        const fallback = name.split('/').pop().replace(/\.jsonl$/, '');
+        return row?.title === name && title?.textContent === (row.textContent === name ? fallback : row.textContent);
+      }, name);
+      await page.unroute('**/api/runs');
       const track = page.locator('.report-reveal .label-track');
       assert.equal(await track.evaluate(el => getComputedStyle(el).animationName), 'none');
     }

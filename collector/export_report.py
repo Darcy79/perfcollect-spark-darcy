@@ -25,6 +25,7 @@ from datetime import datetime
 from html import escape
 
 from capture_storage import report_detail_path
+from network_traffic import android_network_totals
 from data_health import scan_rows, health_summary
 from report_view import report_display_name
 from timeline_annotations import AnnotationStore
@@ -188,13 +189,14 @@ def report_context(rows, out_path):
     model = device.get("market_name") or device.get("model") or "—"
     process = meta.get("proc_name") or next(
         (row.get("target") for row in samples if row.get("target")), "—")
+    generic_network_scope = () if connection.get("network_note") else (("网络口径", "整机流量（除lo）"),)
     return (
         ("生成时目录", os.path.basename(os.path.dirname(os.path.abspath(out_path))) or "—"),
         ("报告生成", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         ("机型", model),
         ("系统", device.get("system_version") or "—"),
         ("连接", connection.get("label") or "—"),
-        ("网络口径", connection.get("network_note") or "整机流量（除lo）"),
+        *generic_network_scope,
         ("被测", process),
         ("采样点", str(len(samples))),
         ("时长", duration),
@@ -233,6 +235,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
         escape(str(value)) + '</span>' for label, value in context)
     cores = extract_cores(rows)      # 从 meta 行读核数（供 CPU 图"进程占整机%"）
     target_switched = any(isinstance(row, dict) and row.get("event") == "target_switch" for row in rows)
+    traffic = android_network_totals(rows)
     rows = data_rows(rows)           # 过滤 meta/target_switch 事件行
     # 数据健全性自检（2026-08-27）：扫描整份数据，异常注入报告顶部提示条
     health_issues = scan_rows(rows)
@@ -311,17 +314,17 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
   </div>
 </header>
 <main>
-  <div id="report-label-timeline" class="label-timeline report-label-compact" style="display:none"></div>
   <div class="summary" id="report-summary"></div>
+  <div id="report-label-timeline" class="label-timeline report-label-compact" style="display:none"></div>
   <div class="completeness" id="report-completeness" style="display:none"></div>
   <div class="platform-chart-help" id="android-metric-help"></div>
   {health_banner}
   {csv_banner}
-  <section class="chart-card"><div class="chart-head"><h2>FPS / Jank</h2><div id="stat-fps" class="stat-line"></div></div><div id="chart-fps" class="chart"></div></section>
+  <section class="chart-card"><div class="chart-head"><h2>帧率与卡顿</h2><div id="stat-fps" class="stat-line"></div></div><div id="chart-fps" class="chart"></div></section>
   <section class="chart-card"><div class="chart-head"><h2>帧时间 (ms)</h2><div id="stat-frametime" class="stat-line"></div></div><div id="chart-frametime" class="chart"></div></section>
   <section class="chart-card"><div class="chart-head"><h2>CPU 占用</h2><div id="stat-cpu" class="stat-line"></div></div><div id="chart-cpu" class="chart"></div></section>
   <section class="chart-card"><div class="chart-head"><h2>内存 (PSS/RSS)</h2><div id="stat-mem" class="stat-line"></div></div><div id="chart-mem" class="chart"></div></section>
-  <section class="chart-card"><div class="chart-head"><h2>网络流量</h2><div id="stat-net" class="stat-line"></div></div><div id="chart-net" class="chart"></div></section>
+  <section class="chart-card"><div class="chart-head"><div class="network-heading"><h2>网络流量</h2><div id="net-totals" class="network-totals"><span></span><span></span></div></div><div id="stat-net" class="stat-line"></div></div><div id="chart-net" class="chart"></div></section>
   <section class="chart-card"><div class="chart-head"><h2>电池温度 / 功率</h2><div id="stat-temp" class="stat-line"></div></div><div id="chart-temp" class="chart"></div></section>
 </main>
 <footer><span>自研 PerfCollect · 数据仅存本地，不传云端</span></footer>
@@ -331,19 +334,18 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
 <script>
 (function () {{
   var charts = {{ fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null }};
-  charts.fps = window.PerfCharts.makeChart('chart-fps');
-  charts.frametime = window.PerfCharts.makeChart('chart-frametime');
-  charts.cpu = window.PerfCharts.makeChart('chart-cpu');
-  charts.mem = window.PerfCharts.makeChart('chart-mem');
-  charts.net = window.PerfCharts.makeChart('chart-net');
-  charts.temp = window.PerfCharts.makeChart('chart-temp');
+  Object.keys(charts).forEach(function(key) {{
+    charts[key] = window.PerfCharts.makeChart('chart-' + key, 'report');
+  }});
+  window.PerfCharts.enableLink('report');
   var ROWS = {data};
   var CORES = {cores_json};
   window.PerfMetricHelp.mount(document.getElementById('android-metric-help'),'android','offline');
   if (CORES) window.PerfCharts.setCores(CORES);
   window.PerfCharts.renderAll(charts, ROWS, {{ zoom: true }});
-  window.PerfCharts.updateStats(charts, ROWS);
-  window.PerfCharts.renderSummary('report-summary', window.PerfCharts.computeStats(ROWS, {script_safe_json(target_switched)}));
+  var stats = window.PerfCharts.computeStats(ROWS, {script_safe_json(target_switched)});
+  window.PerfCharts.updateStats(charts, ROWS, {{jankRate: stats.jank_avg, networkTotals:{script_safe_json(traffic)}}});
+  window.PerfCharts.renderSummary('report-summary', stats);
   var COMP = window.PerfCharts.computeCompleteness(ROWS);
   window.PerfCharts.renderCompleteness('report-completeness', COMP);
   window.PerfCharts.markCompleteness(charts, ROWS, COMP, 'fps');

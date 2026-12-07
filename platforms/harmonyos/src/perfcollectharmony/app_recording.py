@@ -417,10 +417,18 @@ class _Recording:
             else:
                 frame = fps.pop('frame_interval_observation', None)
                 if frame is not None:
-                    sample['frame_intervals_ns'] = frame.pop('intervals')
+                    if isinstance(frame, dict):
+                        intervals = frame.pop('intervals', None)
+                        if intervals is not None:
+                            sample['frame_intervals_ns'] = intervals
                     sample['frame_interval_observation'] = frame
                 metrics['fps'] = fps
-                metrics.update(game_frame_jank_metrics(sample))
+                game_jank = game_frame_jank_metrics(sample)
+                # Publish the paired frame evidence only for a validated game Jank window.
+                if frame is not None and not any(metric['reason_code'] is None for metric in game_jank.values()):
+                    sample.pop('frame_intervals_ns', None)
+                    sample.pop('frame_interval_observation', None)
+                metrics.update({key: _metric(metric, key) for key, metric in game_jank.items()})
                 sample['metric_timing']['fps'] = {
                     'requested_interval_ms': 1000,
                     'source_timestamp': {'value': fps['observed_host_monotonic_ns'], 'unit': 'ns',

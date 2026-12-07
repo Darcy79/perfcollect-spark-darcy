@@ -206,15 +206,16 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                    output_budget_bytes: int = 2 * 1024 * 1024, *,
                    on_chunk=None, stop_event=None, idle_timeout_s=None, on_chunk_state=None,
                    _spool=None,_prefix_limit=65536,_stop_intent_event=None,_on_stop=None,_stop_grace_s=3,_on_poll=None,
-                   _drain_on_stop=False, _before_launch=None, _startup_timing=None):
+                   _drain_on_stop=False, _before_launch=None, _startup_timing=None, _chunk_clock_ns=None):
     """Bound retained combined bytes without reader threads or an unbounded queue.
 
     Timeout/budget terminates only the local child. Descendants/remote processes
     are not claimed cleaned. Prefix evidence is incomplete and never valid data.
-    Optional on_chunk(stream, retained_bytes, host_monotonic_ns) is synchronous,
+    Optional on_chunk(stream, retained_bytes, arrival_ns) is synchronous,
     experimental observation only. Defaults and HdcClient collect selection do
     not enable it. Idle is any-byte inactivity; a blocked callback cannot be
     interrupted by these local deadlines. False/exception closes/reaps locally.
+    A private clock override timestamps only on_chunk, never spool or lifecycle events.
     """
     if type(output_budget_bytes) is not int or output_budget_bytes < 1:
         raise ValueError('output_budget_bytes must be a positive integer')
@@ -291,6 +292,7 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                     if not data:
                         pipe.close(); streams[index] = None
                         continue
+                    callback_stamp = _chunk_clock_ns() if _chunk_clock_ns is not None else None
                     progress = True
                     observed += len(data)
                     chunk_stamp=time.monotonic_ns();reference=None
@@ -317,7 +319,8 @@ def bounded_runner(argv: Sequence[str], timeout_s: float,
                                             'local_process_running_at_read':process.poll() is None,
                                             **({'local_process_running': lambda: process.poll() is None}
                                                if _drain_on_stop else {})})
-                        if on_chunk('stdout' if index == 0 else 'stderr', callback_data, chunk_stamp) is False:
+                        if on_chunk('stdout' if index == 0 else 'stderr', callback_data,
+                                    chunk_stamp if callback_stamp is None else callback_stamp) is False:
                             raise RuntimeError('stream observer rejected chunk')
                     if _spool is None and keep < len(data):
                         limited = True
@@ -844,7 +847,8 @@ class HdcClient:
         budget = PROCESS_DISK_SEGMENT_WINDOWS * PROCESS_DISK_WINDOW_BYTES
         return bounded_runner((self.executable, '-t', connect_key, 'shell', command), 70,
                               min(self.output_budget_bytes or budget, budget),
-                              on_chunk=on_chunk, stop_event=stop_event, idle_timeout_s=5)
+                              on_chunk=on_chunk, stop_event=stop_event, idle_timeout_s=5,
+                              _chunk_clock_ns=time.perf_counter_ns)
 
     def wechat_candidate_stats(self, connect_key, pids, *, stop_event, timeout_s=2):
         if not 0 < timeout_s <= 2:

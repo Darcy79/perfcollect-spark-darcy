@@ -218,6 +218,92 @@ class MultiSDKTests(unittest.TestCase):
         self.assertEqual(result['status'],'stopped',result['error'])
         self.assertEqual({p['source'] for p in points},{'app_frames','sysmon','network','graphics'})
 
+    def test_system_cpu_pairs_mach_windows_without_delaying_other_metrics_or_stop(self):
+        from perfcollectios.continuous_storage import Archive
+        from perfcollectios.continuous_verify import iter_delivery_points,verify_archive
+        from pymobiledevice3.dtx.ns_types import NSMutableArray
+        from test_sysmon_compact import system_cpu_row
+
+        def process(start,end):
+            return {'StartMachAbsTime':start,'EndMachAbsTime':end,
+                'Processes':{3040:[3040,999,25,1024,2048,3000,4000]}}
+
+        async def snapshots(dvt,code):
+            dvt.wire(code,{'k':0})
+            packets=(
+                NSMutableArray([process(100,200),system_cpu_row(100,200)]),
+                NSMutableArray([system_cpu_row(176,276,load=20),process(200,300),
+                                system_cpu_row(201,301,load=40)]),
+                system_cpu_row(305,405),
+                {'k':0},
+                NSMutableArray([process(310,410),system_cpu_row(410,510,load=17)]),
+                NSMutableArray([system_cpu_row(305,405),system_cpu_row(410,510,load=39),
+                                system_cpu_row(410,510,load=60)]),
+                process(410,510),
+                NSMutableArray([system_cpu_row(510,610,load=44),process(510,610)]),
+                NSMutableArray([process(610,710),system_cpu_row(610,710,total=80)]),
+                NSMutableArray([system_cpu_row(710,810,load=45),process(710,810)]),
+                NSMutableArray([system_cpu_row(810,910,load=17),system_cpu_row(810,910,load=39),process(810,910)]),
+                system_cpu_row(920,1020),
+            )
+            for packet in packets:
+                await asyncio.sleep(.15)
+                dvt.wire(code,packet)
+
+        archive_result={}
+        original=Archive.final_manifest
+        def finalized(archive,receipt):
+            original(archive,receipt)
+            archive_result['verified']=verify_archive(archive.root)
+            archive_result['points']=[row['point'] for row in iter_delivery_points(archive.root)]
+
+        with patch.object(MultiDvt,'memory_on',snapshots),patch.object(Archive,'final_manifest',finalized):
+            result,points,_=self.run_case(admission=True,schema_version=2,delivery_encoding=PROJECTION_REF_ENCODING,
+                                          stop_after=3,duration_s=5)
+        self.assertEqual(result['status'],'stopped',result['error'])
+        self.assertEqual(result['tail_integrity']['status'],'confirmed_drained')
+        self.assertEqual(archive_result['verified']['ACKs'],len(points))
+        self.assertEqual(archive_result['points'],points)
+        self.assertEqual({p['source'] for p in points},{'app_frames','sysmon','network','graphics'})
+        sysmon=[p for p in points if p['source']=='sysmon']
+        cpu=[p['sample']['metrics']['cpu.system_total_pct'] for p in sysmon]
+        self.assertEqual([m['value'] for m in cpu],[None,40,35,None,44,None,45,None])
+        self.assertIn('warm-up',cpu[0]['reason'])
+        self.assertEqual(cpu[1]['native_row_index'],2)
+        self.assertIn('Conflicting',cpu[3]['reason'])
+        self.assertIn('disagrees',cpu[5]['reason'])
+        current,previous=sysmon[2]['evidence_refs']['observations']
+        self.assertLess(previous['source_seq'],current['source_seq'])
+        self.assertEqual(cpu[2]['native_ref'],previous)
+        current,first,conflicting=sysmon[3]['evidence_refs']['observations']
+        self.assertEqual(first,sysmon[2]['evidence_refs']['observations'][0])
+        self.assertLess(first['source_seq'],conflicting['source_seq'])
+        self.assertLess(conflicting['source_seq'],current['source_seq'])
+        self.assertEqual((cpu[3]['native_ref'],cpu[3]['native_row_index']),(first,1))
+        self.assertEqual((cpu[3]['conflicting_native_ref'],cpu[3]['conflicting_native_row_index']),(conflicting,1))
+        self.assertNotIn('conflicting_native_ref',cpu[4])
+        self.assertEqual(len(sysmon[4]['evidence_refs']['observations']),1)
+        self.assertIn('Conflicting',cpu[7]['reason'])
+        self.assertEqual(sysmon[7]['evidence_refs']['observations'],[cpu[7]['native_ref']])
+        self.assertEqual(cpu[7]['native_ref'],cpu[7]['conflicting_native_ref'])
+        self.assertEqual((cpu[7]['native_row_index'],cpu[7]['conflicting_native_row_index']),(0,1))
+        self.assertEqual([p['sample']['metrics']['cpu.process_percent_of_core']['value'] for p in sysmon],
+                         [None,25,25,25,25,25,25,25])
+        self.assertTrue(all(p['sample']['metrics']['memory.phys_footprint_bytes']['value']==1024 for p in sysmon))
+
+        with patch.object(MultiDvt,'memory_on',snapshots),patch.object(Archive,'final_manifest',finalized):
+            result,points,_=self.run_case(admission=True,stop_after=3,duration_s=5)
+        self.assertEqual(result['status'],'stopped',result['error'])
+        self.assertEqual(archive_result['verified']['ACKs'],len(points))
+        self.assertEqual(archive_result['points'],points)
+        sysmon=[p for p in points if p['source']=='sysmon']
+        current,first,conflicting=sysmon[3]['evidence_refs']['native']
+        metric=sysmon[3]['sample']['metrics']['cpu.system_total_pct']
+        self.assertIsNone(metric['value'])
+        self.assertEqual(first,sysmon[2]['evidence_refs']['native'][0])
+        self.assertEqual((metric['native_ref'],metric['conflicting_native_ref']),(first,conflicting))
+        self.assertEqual(sysmon[4]['sample']['metrics']['cpu.system_total_pct']['value'],44)
+
     def test_native_network_gate_missing_does_not_fail_required_Sysmon(self):
         result,points,requests=self.run_case(no_instance=True)
         self.assertEqual(result['status'],'degraded',result['error'])

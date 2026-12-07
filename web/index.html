@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=250">
+<link rel="stylesheet" href="/assets/style.css?v=268">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -128,7 +128,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=250" src="/assets/app.js?v=250"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=268" src="/assets/app.js?v=268"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -253,7 +253,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     [
   {
     "key": "fps",
-    "title": "FPS / Jank"
+    "title": "帧率与卡顿"
   },
   {
     "key": "frametime",
@@ -276,7 +276,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     "title": "电池温度 / 功率"
   }
 ].forEach(function(spec) {
-      window.PerfCharts.createMetricCard(document.querySelector('main'), {title:spec.title, plotId:'chart-'+spec.key, statId:'stat-'+spec.key});
+      window.PerfCharts.createMetricCard(document.querySelector('main'), {title:spec.title, plotId:'chart-'+spec.key, statId:'stat-'+spec.key, networkTotals:spec.key==='net'});
       charts[spec.key] = window.PerfCharts.makeChart('chart-'+spec.key, 'live');
     });
     window.PerfCharts.enableLink('live');
@@ -292,6 +292,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     } else if (charts.fps) {
       window.PerfCharts.clearPin();
       window.PerfCharts.setPinData([]);
+      window.PerfCharts.forgetAxisScales(charts);
       Object.keys(charts).forEach(function(key) {
         var chart = charts[key];
         var card = chart.getDom().parentElement;
@@ -335,7 +336,11 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if (!charts.fps) mountAndroidCharts();
     window.PerfCharts.renderAll(charts, rows);
     renderAndroidOverview();
-    window.PerfCharts.updateStats(charts, rows);
+    var totals = latestStatus.android_session_jank;
+    window.PerfCharts.updateStats(charts, rows, {
+      networkTotals: latestStatus.android_network_totals,
+      jankRate: totals && totals.total > 0 ? 100 * totals.count / totals.total : null
+    });
     window.PerfCharts.setPinData(rows);
     renderAnnotationState();
     if (startedAt || workspacePhase === 'completed' || workspacePhase === 'saving') {
@@ -1021,6 +1026,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       wzSel = null;
       liveBuffer.clear(); rows = []; render();
       window.PerfCharts.clearPin();
+      window.PerfCharts.forgetAxisScales(charts);
       Object.keys(charts).forEach(function(k) { if (charts[k]) charts[k].clear(); });
       ['fps','frametime','cpu','mem','net','temp'].forEach(function(k) {
         var stat = wzEl('stat-' + k); if (stat) stat.textContent = '';
@@ -1501,6 +1507,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
           currentTarget = { package: pkg, process_pattern: pat || '' };
           // 清空实时数据重画：新目标从零开始
           rows = [];
+          window.PerfCharts.forgetAxisScales(charts);
           Object.keys(charts).forEach(function (k) { if (charts[k]) charts[k].clear(); });
           updateSelectValue();
           // 启动等待期立即按新目标刷新向导：普通 APK 可直接开始，微信仍需选进程。

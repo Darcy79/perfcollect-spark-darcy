@@ -1,6 +1,7 @@
 """Offline disk-source, formal delivery and fault isolation coverage."""
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from perfcollectharmony.adapter import HarmonyAdapter
-from perfcollectharmony.hdc import CommandResult, HdcClient
+from perfcollectharmony.hdc import CommandResult, HdcClient, bounded_runner
 from perfcollectharmony.process_disk_io import ProcessDiskIo, _parse_snapshot, bound_start_ticks
 from test_app_recording import APP, LocalRecording, row
 from test_wechat_game_fps import WECHAT_PACKAGE, wechat_recording
@@ -112,12 +113,50 @@ class ProcessDiskTests(unittest.TestCase):
         self.assertEqual(1, loop.count('printf '))
         self.assertIn('&& read_io && read_clock && after=$(', loop)
         self.assertIn('"$before" "$argv0" "$io_source" "$io" "$clock_source" "$stamp" "$after"', loop)
-        self.assertEqual((70, 65536, {'on_chunk': on_chunk, 'stop_event': stop, 'idle_timeout_s': 5}),
+        self.assertEqual((70, 65536, {'on_chunk': on_chunk, 'stop_event': stop, 'idle_timeout_s': 5,
+                                     '_chunk_clock_ns': time.perf_counter_ns}),
                          (timeout, output_limit, run.call_args.kwargs))
         described = {item['key']: item for item in HarmonyAdapter(client).describe()['metrics']}
         for key in (READ, WRITE):
             self.assertEqual(('bytes/s', 'process', 'preflight_required', '磁盘'), (
                 described[key]['unit'], described[key]['scope'], described[key]['reason_code'], described[key]['view']['group']))
+
+    def test_real_pipe_uses_disk_clock_only_for_disk_chunk_callback(self):
+        spawn = subprocess.Popen
+        child = (sys.executable, '-c', "import os; os.write(1,b'window')")
+        disk_chunks, normal_chunks = Mock(), Mock()
+        with (patch('perfcollectharmony.hdc.subprocess.Popen', side_effect=lambda _, **kwargs: spawn(child, **kwargs)),
+              patch('perfcollectharmony.hdc.time.perf_counter_ns', return_value=101) as precise,
+              patch('perfcollectharmony.hdc.time.monotonic_ns', return_value=202)):
+            disk = HdcClient('synthetic').stream_process_disk_io(
+                'SYNTHETIC', 123, cmdline_bytes=16, on_chunk=disk_chunks, stop_event=threading.Event())
+            normal = bounded_runner(child, 3, on_chunk=normal_chunks)
+        self.assertTrue(disk.ok and normal.ok)
+        disk_chunks.assert_called_once_with('stdout', b'window', 101)
+        normal_chunks.assert_called_once_with('stdout', b'window', 202)
+        precise.assert_called_once()
+
+    def test_fractional_wall_skew_at_threshold_and_next_adjacent_pair(self):
+        worker = self.worker()
+        epoch = 1_700_000_000 * NS
+        arrivals = (NS, 3_249_900_000, 5_500_000_000, 7_500_000_000)
+
+        def read_disk(*args, on_chunk, **kwargs):
+            for index, arrival in enumerate(arrivals):
+                data = wire(snapshot(epoch + 2 * index * NS, 100 * index, 200 * index, storage_pid=123, wall=True))
+                self.assertTrue(on_chunk('stdout', data[:-5], arrival - 100_000))
+                self.assertTrue(on_chunk('stdout', data[-5:], arrival))
+            return CommandResult(('fake',), 0, '', '')
+
+        worker.client.stream_process_disk_io.side_effect = read_disk
+        with patch.object(worker, '_publish', wraps=worker._publish) as published:
+            self.assertEqual('incomplete_transport', worker._segment(APP.encode() + b'\0'))
+        self.assertEqual(('process_disk_first_window', 50, 'process_disk_wall_delta_unverified', 50),
+                         tuple(call.args[0][READ]['reason_code'] or call.args[0][READ]['value']
+                               for call in published.call_args_list))
+        evidence = worker.summary()['wall_delta_rejections']
+        self.assertEqual('host_perf_counter_ns', evidence['arrival_clock_domain'])
+        self.assertEqual(250_100_000, evidence['recent'][0]['deviation_ns'])
 
     def test_cmdline_read_accepts_long_arguments_and_refuses_matching_prefix(self):
         name = 'org.example.游戏'

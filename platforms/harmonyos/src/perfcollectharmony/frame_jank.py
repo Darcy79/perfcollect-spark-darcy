@@ -72,14 +72,16 @@ def _game_interval_reason(sample, fps, intervals):
         return 'game_fps_value_invalid'
     if value == 0:
         return 'game_fps_zero_frames'
+    observation = sample.get('frame_interval_observation')
+    if observation is not None and not isinstance(observation, Mapping):
+        return 'game_frame_observation_invalid'
     if intervals is None:
         return 'game_frame_intervals_missing'
     if not isinstance(intervals, (list, tuple)) or any(type(item) is not int or item <= 0 for item in intervals):
         return 'game_frame_intervals_invalid'
     if not intervals:
         return 'game_frame_intervals_empty'
-    observation = sample.get('frame_interval_observation')
-    if not isinstance(observation, Mapping):
+    if observation is None:
         return 'game_frame_observation_missing'
     if (observation.get('source'), observation.get('scope')) != (_GAME_FRAME_SOURCE, _GAME_SCOPE):
         return 'game_frame_identity_unverified'

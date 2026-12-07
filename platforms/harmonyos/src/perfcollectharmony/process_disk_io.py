@@ -375,6 +375,7 @@ class ProcessDiskIo:
                     'peak_chunk_bytes': self.peak_chunk_bytes, 'peak_window_bytes': self.peak_window_bytes,
                     'partial_windows_discarded': self.partial_windows_discarded,
                     'wall_delta_rejections': {
+                        'arrival_clock_domain': 'host_perf_counter_ns',
                         'count': self.wall_rejection_count, 'capacity': self.wall_rejections.maxlen,
                         'older_omitted': self.wall_rejection_count - len(self.wall_rejections),
                         'recent': list(self.wall_rejections),

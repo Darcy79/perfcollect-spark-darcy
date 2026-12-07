@@ -95,6 +95,12 @@ def synthetic_binding(pid):
                     'process_id': pid, 'target_generation': 0, 'process_instance': None})
 
 
+def system_cpu_row(start, end, *, load=35, total=None):
+    return {'StartMachAbsTime': start, 'EndMachAbsTime': end, 'CPUCount': 2,
+            'SystemCPUUsage': {'CPU_TotalLoad': load*2 if total is None else total},
+            'PerCPUUsage': [{'CPU_TotalLoad': load}, {'CPU_TotalLoad': load}]}
+
+
 class NativeSysmonTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -199,6 +205,75 @@ class NativeSysmonTests(unittest.TestCase):
                 metric = system_cpu_metric(system | overrides, window, None)
                 self.assertIsNone(metric['value'])
                 self.assertIn(reason, metric['reason'])
+
+    def test_system_cpu_recent_windows_expire_on_data_and_reset_on_clock_or_target_change(self):
+        from perfcollectios.stream_cpu import SystemCpuWindows
+
+        windows = SystemCpuWindows()
+        def stage(seq, rows, generation=0):
+            windows.stage(rows, {'native_ref': {'seq': seq}}, (42, generation))
+        def match(start, end):
+            return windows.match({'start': start, 'end': end})
+
+        stage(1, [system_cpu_row(100, 200)])
+        self.assertIn('warm-up', match(100, 200)['reason'])
+        stage(2, [system_cpu_row(300, 400)])
+        stage(3, [{'Processes': {}}])
+        self.assertIsNone(match(210, 300)['value'])
+        stage(4, [{'Processes': {}}])
+        self.assertIsNone(match(300, 400)['value'])
+        stage(5, [system_cpu_row(410, 510), system_cpu_row(410, 510, load=40)])
+        self.assertIn('Conflicting', match(410, 510)['reason'])
+        stage(6, [system_cpu_row(510, 610)])
+        self.assertIn('regressed', match(100, 200)['reason'])
+        stage(7, [system_cpu_row(210, 310)])
+        self.assertIn('warm-up', match(210, 310)['reason'])
+        stage(8, [system_cpu_row(310, 410)])
+        self.assertEqual(match(310, 410)['value'], 35)
+        self.assertIn('repeats', match(310, 410)['reason'])
+        stage(9, [system_cpu_row(410, 510)])
+        stage(10, [{'Processes': {}}], generation=1)
+        self.assertIsNone(match(410, 510)['value'])
+        stage(11, [system_cpu_row(510, 610)], generation=1)
+        self.assertIn('warm-up', match(510, 610)['reason'])
+        stage(12, [system_cpu_row(610, 710)], generation=1)
+        for seq in range(13, 17):
+            stage(seq, [{'k': 0}], generation=1)
+        stage(17, [{'Processes': {}}], generation=1)
+        self.assertEqual(match(610, 710)['native_ref'], {'seq': 12})
+
+    def test_oversized_system_cpu_warmup_keeps_provenance_without_poisoning_later_windows(self):
+        from perfcollectios.stream_cpu import SystemCpuWindows
+
+        windows = SystemCpuWindows()
+        oversized = system_cpu_row(1, 2**63)
+        def match(seq, start, end, *rows):
+            windows.stage(rows, {'native_ref': {'seq': seq}}, (42, 0))
+            return windows.match({'start': start, 'end': end})
+
+        first = match(1, 100, 200, oversized)
+        self.assertIsNone(first['value'])
+        self.assertIn('warm-up', first['reason'])
+        self.assertEqual(first['native_ref'], {'seq': 1})
+        self.assertEqual(first['native_window']['end'], 2**63)
+        duplicate = match(2, 200, 300, oversized)
+        self.assertIsNone(duplicate['value'])
+        self.assertNotIn('native_ref', duplicate)
+        self.assertEqual(match(3, 300, 400, system_cpu_row(300, 400))['value'], 35)
+        bad = match(4, 400, 500, system_cpu_row(400, 2**63, total=77))
+        self.assertIsNone(bad['value'])
+        self.assertEqual(match(5, 500, 600, system_cpu_row(500, 600, load=42))['value'], 42)
+
+    def test_system_cpu_warmup_at_half_overlap_advances_watermark(self):
+        from perfcollectios.stream_cpu import SystemCpuWindows
+
+        windows = SystemCpuWindows()
+        windows.stage([system_cpu_row(100, 300)], {'native_ref': {'seq': 1}}, (42, 0))
+        self.assertIn('warm-up', windows.match({'start': 100, 'end': 200})['reason'])
+        windows.stage([system_cpu_row(200, 300)], {'native_ref': {'seq': 2}}, (42, 0))
+        self.assertIsNone(windows.match({'start': 200, 'end': 300})['value'])
+        windows.stage([system_cpu_row(300, 400)], {'native_ref': {'seq': 3}}, (42, 0))
+        self.assertEqual(windows.match({'start': 300, 'end': 400})['value'], 35)
 
     @unittest.skipUnless(PRIVATE_BATCH.is_file(), '需要本机真机快照夹具')
     def test_real_disk_thread_projection_and_sealed_replay_match_for_sdk_and_c(self):

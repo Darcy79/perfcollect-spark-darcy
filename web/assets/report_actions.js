@@ -40,11 +40,14 @@
     button.textContent = busy ? preparingText : button.dataset.zipLabel;
   }
 
-  function bindZip(button, name, notify) {
+  function bindZip(button, name, notify, onStarted) {
     button.dataset.zipLabel = button.textContent;
     button.dataset.reportZip = name ? zipName(name) : '';
     zipButtonState(button, pendingZips.has(button.dataset.reportZip));
-    button.onclick = function () { run('zip', name, notify); };
+    button.onclick = function () {
+      var job = run('zip', name, notify);
+      if (onStarted) job.then(function (started) { if (started) onStarted(); });
+    };
   }
 
   function updateZipButtons(name, busy) {
@@ -58,8 +61,13 @@
     var link = document.createElement('a');
     link.href = href;
     link.download = '';
+    var activation;
+    link.addEventListener('click', function (event) { activation = event; }, {once:true});
     document.body.appendChild(link);
-    try { link.click(); } finally { link.remove(); }
+    try {
+      link.click();
+      return !(activation && activation.defaultPrevented);
+    } finally { link.remove(); }
   }
 
   function run(kind, name, notify, fetcher, startDownload) {
@@ -96,7 +104,8 @@
             throw new Error('请重启 PerfCollect 并重新打开历史看板以使用新版下载');
           if (!response.ok || !body || !body.ok || typeof body.token !== 'string' || !body.token)
             throw new Error((body && body.error) || '服务未返回可下载的 ZIP');
-          (startDownload || nativeDownload)('/api/zip?token=' + encodeURIComponent(body.token));
+          if ((startDownload || nativeDownload)('/api/zip?token=' + encodeURIComponent(body.token)) === false)
+            throw new Error('下载已取消');
           notify('ZIP 已交给浏览器下载。', 'ok');
           return true;
         });

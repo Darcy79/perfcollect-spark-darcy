@@ -49,6 +49,7 @@ from report_zip import REPORT_ARTIFACT_SUFFIXES, build_report_zip
 from run_lock import is_run_active
 from report_view import enhance_served_report
 from frame_tails import FrameTails
+from network_traffic import AndroidNetworkTotals, android_network_chart_rows
 from sample_diagnostics import load_diagnostics
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
@@ -209,7 +210,7 @@ def trim_report_cache(cache, points, max_entries, max_points):
     端（last=False）淘汰；**至少保留 1 份**——正在看的那份即使单份超预算也不淘汰
     自己（否则会陷入"打开→立刻被淘汰→再解析"的死循环）。
 
-    cache 条目约定：(mtime_ns, size, rows)。返回淘汰后的采样点总数。
+    cache 条目前三项为 (mtime_ns, size, rows)，安卓图表可附带共用采样点的投影。返回淘汰后的采样点总数。
     """
     def _pts(entry):
         try:
@@ -231,6 +232,7 @@ class WebServer:
         self.process_pattern = process_pattern
         self.output_dir = os.path.abspath(output_dir)
         self.frame_tails = FrameTails()
+        self.android_network = AndroidNetworkTotals()
         self.latest = []            # 环形缓冲
         self._seq = 0               # 采样序号：SSE 用它作增量游标（替代 count）
         self._series_epoch = uuid.uuid4().hex
@@ -332,6 +334,8 @@ class WebServer:
             self.latest.append(row)
             self.frame_tails.add(row.get("frame_intervals_ns"), row.get("target"))
             self.status["android_frame_tails"] = self.frame_tails.summary()
+            self.android_network.add(row)
+            self.status["android_network_totals"] = self.android_network.bytes.copy()
             # Android short-window counts are already disjoint report windows.
             # Keep their totals outside the bounded drawing ring.
             summary = row.get('fps_window_summary') or {}
@@ -346,6 +350,9 @@ class WebServer:
 
     def set_status(self, *, _series_window=None, **kw):
         with self._lock:
+            if kw.get('phase') == 'initializing':
+                self.android_network = AndroidNetworkTotals()
+                self.status.pop("android_network_totals", None)
             identity_changed = any(key in kw and kw[key] != self.status.get(key)
                                    for key in ('platform', 'capture_format', 'run_id', 'report_name'))
             if identity_changed or 'platform_series' in kw:
@@ -520,6 +527,7 @@ class WebServer:
         with self._lock:
             self.latest = []
             self.status.pop('android_session_jank', None)
+            self.android_network.previous = None
             self.frame_tails = FrameTails()
             self.status.pop('android_frame_tails', None)
 
@@ -1474,7 +1482,7 @@ class WebServer:
                             meta = json.loads(first)
                             from builtin_platforms import legacy_chart_is_self_contained
                             if legacy_chart_is_self_contained(meta):
-                                return self._load_cached_rows(name, fp, st)
+                                return self._load_cached_rows(name, fp, st, android_chart=True)
                             if meta.get('platform') in ('ios', 'harmonyos') and meta.get('format') == 'perfcollect-platform-v1':
                                 key = report_key(fp)
                                 cached = lookup(key)
@@ -1494,12 +1502,12 @@ class WebServer:
                         rows = read_report_rows(fp, verify_evidence=False, chart_view=chart_view)
                         if key is not None and report_key(fp) == key:
                             return publish(key, rows)
-                        return rows
+                        return android_network_chart_rows(rows)
                     except Exception as error:
                         return {"error": str(error)}
                 return self._load_cached_rows(name, fp, st)
 
-            def _load_cached_rows(self, name, fp, st):
+            def _load_cached_rows(self, name, fp, st, *, android_chart=False):
                 # 按 (mtime_ns, size) 缓存解析结果（2026-08-21）：历史 jsonl 不可变，
                 # 反复点开同一报告不再全文读 + JSON 解析（1MB jsonl ~50ms → 0）。
                 # 缓存读写在 _report_lock 内（2026-08-24）：ThreadingHTTPServer 并发时
@@ -1507,11 +1515,19 @@ class WebServer:
                 # 淘汰策略为 LRU（2026-08-25）：命中 move_to_end 提升为最近使用，超限
                 # 只 popitem(last=False) 淘汰最久未使用项——旧的整体 clear() 在报告数
                 # 超过上限时会让命中率断崖归零（常看的几份报告每次都被连坐清掉）。
+                def response_rows(entry):
+                    if not android_chart:
+                        return entry[2]
+                    if len(entry) == 3:
+                        entry += (android_network_chart_rows(entry[2]),)
+                        server._report_cache[name] = entry
+                    return entry[3]
+
                 with server._report_lock:
                     entry = server._report_cache.get(name)
                     if entry and entry[0] == st.st_mtime_ns and entry[1] == st.st_size:
                         server._report_cache.move_to_end(name)
-                        return entry[2]
+                        return response_rows(entry)
                     try:
                         from platform_capture import read_report_rows
                         rows = read_report_rows(fp)
@@ -1526,12 +1542,13 @@ class WebServer:
                     old_entry = server._report_cache.pop(name, None)
                     if old_entry is not None:
                         server._report_cache_points -= len(old_entry[2] or [])
-                    server._report_cache[name] = (st.st_mtime_ns, st.st_size, rows)
+                    entry = (st.st_mtime_ns, st.st_size, rows)
+                    server._report_cache[name] = entry
                     server._report_cache.move_to_end(name)   # 覆盖旧条目时也要提到队尾
                     server._report_cache_points += len(rows)
                     server._report_cache_points = trim_report_cache(
                         server._report_cache, server._report_cache_points,
                         server._report_cache_max, server._report_cache_points_max)
-                    return rows
+                    return response_rows(entry)
 
         return Handler

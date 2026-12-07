@@ -9,7 +9,7 @@ from .continuous_codec import decode,encode,packed,validate_native
 from .continuous_native import ContinuousDecoder
 from .continuous_storage import DERIVED
 from . import native_activity_decoder as native,frame_presented_stats as stats,activity_frame_probe as probe
-from .stream_cpu import CpuCounterContinuity,cpu_observation,cpu_metric,system_cpu_metric
+from .stream_cpu import CpuCounterContinuity,SystemCpuWindows,cpu_observation,cpu_metric
 from .projection import sysmon_cpu_count_field
 from .stream_process_fields import ProcessActivity,process_observation,process_metrics
 from .graphics_source import graphics_observation
@@ -113,8 +113,7 @@ class Projector:
                 'format','status','scope','coverage','host_total_available','miniapp_attribution')}
             self.network_deltas=MainProcessDeltas()
         self.sysmon_cpu_context=None
-        self.system_cpu_end=None
-        self.system_cpu_seen=False
+        self.system_cpu=SystemCpuWindows() if source.source=='sysmon' else None
         self.cpu_counter=CpuCounterContinuity() if source.source=='sysmon' else None
         self.process_activity=ProcessActivity() if source.source=='sysmon' else None
         self.sysmon_missing_count=0;self.sysmon_missing_since=None
@@ -124,7 +123,7 @@ class Projector:
             self.sysmon_decoder=CompactSysmon([binding.target['process_id'], *(overhead.bindings if overhead else ())])
         if source.source=='app_frames' and activity:self.frame=Frames(self)
     def publish(self,metrics,entry,native_window=None,native_timestamp=None,derived_ref=None,prior_observation_ref=None,
-                *,payload=None,identity_gate=None):
+                *,payload=None,identity_gate=None,system_observation_refs=()):
         source=self.source;seq=entry['source_seq'];target=dict(self.binding.target)
         if source.source=='graphics':target.update(process_id=None,process_instance=None,attribution={'scope':'device_and_display','selected_app_context_only':True})
         sample={'sample_id':'unassigned','index':-1,'target':target,'observation_mode':'metric_update',
@@ -138,6 +137,8 @@ class Projector:
                 'semantic_status':'synthetic_only'} for key,value in metrics.items()}
         observation_refs=[entry['native_ref']]
         if prior_observation_ref is not None:observation_refs.append(prior_observation_ref)
+        for ref in system_observation_refs:
+            if ref is not None and ref not in observation_refs:observation_refs.append(ref)
         observation_key='observations' if source.archive.config.get('schema_version',1)==2 else 'native'
         refs={observation_key:observation_refs,'derived':[derived_ref] if derived_ref else [entry['native_ref']]}
         if source.source=='network':refs['identity_gate']=identity_gate or self.binding.identity_gate
@@ -195,9 +196,10 @@ class Projector:
     def sysmon(self,packet,entry):
         rows=packet if isinstance(packet,list) else [packet]
         if len(rows)>128:raise ValueError('Sysmon batch bound')
-        system_row=None
+        if any(type(row) is not dict for row in rows):raise ValueError('Sysmon native row type')
+        target=self.binding.target
+        self.system_cpu.stage(rows,entry,(target['process_id'],target.get('target_generation')))
         for row in rows:
-            if type(row) is not dict:raise ValueError('Sysmon native row type')
             if self.overhead and ('Processes' in row or 'SystemCPUUsage' in row):
                 diagnostic=self.overhead.extract(row,self.attrs,observed_host_perf_ns=entry['observed_host_perf_ns'],packet_ref=entry['native_ref'])
                 self.source.append_derived(DERIVED['sysmon'],{'kind':'collector_overhead','diagnostic':diagnostic},entry['source_seq'])
@@ -218,10 +220,7 @@ class Projector:
                     'core_count_source':'pymobiledevice3.sysmontap.CPUCount',
                     'observed_host_perf_ns':entry['observed_host_perf_ns'],'native_ref':entry['native_ref'],
                     'reason':'Raw system load scale is unverified; CPUCount is the device-reported denominator'}
-            if 'SystemCPUUsage' in row:
-                system_row=row
             if 'Processes' not in row:continue
-            current_system_row,system_row=system_row,None
             processes=row['Processes'];pid=self.binding.target['process_id']
             if type(processes) is not dict:raise ValueError('Sysmon Processes schema')
             if pid in processes and str(pid) in processes:raise ValueError('Ambiguous selected PID')
@@ -292,17 +291,13 @@ class Projector:
             activity, disk_prior=self.process_activity.observe(
                 decoded,cpu,entry,self.binding.native_instance,timing['requested_interval_ms'],missing=bool(missing_snapshots))
             metrics.update(activity)
-            system_cpu=system_cpu_metric(current_system_row,cpu['native_window'],self.system_cpu_end,
-                                         first_window=not self.system_cpu_seen)
-            if current_system_row is not None:
-                self.system_cpu_seen=True
-            if 'native_window' in system_cpu:
-                self.system_cpu_end=system_cpu['native_window']['end']
+            system_cpu=self.system_cpu.match(cpu['native_window'])
             metrics['cpu.system_total_pct']=system_cpu
             ref=self.source.append_derived(DERIVED['sysmon'],{'decoded_process':encode(decoded),'CPU':cpu,
                 'native_window':cpu['native_window'],'process_activity':activity,'system_cpu':system_cpu},entry['source_seq'])
             self.publish(metrics,entry,cpu['native_window'],derived_ref=ref,
-                prior_observation_ref=recovery['begin_ref'] if recovery is not None else disk_prior)
+                prior_observation_ref=recovery['begin_ref'] if recovery is not None else disk_prior,
+                system_observation_refs=(system_cpu.get('native_ref'),system_cpu.get('conflicting_native_ref')))
     def network(self,packet,entry):
         if not self.binding.identity_gate or not self.binding.native_instance:raise ValueError('Network identity gate unavailable')
         pid=self.binding.target['process_id']

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=250">
+<link rel="stylesheet" href="/assets/style.css?v=268">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -68,22 +68,20 @@
     <div id="platform-report" style="display:none"></div>
     <div id="report-body" style="display:none">
       <div class="report-meta" id="report-meta"></div>
-      <!-- v52（需求 B）：锁定时刻全指标快照条（report-meta 下方、汇总卡上方），解锁/切报告隐藏。
-           快照显隐保持图表阅读位置，仅快照内容揭示/收起，按模块分组多行 -->
+      <div class="summary" id="report-summary"></div>
+      <!-- 锁定时刻快照与时间条一起吸顶，显隐时保持图表阅读位置。 -->
       <div id="pin-snapshot" class="pin-snapshot"></div>
+      <div class="global-slider-wrap" id="global-slider-wrap" style="display:none"></div>
+      <div id="label-sticky-sentinel" class="label-sticky-sentinel"></div>
+      <div id="report-label-timeline" class="label-timeline report-label-compact report-label-timeline" style="display:none"></div>
       <!-- v48（UI优化 1.4/3.5）：提示行收敛为短提示 + "?" 操作卡（含 legend 选数据、虚线=日志事件说明） -->
       <div class="drag-hint" style="position:relative">
         <span>悬停贯穿 · 点击锁定 · "?" 看全部操作</span>
         <span class="metric-help-anchor" id="android-metric-help"></span>
       </div>
-      <!-- v48（UI优化 3.1）：全局单时间条（控制所有图表缩放），原 6 图各挂一条已去除 -->
-      <div class="global-slider-wrap" id="global-slider-wrap" style="display:none"></div>
-      <div id="label-sticky-sentinel" class="label-sticky-sentinel"></div>
-      <div id="report-label-timeline" class="label-timeline report-label-compact report-label-timeline" style="display:none"></div>
-      <div class="summary" id="report-summary"></div>
       <!-- v61：数据完整度卡片（缺数率/缺数原因/缺数区间），无缺数时自动隐藏 -->
       <section class="chart-card">
-        <div class="chart-head"><h2>FPS / Jank</h2><div id="stat-fps" class="stat-line"></div></div>
+        <div class="chart-head"><h2>帧率与卡顿</h2><div id="stat-fps" class="stat-line"></div></div>
         <div id="chart-fps" class="chart"></div>
       </section>
       <section class="chart-card">
@@ -99,7 +97,7 @@
         <div id="chart-mem" class="chart"></div>
       </section>
       <section class="chart-card">
-        <div class="chart-head"><h2>网络流量</h2><div id="stat-net" class="stat-line"></div></div>
+        <div class="chart-head"><div class="network-heading"><h2>网络流量</h2><div id="net-totals" class="network-totals"><span></span><span></span></div></div><div id="stat-net" class="stat-line"></div></div>
         <div id="chart-net" class="chart"></div>
       </section>
       <section class="chart-card">
@@ -124,9 +122,9 @@
 </dialog>
 <div class="pd-toast" id="pd-toast" role="status"></div>
 
-<script src="/assets/echarts.min.js?v=250"></script>
-<script src="/assets/app.js?v=250"></script>
-<script src="/assets/report_actions.js?v=250"></script>
-<script src="/assets/report.js?v=250"></script>
+<script src="/assets/echarts.min.js?v=268"></script>
+<script src="/assets/app.js?v=268"></script>
+<script src="/assets/report_actions.js?v=268"></script>
+<script src="/assets/report.js?v=268"></script>
 </body>
 </html>

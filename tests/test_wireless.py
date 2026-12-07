@@ -129,14 +129,27 @@ class TestWirelessOperations(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
 
-    def test_export_preserves_connection_and_network_scope(self):
+    def test_export_shows_wifi_connection_and_keeps_network_scope_in_metric_help(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "wireless.html"
             export_html([{"event": "meta", "device": {"model": "Phone", "connection":
                          connection_info("192.168.1.20:37123")}}, {"t_ms": 0}], str(path))
             page = path.read_text(encoding="utf-8")
-            self.assertIn("无线ADB", page)
-            self.assertIn(WIRELESS_NETWORK_NOTE, page)
+            header = page.split("<header>", 1)[1].split("</header>", 1)[0]
+            self.assertIn("<em>连接：</em>无线ADB", header)
+            self.assertNotIn("网络口径", header)
+            self.assertNotIn(WIRELESS_NETWORK_NOTE, header)
+            self.assertIn("无线调试流量", page)
+
+    def test_export_preserves_generic_scope_for_usb_and_legacy_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "report.html"
+            for device, label in (({"connection": {"label": "USB"}}, "USB"), ({}, "—")):
+                with self.subTest(label=label):
+                    export_html([{"event": "meta", "device": device}, {"t_ms": 0}], str(path))
+                    header = path.read_text(encoding="utf-8").split("<header>", 1)[1].split("</header>", 1)[0]
+                    self.assertIn("<em>连接：</em>" + label, header)
+                    self.assertIn("<em>网络口径：</em>整机流量（除lo）", header)
 
     def test_distribution_includes_dashboard_transport_without_obsolete_launcher(self):
         import importlib.util

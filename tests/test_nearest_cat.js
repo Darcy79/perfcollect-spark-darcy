@@ -45,6 +45,158 @@ eq(nearestCat(undefined, 500), null, 'times 为 undefined 返回 null');
 eq(nearestCat(T, null), null, 'ms 为 null 返回 null');
 eq(nearestCat(T, undefined), null, 'ms 为 undefined 返回 null');
 
+// A manual scale belongs to one chart; live updates keep it, a new report starts in auto.
+{
+  const {renderMetric, getAxisScale, setAxisScale, forgetAxisScales} = window.PerfCharts;
+  const metric = values => ({frameTimeMs:true, scaleEligible:true, yAxis:{type:'value', name:'ms', min:0},
+    series:[{name:'Duration', data:values}]});
+  const events = [];
+  const originalEvent = globalThis.CustomEvent;
+  if (!originalEvent) globalThis.CustomEvent = class { constructor(type, options){Object.assign(this, {type}, options);} };
+  const dom = {nodeType:1, dispatchEvent:e=>events.push(e)};
+  const a = {options:[], getDom:()=>dom, setOption(o){this.options.push(o);}};
+  const b = {setOption(){}};
+  const ordinary = metric(Array(40).fill(12));
+  renderMetric(a, ordinary);
+  renderMetric(b, ordinary);
+  eq(getAxisScale(a).mode, 'auto', '首次打开按自动模式选轴');
+  eq(getAxisScale(a).axes[0], 'linear', '稳定数据的自动轴为线性');
+  const original = window.echarts;
+  window.echarts = {getInstanceByDom:el => el === dom ? a : undefined};
+  const state = setAxisScale(dom, 'symlog');
+  window.echarts = original;
+  eq(state.mode, 'symlog', '美化层可直接通过图表 DOM 切换');
+  eq(state.axes[0], 'symlog', '有正值时手动请求保零对数生效');
+  eq(a.options.at(-1).dataZoom, undefined, '单图切换不重新设置水平缩放');
+  eq(a.options.at(-1).legend, undefined, '单图切换不重新设置图例');
+  state.axes[0] = 'changed';
+  eq(getAxisScale(a).axes[0], 'symlog', '调用者无法改写内部状态');
+  eq(getAxisScale(b).mode, 'auto', '相邻图表独立保留模式');
+  eq(setAxisScale(a, 'unknown'), null, '无效模式不改变图表');
+  const next = metric([...Array(39).fill(18), 1800]);
+  renderMetric(a, next);
+  eq(getAxisScale(a).mode, 'symlog', '刷新原始数据后保留单图覆盖');
+  const beforeAuto = a.options.length;
+  eq(setAxisScale(a, 'auto').axes[0], 'symlog', '恢复自动按最新数据判断');
+  eq(a.options.length, beforeAuto, '实际轴相同时改模式无需再布局绘制');
+  eq(events.at(-1).detail.mode, 'auto', '仅模式变化仍通知当前图控件');
+  eq(events.at(-1).bubbles, true, '懒加载图的状态可由卡片容器接收');
+  eq(setAxisScale(a, 'linear').axes[0], 'linear', '用户可随时看线性比例');
+  forgetAxisScales({a});
+  eq(getAxisScale(a), null, '切出报告时释放旧的原始数据和状态');
+  eq(events.at(-1).detail, null, '切出报告时通知复用的控件释放状态');
+  renderMetric(a, next);
+  eq(getAxisScale(a).mode, 'auto', '复用图表实例打开下一份报告时恢复自动');
+  eq(setAxisScale(a,'capped').axes[0], 'capped', '稀疏尖峰支持手动限幅');
+  const capped = a.options.at(-1);
+  eq(capped.yAxis.max, 225, '限幅上沿按当前轴原始峰值计算');
+  eq(capped.series[0].data.at(-1), 1800, '限幅不修改尖峰原值');
+  eq(capped.series[0].markPoint.data[0].coord.join(','), '39,225', '越界点标在对应时刻的上沿');
+  setAxisScale(a,'linear');
+  eq(a.options.at(-1).series[0].markPoint.data.length, 0, '全景模式清除旧限幅标记');
+  renderMetric(a, {...next, frameTimeMs:false, scaleEligible:false});
+  eq(setAxisScale(a,'symlog'), null, '不支持的指标不提供切换状态');
+  eq(getAxisScale({isDisposed:()=>true,setOption(){}}), null, '已销毁图表不可再切换');
+  const merges = [];
+  const net = {setOption:(opt,merge) => merges.push(merge)};
+  const network = {yAxis:{type:'value',name:'KB/s',min:0},
+    series:['下行','上行'].map(rateDirection=>({rateDirection, data:[1, 2, 3]}))};
+  const normalMerge = {replaceMerge:['series']};
+  renderMetric(net, network, normalMerge);
+  renderMetric(net, {...network, series:[network.series[1]]}, normalMerge);
+  eq(merges[1].replaceMerge.join(','), 'series,yAxis', '双向变为单向时 ECharts 删除旧的另一根轴');
+  renderMetric(net, network, normalMerge);
+  eq(merges[2].replaceMerge.join(','), 'series,yAxis', '单向恢复双向时重新匹配两根轴');
+  renderMetric(net, network, normalMerge);
+  eq(merges[3], normalMerge, '轴数稳定时保留原增量更新参数');
+  if (!originalEvent) delete globalThis.CustomEvent;
+}
+
+// Initial paint needs only the active axes. The same control must work on its
+// first click even if a new report was selected before its deferred mount.
+{
+  const api = window.PerfCharts, saved = {};
+  for (const k of ['document', 'echarts', 'requestAnimationFrame', 'setTimeout']) saved[k] = globalThis[k];
+  const queue = [], frames = [], plots = new Map();
+  globalThis.requestAnimationFrame = fn => frames.push(fn);
+  globalThis.setTimeout = fn => queue.push(fn);
+  globalThis.echarts = {getInstanceByDom:plot => plots.get(plot)};
+  globalThis.document = {hidden:false, createElement:()=>({dataset:{},firstChild:{style:{}},setAttribute(){}})};
+  function fixture() {
+    const head = {button:null, querySelector:s=>s==='h2'?{textContent:'帧时间'}:head.button,
+      closest:()=>card, appendChild(b){head.button=b;b.remove=()=>{head.button=null;};}};
+    const card = {querySelector:s=>s==='.chart'?plot:head};
+    const plot = {nodeType:1,closest:()=>card};
+    const chart = {draws:0,getDom:()=>plot,setOption(opt){chart.option=opt;chart.draws++;}};
+    plots.set(plot,chart);
+    return {head,chart};
+  }
+  const spec = data => ({frameTimeMs:true,scaleEligible:true,yAxis:{type:'value',name:'ms',min:0},series:[{name:'帧时间 P95',data}]});
+  const network = (down,up) => ({yAxis:{type:'value',name:'KB/s',min:0},
+    series:[{rateDirection:'下行',data:down},{rateDirection:'上行',data:up}]});
+  function paintControls() {while(frames.length)frames.shift()();while(queue.length)queue.shift()();}
+  function cycle(widget,expected,label) {
+    const actual=[], drawn=[];
+    const before=widget.chart.draws;
+    for (let i=0;i<expected.length;i++) {
+      widget.head.button.onclick({stopPropagation(){}});
+      const state=api.getAxisScale(widget.chart);
+      actual.push(state.mode+':'+state.axes.join('+'));
+      const axes=[].concat(widget.chart.option.yAxis);
+      drawn.push(axes.map(axis=>axis.name?.includes('限幅')?'capped':axis.name?.includes('保零对数')?'symlog':'linear').join('+'));
+    }
+    eq(actual.join('/'),expected.join('/'),label+'的实际选项及每根轴顺序');
+    eq(drawn.join('/'),expected.map(step=>step.split(':')[1]).join('/'),label+'的绘图参数与读回状态一致');
+    eq(widget.chart.draws-before,expected.length,label+'每次点击都改变并重画当前视图');
+  }
+  try {
+    const old=fixture(), tail=fixture(), steady=fixture(), zeros=fixture(), mixed=fixture(), oneDirection=fixture();
+    const common=spec(Array.from({length:128},(_,i)=>15+i%9));
+    const spikes=[...Array(39).fill(12),1800], regular=Array(40).fill(14);
+    api.renderMetric(old.chart,common);
+    api.forgetAxisScales({old:old.chart});
+    api.renderMetric(tail.chart,spec(spikes));
+    api.renderMetric(steady.chart,common);
+    api.renderMetric(zeros.chart,spec([0,0]));
+    api.renderMetric(mixed.chart,network(spikes,regular));
+    api.renderMetric(oneDirection.chart,network(spikes,[0,0]));
+    eq(steady.head.button,null,'首帧不创建手动切换控件');
+    eq(steady.chart.option.series[0].markPoint,undefined,'默认线性图不创建限幅标记组件');
+    eq(tail.chart.option.series[0].markPoint,undefined,'默认保零对数图不创建限幅标记组件');
+    eq(frames.length,1,'同帧多个图表共用一次控件挂载调度');
+    paintControls();
+    eq(old.head.button,null,'挂载前切出报告不会恢复旧按钮');
+    eq(zeros.head.button,null,'全零轴没有可切换的有效视图');
+    cycle(tail,['linear:linear','capped:capped','auto:symlog'],'单轴尖峰的自动与保零对数合并');
+    eq(tail.head.button.dataset.turn,'360','三次有效点击各转120度');
+    eq(api.getAxisScale(steady.chart).mode,'auto','操作同页其他图时保留本图自动模式');
+    cycle(steady,['symlog:symlog','auto:linear'],'普通图的自动与线性合并，跳过无效限幅');
+    for (const widget of [mixed,oneDirection]) {
+      eq(widget.head.button,null,'网络卡经过延后挂载阶段仍无切换按钮');
+      const before=widget.chart.draws;
+      eq(api.getAxisScale(widget.chart)===null && api.setAxisScale(widget.chart,'symlog')===null,true,'网络速率图不注册手动纵轴模式');
+      eq(widget.chart.draws,before,'向固定线性图请求切换不会引起重画');
+    }
+    api.setAxisScale(steady.chart,'linear');
+    cycle(steady,['symlog:symlog','auto:linear'],'外部调用手选与自动等效的线性后');
+    api.renderMetric(tail.chart,common);
+    cycle(tail,['symlog:symlog','auto:linear'],'自动图随实时尖峰移出而重新选择模式');
+    const state={};
+    api.metricOption(common,state);
+    const profile=state.profiles[0];
+    eq(profile.k,null,'默认线性不提前抽样计算手动对数尺度');
+    api.metricOption({...common,axisMode:'symlog',axisProfiles:[profile]});
+    eq(profile.k>0 && profile.logInputs===null,true,'实际使用时缓存尺度并释放采样引用');
+    api.renderMetric(steady.chart,{...common,frameTimeMs:false});
+    paintControls();
+    eq(steady.head.button===null && api.setAxisScale(steady.chart,'symlog')===null,true,'图表实例改画普通指标时清理已挂载的帧时间按钮');
+  } finally {
+    for(const [key,value] of Object.entries(saved)){
+      if(value===undefined)delete globalThis[key];else globalThis[key]=value;
+    }
+  }
+}
+
 // 单点数组
 eq(nearestCat([1000], 0), 1, '单点：左越界夹到唯一点');
 eq(nearestCat([1000], 9999), 1, '单点：右越界夹到唯一点');
@@ -183,10 +335,12 @@ if (typeof deviceInfoLines !== 'function') {
   }
   eq(deviceInfoLines({model:'SGT-AL10',cpu_hardware:'Kirin9030Pro',cpu_count:12})
     .find(row => row.label === '芯片').value, 'Kirin9030Pro · 12 核', '鸿蒙逻辑核数');
-  const lines = deviceInfoLines({ model: 'Phone', connection: { label: '无线ADB', network_note: '网络含ADB通信' } }, 8);
-  eq(lines.length, 3, 'deviceInfoLines：无线连接与流量口径');
+  const wifiDevice={model:'Phone',connection:{label:'无线ADB', network_note:'网络含ADB通信'},
+    network_state:{default_transport:'Wi-Fi'}};
+  const lines = deviceInfoLines(wifiDevice, 8);
+  eq(lines.map(line=>line.label).join('/'),'设备/连接/网络','设备区保留采集连接和上网状态，省去网络统计口径');
   eq(lines[1].value, '无线ADB', 'deviceInfoLines：保留采集时连接方式');
-  eq(lines[2].label, '网络口径', 'deviceInfoLines：显示无线流量影响');
+  eq(wifiDevice.connection.network_note,'网络含ADB通信','格式化历史报告不改写已记录的无线采集元数据');
   eq(deviceInfoLines({ model: 'Phone', connection: { label: 'USB' } }, 8).length, 2, 'deviceInfoLines：USB不显示无线提示');
 }
 {
@@ -509,8 +663,30 @@ if (typeof computeCompleteness !== 'function') {
   eq(charts.temp.setOptionCalls > 0, true, 'FPS 全缺时温度仍正常渲染');
   window.PerfCharts.renderAll(charts,[{t_ms:0,fps:{fps:59.763,jank_rate:.0345}}],{zoom:true});
   const tooltip=charts.fps.option.tooltip.formatter([{dataIndex:0,axisValue:0}]);
-  eq(tooltip.includes('>59.8<') && tooltip.includes('>3.45<'),true,'Android 悬浮帧率一位，卡顿率沿用百分比精度');
-  eq(charts.fps.option.series[0].data[0],59.763,'帧率曲线保留完整采样精度');
+  eq(tooltip.includes('59.8') && tooltip.includes('Jank') && !tooltip.includes('3.45'),true,'Android 悬浮帧率保留一位，旧报告不能用比例推断事件次数');
+  eq(charts.fps.option.series[0].data[0][1],59.763,'帧率曲线保留完整采样精度');
+  const pc=window.PerfCharts, linked=[charts.fps,charts.cpu], chartNodes=[cards['chart-fps'],cards['chart-cpu']];
+  pc.renderAll(charts,[500,1500,2500].map(t_ms=>({t_ms,fps:{fps:60},cpu:{cpu_proc_pct:10}})),{zoom:true});
+  const oldEcharts=globalThis.echarts;
+  try {
+    globalThis.echarts={getInstanceByDom:n=>linked[chartNodes.indexOf(n)]};
+    globalThis.document.querySelectorAll=()=>chartNodes;
+    linked.forEach(c=>Object.assign(c,{
+      group:'report', isDisposed:()=>false, on(event,fn){this[event]=fn;},
+      getDom:()=>({clientWidth:500,clientHeight:150}),
+      getModel:()=>({getComponent:()=>({coordinateSystem:{getRect:()=>({y:0,height:100})}})}),
+      convertToPixel:(_,value)=>value*100, dispatchAction(action){this.action=action;},
+    }));
+    pc.enableLink('report');
+    const pointer=value=>({axesInfo:[{axisDim:'x',axisIndex:0,value}]});
+    charts.fps.updateAxisPointer(pointer(2));
+    eq(charts.cpu.action.axesInfo[0].value,2,'Android 帧窗 2.5 秒与资源图同在第 2 个类目索引');
+    charts.cpu.updateAxisPointer(pointer(1));
+    eq(charts.fps.action.axesInfo[0].value,1,'Android 资源图类目索引 1 精确对齐 1.5 秒帧窗');
+    eq(charts.fps.action.axesInfo[0].axisIndex,0,'跨图联动定位到帧率和次数共用的时间轴');
+    charts.cpu.updateAxisPointer({axesInfo:[]});
+    eq(charts.fps.action.currTrigger,'leave','鼠标离开资源图时帧率与卡顿图同步收起悬停');
+  } finally {globalThis.echarts=oldEcharts;}
   globalThis.document = oldDocument;
 
   eq(window.PerfCharts._reasonText('gfx_unavailable'),
@@ -531,6 +707,49 @@ if (typeof computeCompleteness !== 'function') {
     { fps: { fps: 90, fps_warn: 'low_frames', fps_clamped: true },
       metric_meta: { fps: { is_reused: true } } },
   ]), '', 'FPS 质量标记：不重复统计复用快照');
+}
+
+// A shared Y axis looks for isolated peaks within each series. Manual overrides
+// affect the plot coordinates only; tooltip and source values stay in native units.
+{
+  const data = [...Array(36).fill(22.5), 0, 125, 200, null, 2778.26];
+  const yAxis = {type:'value', name:'ms', min:0, nameGap:36};
+  function option(values, axisMode='auto', extra={}, state={}) {
+    return window.PerfCharts.metricOption({scaleEligible:true, frameTimeMs:true, axisMode, yAxis,
+      series:[{name:'Max', data:values}], ...extra}, state);
+  }
+  const state = {}, scaled = option(data,'auto',{},state);
+  eq(state.axes.join(','),'symlog','孤立长尾选保零对数');
+  eq(scaled.yAxis.name,'ms · 保零对数','非线性坐标明确标示');
+  eq(scaled.series[0].data[36],0,'坐标原点保留实测零');
+  eq(scaled.series[0].data[39],null,'缺测仍断线');
+  eq(scaled.series[0].data[40],Math.log1p(2778.26/state.profiles[0].k)/Math.LN2,'尖峰使用连续保零映射');
+  eq(scaled.yAxis.axisLabel.formatter(1),'20','纵轴显示还原后的毫秒');
+  eq(scaled.tooltip.formatter([{dataIndex:40}]).includes('2778.26 ms'),true,'尖峰悬停读取原始值');
+  eq(data[40],2778.26,'保零绘制不改写数据源');
+  eq(option(data,'linear').series[0].data,data,'指定线性使用原始数组');
+  eq(option(data,'linear').yAxis.axisLabel.formatter,null,'线性恢复原刻度格式');
+  eq(option([1,5],'symlog').yAxis.name,scaled.yAxis.name,'手动压缩可以用于小样本');
+  eq(option([-1,0,5],'symlog').yAxis.name,'ms','含负数的轴不丢失负值');
+  eq(option([null,0,0],'symlog').yAxis.name,'ms','全零轴沿用有效的线性刻度');
+  eq(option([...Array(18).fill(50),500]).yAxis.name,'ms','少于20个有效值不能自动压缩');
+  eq(option([...Array(19).fill(50),400]).yAxis.name,scaled.yAxis.name,'95%在峰值八分之一以内触发自动压缩');
+  eq(option([...Array(19).fill(50),399]).yAxis.name,'ms','不足八倍不能自动压缩');
+  eq(option([...Array(18).fill(50),401,600]).yAxis.name,'ms','持续高值超过5%沿用线性');
+  eq(option(data,'auto',{scaleEligible:false}).series[0].data,data,'未参与选轴的指标保持原始值');
+  const mixed = option(data,'auto',{series:[{data:Array(100).fill(20)},{data:[200,200,700]}]});
+  eq(mixed.yAxis.name,'ms','小样本高值序列不能被另一序列稀释');
+  const network = {frameTimeMs:false,scaleEligible:false,series:[
+    {name:'下行',rateDirection:'下行',data:data.map((v,i)=>[i,v])},
+    {name:'上行',rateDirection:'上行',data:[[39.5,28],[40,30]]}
+  ]};
+  const dual = option(data,'auto',network,state);
+  eq(dual.yAxis[0].max/dual.yAxis[1].max,20,'峰比约93时弱方带宽刻度放大20倍');
+  eq(dual.series[0].data,network.series[0].data,'下行的千级短峰使用原始坐标');
+  eq(dual.series[1].data,network.series[1].data,'线性方向沿用原数组');
+  const hover = dual.tooltip.formatter([{value:dual.series[0].data[40],dataIndex:40}]);
+  eq(hover.includes('2778.26') && hover.includes('30.00'),true,'双轴按独立时间读原值');
+  eq(dual.yAxis[0].name,'下行 KB/s','强侧轴名保留物理单位');
 }
 
 // ---------------- 长报告悬停稳定性（v91 / 前端 v72） ----------------
@@ -562,7 +781,7 @@ if (typeof computeCompleteness !== 'function') {
   }];
   window.PerfCharts.renderAll(charts, rows, { zoom: true });
   const fpsOption = charts.fps.options[0];
-  eq(fpsOption.series.every((s) => s.emphasis && s.emphasis.disabled === true), true,
+  eq(fpsOption.series.filter(s=>s.type==='line' && s.id==='frame-fps').every(s=>s.emphasis?.disabled===true), true,
      '长报告悬停：线系列禁用默认 emphasis 重画');
   eq(fpsOption.tooltip.transitionDuration, 0,
      '长报告悬停：tooltip 不做跨图位置过渡');
@@ -570,9 +789,14 @@ if (typeof computeCompleteness !== 'function') {
      '长报告悬停：联动白线不做延迟动画');
   for (const chart of Object.values(charts)) {
     const opt = chart.options.find(o => o.series);
-    eq(opt.series.every(line => line.connectNulls === false), true, '所有指标缺数断线');
+    eq(opt.series.filter(s=>s.type==='line' && s.data.length).every(line => line.connectNulls === false), true, '所有指标缺数断线');
   }
-  eq(charts.fps.options[0].yAxis[1].max,100,'共享绘图保留Android Jank独立百分比轴');
+  eq([].concat(fpsOption.grid).length,1,'FPS 与卡顿柱共享一个绘图区');
+  eq([].concat(fpsOption.xAxis).filter(x=>x.show!==false).length,1,'绘图区只有一条可见时间轴');
+  eq(fpsOption.xAxis[1].data,charts.net.options[0].xAxis.data,'Android 帧图与网络图共享时间类目');
+  eq(fpsOption.xAxis[1].axisLabel.formatter,charts.net.options[0].xAxis.axisLabel.formatter,'Android 帧图与网络图共享时间标签精度');
+  eq((fpsOption.yAxis[0].position??'left')==='left' && fpsOption.yAxis[1].position==='right'
+    && fpsOption.yAxis[1].minInterval===1,true,'FPS 用左轴，卡顿次数用右侧整数刻度');
   eq(charts.mem.options[0].series[1].lineStyle.width,2.2,'共享绘图保留Android RSS原线宽');
   eq(charts.mem.options[0].series[0].data[0],100,'共享绘图保留Android PSS转换');
   eq(charts.mem.options[0].yAxis.name,'MB','共享绘图保留Android历史单位标签');
@@ -591,10 +815,75 @@ if (typeof computeCompleteness !== 'function') {
   eq(thinned[1], null, '抽稀跨过的单点缺数仍断线');
   eq(thinned[2], 16.7, '抽稀断线后恢复数据');
   eq(longRows[2].fps.frame_p50_ms, 16.7, '显示断线不修改原始指标');
+  longRows[5] = {...longRows[5], fps_window_summary:{window_count:1,frame_max_peak_ms:2778.26}};
+  longRows[15] = {...longRows[15], net:{rx_kbps:17517.51,tx_kbps:1}};
+  longRows[49] = {...longRows[49], net:{rx_kbps:1,tx_kbps:5}};
+  charts.frametime.options = [];
+  charts.net.options = [];
+  window.PerfCharts.renderAll(charts, longRows, {zoom:true});
+  const peakOption = charts.frametime.options[0], peakIndex = peakOption.xAxis.data.indexOf(2.5);
+  eq(peakOption.yAxis.name,'ms · 保零对数','长报告以原始观测判断是否需要压缩');
+  eq(peakIndex>=0 && peakOption.xAxis.data.length<=3000 &&
+    peakOption.series[2].data[peakIndex]===Math.max(...peakOption.series[2].data),true,'抽稀仍保留峰值的真实时刻和原有点数上限');
+  eq(peakOption.tooltip.formatter([{dataIndex:peakIndex}]).includes('2778.26 ms'),true,'长报告峰值悬停与原始短窗峰值对齐');
+  eq(charts.frametime.__rangeSource.lines(2.5,2.5).some(line=>line.includes((2778.26).toLocaleString()+' ms')),true,'同一峰值区间统计仍以原始毫秒计算');
+  const netOption=charts.net.options[0];
+  eq(netOption.xAxis.data,peakOption.xAxis.data,'长报告的上下行与帧时间共用同一组抽稀时刻');
+  eq(netOption.yAxis.map(axis=>axis.name).join('/'),'下行 KB/s/上行 KB/s · 刻度放大 ×1000','长报告按全量峰值计算弱方倍率');
+  eq(netOption.yAxis[0].max/netOption.yAxis[1].max,1000,'长报告网络纵轴在同一零线上保持标注的比例');
+  eq(netOption.tooltip.formatter([{dataIndex:netOption.xAxis.data.indexOf(7.5)}]).includes('17517.51'),true,'抽稀前的独立下行峰保留正确时间和原值');
+  eq(netOption.series[1].data[netOption.xAxis.data.indexOf(24.5)],5,'线性上行也保留其独立峰值');
+  longRows[3]={...longRows[3],therm:{temp_c:-3,power_w:2}};
+  longRows[47]={...longRows[47],therm:{temp_c:35,power_w:80}};
+  window.PerfCharts.renderAll(charts,longRows,{zoom:true});
+  const thermal=charts.temp.options.filter(o=>o.yAxis).at(-1);
+  eq(thermal.yAxis.map(axis=>axis.name).join('/'),'°C/W','负温度与有尖峰的功率均使用物理刻度');
+  eq(thermal.yAxis[0].min<=-3 && thermal.series[0].data[thermal.xAxis.data.indexOf(1.5)]===-3,true,'温度抽稀保留原始负谷');
+  eq(thermal.tooltip.formatter([{dataIndex:thermal.xAxis.data.indexOf(23.5)}]).includes('80'),true,'功率抽稀保留单窗尖峰的原始时刻和读数');
+  eq(Object.entries(charts).every(([key,c])=>key==='frametime' ? window.PerfCharts.getAxisScale(c)?.mode==='auto' :
+    window.PerfCharts.getAxisScale(c)===null && window.PerfCharts.setAxisScale(c,'symlog')===null),true,'Android 真实报告入口仅帧时间图开放自动和手动刻度');
+  window.PerfCharts.renderAll(charts,[{t_ms:1000,therm:{temp_c:null,power_w:-2}}],{zoom:true});
+  const powerOnly=charts.temp.options.filter(o=>o.yAxis).at(-1);
+  eq(powerOnly.series[1].data[0]===-2 && powerOnly.yAxis[1].min===null,true,'仅有负功率的报告也显示实际线性读数');
   globalThis.document = oldDocument;
 }
 
 // ---------------- 跨图 tooltip 完整性（v92 / 前端 v73） ----------------
+{
+  const points = [
+    {time:0,fps:59.75,jank:3,big:1},
+    {time:1,fps:0,jank:0,big:0},
+    {time:2,fps:60,jank:null,big:null},
+    {time:3,fps:48.25,jank:2,big:null},
+  ];
+  const chart = {setOption(o){this.option=o;}};
+  window.PerfCharts.renderFrameChart(chart,{points,zoom:true,xAxis:{type:'value',min:0,max:3}});
+  const opt=chart.option, series=id=>opt.series.find(s=>s.id===id);
+  const normal=series('frame-ordinary'), big=series('frame-big'), total=series('frame-total');
+  function at(s,t) {
+    const x=s.dimensions.indexOf(s.encode.x), y=s.dimensions.indexOf(s.encode.y);
+    return s.data.find(p=>p[x]===t)?.[y];
+  }
+  eq(at(normal,0),2,'卡顿窗普通部分为 Jank 减 BigJank');
+  eq(at(big,0),1,'BigJank 按次数进入同窗堆叠');
+  eq(normal.stack===big.stack && [normal,big,total].every(s=>(s.xAxisIndex??0)===0 && s.yAxisIndex===1),true,
+    '三种次数柱使用共同时间轴及右纵轴，分级次数纵向堆叠');
+  eq((series('frame-fps').yAxisIndex??0)===0 && (series('frame-fps').xAxisIndex??0)===0,true,'FPS 折线在相同时间位置读取左轴');
+  eq(normal.dimensions[0]===normal.encode.y && big.dimensions[0]===big.encode.y,true,'双数值轴首维指定为次数，ECharts 才能纵向相加');
+  eq(at(total,3),2,'分级缺失的窗口保留真实总次数');
+  eq((at(big,3)??null)===null,true,'分级缺失没有虚构 BigJank');
+  eq(opt.dataZoom.some(z=>[].concat(z.xAxisIndex??0).join(',')==='0'),true,'缩放指向折线和次数柱共同的时间轴');
+  eq([normal,big,total].every(s=>at(s,2)===null) && opt.series.every(s=>s.type!=='custom'),true,'缺少卡顿次数的窗口留白');
+  const hover=t=>opt.tooltip.formatter([{axisValue:t}]);
+  eq(hover(2).includes('Jank —，其中 BigJank —') && hover(1).includes('Jank 0 次，其中 BigJank 0 次'),true,'空白窗口的气泡区分缺测和有效零次');
+  eq(series('frame-fps').data.find(([sec])=>sec===2)[1],60,'同窗卡顿计数缺失时保留独立有效的帧率观测');
+  window.PerfCharts.setFramePin(chart,2);
+  const pin=chart.option.series[0];
+  eq(series(pin.id).data.length===0 && pin.markLine.data[0].xAxis===2,true,'缺测窗仍能锁线，锁线独立于各条指标的显示状态');
+  window.PerfCharts.setFramePin(chart,null);
+  eq(chart.option.series[0].markLine.data.length,0,'缺测窗能正常解除锁定');
+}
+
 {
   const render = window.PerfCharts.axisTooltipHtml;
   eq(typeof render, 'function', 'tooltip 完整性：纯函数已导出');
@@ -1176,7 +1465,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   }
   globalThis.document={createElement:element};
   globalThis.echarts={disconnect(){},registerPostUpdate(){}};
-  api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},dispatchAction(){},resize(){},dispose(){},getZr(){return {on(){}};},on(){}};charts.push(c);return c;};
+  api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},dispatchAction(){},resize(){},dispose(){},getZr(){return {on(){}};},on(event,fn){this[event]=fn;}};charts.push(c);return c;};
   api.initSortable=()=>{};api.enableLink=()=>{};
   const root=element('main');
   const descriptors={
@@ -1199,6 +1488,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   try {
     window.PerfPlatformCards.render(root,descriptors,points,1000,'ms',[],false,'shared-render-test');
     eq(charts.length,7,'有有效观测的图卡全部默认展开');
+    eq(charts.every(c=>api.getAxisScale(c)===null && api.setAxisScale(c,'symlog')===null),true,'公共入口 CPU、内存、温度和累计读数均使用固定线性');
     eq(nodes.some(n=>n.className==='platform-extra-metrics'),false,'图卡无需手动展开');
     eq(nodes.some(n=>n.className==='platform-chart-help'),true,'统一口径帮助');
     const option=key=>charts.findLast(c=>c.id.endsWith(key+'-plot')).options.findLast(o=>o.tooltip);
@@ -1237,6 +1527,12 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(network.yAxis.name,'bytes','小额网络累计量不缩为看似零的MiB');
     eq(network.series[0].data[0][1],512,'网络累计字节原值绘图不生成速率');
 
+    const totals={children:[{style:{}},{style:{}}]}, paintTotals=window.PerfCharts.updateNetworkTotals;
+    paintTotals(totals,{up:0,down:1250000},true,'按有效速率窗估算');
+    eq(totals.children.map(node=>node.textContent).join('|'),'上行总计 约 0 MB|下行总计 约 1.25 MB','网络标题从上到下独立显示双向整场估算，保留有效零');
+    paintTotals(totals,{up:null,down:1},false,'同一进程计数差',{up:'#c04',down:'#0bc'});
+    eq(totals.children.map(node=>[node.textContent,node.style.color].join('/')).join('|'),'上行总计 —/#c04|下行总计 <0.01 MB/#0bc','刷新沿用各曲线颜色，方向缺测与小额流量分开显示');
+
     const readKey='io.process_disk_read_bytes_per_second',writeKey='io.process_disk_write_bytes_per_second';
     const resources={
       [readKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},
@@ -1244,18 +1540,51 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       'process.thread_count':{unit:'count',scope:'process',statistic:'gauge'},
       'cpu.system_total_pct':{unit:'%',scope:'device',statistic:'gauge'}
     };
-    const resourcePoints=[{time:1,values:{[readKey]:null,[writeKey]:0}},{time:3,values:{[readKey]:4096,[writeKey]:2048,'process.thread_count':12,'cpu.system_total_pct':36}}];
+    const resourcePoints=[{time:1,values:{[readKey]:null,[writeKey]:0}},
+      {time:3,values:{[readKey]:4096,[writeKey]:2048,'process.thread_count':12,'cpu.system_total_pct':36}},
+      {time:5,values:{[readKey]:null,[writeKey]:null}}];
+    window.PerfPlatformCards.render(root,resources,Array.from({length:40},(_,i)=>({time:i,values:{'process.thread_count':i===39?400:10}})),1,'s',[],true,'thread-peaks','ios');
+    const threadPlot=charts.findLast(c=>c.id.includes('process_thread_count'));
+    eq(api.getAxisScale(threadPlot),null,'线程数即使出现稀疏尖峰也不创建切换状态');
+    eq(api.setAxisScale(threadPlot,'capped')===null && threadPlot.options.findLast(o=>o.yAxis).series[0].data.at(-1)[1]===400,true,'线程数不接受限幅并保留峰值原读数');
     for(const platform of ['ios','harmonyos']){
       for(const history of [false,true]){
         window.PerfPlatformCards.dispose(root);
+        const start=charts.length;
         window.PerfPlatformCards.render(root,resources,resourcePoints,1,'s',[],history,'process-resources',platform);
+        eq(charts.slice(start).every(c=>api.getAxisScale(c)===null && api.setAxisScale(c,'symlog')===null),true,
+          platform+(history?' 历史':' 实时')+'资源卡均不注册切换控件');
         const diskOption=option('io_process_disk_read_bytes_per_second');
         eq(diskOption.yAxis.name,'MB/s',platform+' 进程磁盘速率单位');
-        eq(JSON.stringify(diskOption.series.map(s=>s.data.map(p=>p[1]))),'[[null,0.004096],[0,0.002048]]',platform+' 磁盘速率仅换算单位，保留缺口与真实零');
+        eq(JSON.stringify(diskOption.series.map(s=>s.data.map(p=>p[1]))),'[[null,0.004096,null],[0,0.002048,null]]',platform+' 磁盘速率仅换算单位，保留缺口与真实零');
         eq(diskOption.series.map(s=>s.name).join('/'),'磁盘读取/磁盘写入',platform+' 磁盘速率标签');
       }
     }
     const smallDisk=option('io_process_disk_read_bytes_per_second');
+    const sparseDisk=charts.findLast(c=>c.id.includes('io_process_disk_read_bytes_per_second'));
+    const cpuSource=charts.findLast(c=>c.id.includes('cpu_system_total_pct'));
+    const hoverEvent=(time,index)=>({dataIndex:index,axesInfo:[{axisDim:'x',axisIndex:0,value:time}]});
+    // Give every currently mounted peer its own projection, like a zoomed grid.
+    charts.forEach(c=>Object.assign(c,{
+      isDisposed:()=>false, getDom:()=>({clientWidth:500,clientHeight:180}),
+      getModel:()=>({getComponent:()=>({coordinateSystem:{getRect:()=>({y:10,height:100})}})}),
+      convertToPixel:(_,time)=>20+time*(c===sparseDisk?100:90),
+      dispatchAction(action){
+        this.hoverAction=action;
+        if(action.type==='updateAxisPointer') this.updateAxisPointer(action);
+      }
+    }));
+    cpuSource.updateAxisPointer(hoverEvent(2,424));
+    eq([sparseDisk.hoverAction.axesInfo[0].value,sparseDisk.hoverAction.x].join('/'),
+      '2/220','稀疏磁盘按目标轴投影源图时间，不转发行号');
+    sparseDisk.updateAxisPointer(hoverEvent(2,1));
+    eq(cpuSource.hoverAction.x,200,'磁盘反向悬停按目标 CPU 轴投影');
+    cpuSource.updateAxisPointer({axesInfo:[]});
+    eq(sparseDisk.hoverAction.currTrigger,'leave','移出 CPU 时同步收起磁盘气泡');
+    const mixed=smallDisk.tooltip.formatter([{dataIndex:0,value:[0,null],axisValue:0}]);
+    eq(mixed.includes('—') && mixed.includes('0 MB/s'),true,'同一磁盘窗的缺测方向与有效零分别显示');
+    const gap=smallDisk.tooltip.formatter([{dataIndex:2,value:[4,null],axisValue:4}]);
+    eq((gap.match(/—/g)||[]).length,2,'读写同时缺测时气泡列出两项缺数');
     eq(smallDisk.tooltip.formatter([{seriesIndex:0,dataIndex:1,value:[2,0.004096],axisValue:2}]).includes('0.004096 MB/s'),true,'悬停保留小流量的有效数字与十进制单位');
     const lastDisk=charts.findLast(c=>c.id.endsWith('io_process_disk_read_bytes_per_second-plot'));
     eq(lastDisk.__rangeSource.lines(2,2)[0].includes('平均 0.004096 MB/s'),true,'区间统计保留小流量');
@@ -1263,6 +1592,65 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(window.PerfPlatformCards.displayText(1000000,resources[readKey],readKey),'1 MB/s','百万字节每秒的锁定读数');
     eq(option('process_thread_count').yAxis.name,'个','线程数保留瞬时数量单位');
     eq(option('cpu_system_total_pct').series[0].name,'整机 CPU','整机占用独立于进程占整机容量');
+
+    // A live source can temporarily lose all readings or gain a descriptor and
+    // rebuild its cards. Restore the preference in the new chart's first draw.
+    function latestDisk() { return charts.findLast(c=>c.id.endsWith('io_process_disk_read_bytes_per_second-plot')); }
+    function renderResources(session, descriptors, points) {
+      window.PerfPlatformCards.render(root,descriptors,points,1,'s',[],false,session,'ios');
+    }
+    const frameKey='frame_time.enqueue_p95_ms', frameMetrics={[frameKey]:{unit:'ms',scope:'process',
+      view:{version:1,label:'入列帧时间 P95',group:'帧时间',color:'#abcdef',summary:[]}}};
+    const frameRows=Array.from({length:40},(_,i)=>({time:i+1,values:{[frameKey]:i===39 ? 600 : 16}}));
+    const latestFrame=()=>charts.findLast(c=>c.id.endsWith('frame_time_enqueue_p95_ms-plot'));
+    renderResources('axis-live',frameMetrics,frameRows);
+    eq(api.getAxisScale(latestFrame()).axes[0],'symlog','iOS 毫秒帧时间图按实际尖峰分布自动选轴');
+    api.setAxisScale(latestFrame(),'linear');
+    renderResources('axis-live',frameMetrics,[{time:3,values:{[frameKey]:null}}]);
+    renderResources('axis-live',frameMetrics,frameRows);
+    eq(api.getAxisScale(latestFrame()).mode,'linear','同一次采集帧时间短时无数后恢复手动选轴');
+    eq(latestFrame().options.filter(o=>o.yAxis).length,1,'恢复时首次绘图直接应用所选尺度');
+    const extended={...frameMetrics,'temperature.battery_c':{unit:'c',scope:'device'}};
+    renderResources('axis-live',extended,frameRows);
+    eq(api.getAxisScale(latestFrame()).mode,'linear','新来源出现后重建帧时间图仍保留手动选择');
+    api.setAxisScale(latestFrame(),'auto');
+    renderResources('axis-live',frameMetrics,frameRows);
+    eq(api.getAxisScale(latestFrame()).mode,'auto','回到自动后不复活旧的手动选择');
+    api.setAxisScale(latestFrame(),'linear');
+    renderResources('other-run',frameMetrics,frameRows);
+    eq(api.getAxisScale(latestFrame()).mode,'auto','新会话不继承上一次采集的选择');
+
+    const oldObserver=globalThis.IntersectionObserver, makeTestChart=api.makeChart;
+    let visibility;
+    try {
+      globalThis.IntersectionObserver=class {
+        constructor(onChange){visibility=onChange;} observe(){} disconnect(){}
+      };
+      api.makeChart=id=>{
+        const chart=makeTestChart(id),handlers={};
+        chart.getZr=()=>({on:(event,callback)=>{handlers[event]=callback;}});
+        chart.containPixel=()=>true;
+        chart.convertFromPixel=(_,x)=>x;
+        chart.clickAt=x=>handlers.click({offsetX:x,offsetY:0});
+        return chart;
+      };
+      const writeOnly=resourcePoints.map(p=>({...p,values:{...p.values,[readKey]:null}}));
+      renderResources('lazy-pin',resources,writeOnly);
+      const disk=latestDisk(), card=nodes.findLast(el=>el.id===disk.id.slice(0,-5));
+      const snapshot=nodes.findLast(el=>el.className==='pin-snapshot platform-pin-snapshot');
+      snapshot.classList={toggle(){}};
+      visibility([{target:card,isIntersecting:false}]);
+      renderResources('lazy-pin',resources,resourcePoints);
+      charts.findLast(c=>c.id.endsWith('cpu_system_total_pct-plot')).clickAt(2);
+      eq(disk.options.at(-1).series.map(s=>s.id).join(','),writeKey,'屏外磁盘图未重绘时仅给已绘的写入序列锁线');
+      visibility([{target:card,isIntersecting:true}]);
+      eq(disk.options.at(-1).series.map(s=>s.id).join(','),[readKey,writeKey].join(','),'回到视口后读写均在当前卡上锁线');
+      eq(disk.options.at(-1).series.every(s=>s.markLine.data[0].xAxis===2),true,'新绘出的曲线保持选中的同一秒');
+    } finally {
+      api.makeChart=makeTestChart;
+      if(oldObserver===undefined)delete globalThis.IntersectionObserver;
+      else globalThis.IntersectionObserver=oldObserver;
+    }
 
     const diskDescriptors=Object.fromEntries([readKey,writeKey].map(k=>[k,{...resources[k],
       reason_code:'permission_denied',reason:['no_independent_accuracy_or_ownership_confirmation'],
@@ -1310,6 +1698,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     window.PerfPlatformCards.render(root,liveModel.descriptors,liveModel.points,1,'s',[],false,'custom');
     const customChart=option('custom_latency');
     eq(customChart.series[0].name,'自定义延迟','注册名称进入通用图例');
+    eq(api.setAxisScale(charts.findLast(c=>c.id.endsWith('custom_latency-plot')),'symlog'),null,'单位同为 ms 的自定义延迟不进入帧时间切换');
     eq(customChart.yAxis.name,'ms','注册指标保持原单位');
     eq(customChart.series[0].data.map(p=>p[1]).join(','),'0,,10','注册指标保留零和缺测');
     eq(window.PerfPlatformCards.summaryItems(historyModel.descriptors,historyModel.points)[0].value,'5','注册汇总排除缺测');
@@ -1361,6 +1750,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     const countBeforeObjects=charts.length;
     window.PerfPlatformCards.render(root,objects,objectPoints,1,'s',[],false,'app-objects');
     eq(charts.length-countBeforeObjects,2,'进程FPS多个对象分别创建公共主图');
+    eq(charts.slice(countBeforeObjects).every(c=>api.getAxisScale(c)===null && api.setAxisScale(c,'symlog')===null),true,'旧报告的独立 FPS 图同样固定线性');
     eq(option('fps_object_aaaaaaaaaaaa').series[0].data.length,2,'另一对象的观测不制造本对象缺数');
     eq(option('fps_object_bbbbbbbbbbbb').series[0].data[0][1],30,'独立对象原值不相加');
     const objectChart=option('fps_object_bbbbbbbbbbbb');
@@ -1691,12 +2081,26 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(window.PerfPlatformCards.displayText(59.783,{unit:'fps'},'fps'),'59.8 fps','锁定帧率四舍五入到一位小数');
 }
 {
-  const network = window.PerfCharts.metricOption({series:[
-    {name:'上行',rateDirection:'上行',color:'#f62',data:[0,3]},
-    {name:'下行',rateDirection:'下行',color:'#4cd',data:[0,7000]}]});
-  eq(JSON.stringify(network.yAxis.map(a=>[a.name,a.position,a.axisLabel.color])),JSON.stringify([['下行 KB/s','left','#4cd'],['上行 KB/s','right','#f62']]),'网络双轴颜色及方向固定');
+  function networkOption(down,up) {
+    return window.PerfCharts.metricOption({series:[
+      {name:'上行',rateDirection:'上行',color:'#f62',data:up},
+      {name:'下行',rateDirection:'下行',color:'#4cd',data:down}]});
+  }
+  const network=networkOption([0,7000],[0,3]);
+  eq(JSON.stringify(network.yAxis.map(a=>[a.name,a.position,a.axisLabel.color])),JSON.stringify([['下行 KB/s','left','#4cd'],['上行 KB/s · 刻度放大 ×500','right','#f62']]),'双轴颜色和方向固定，仅弱侧名称标明实际倍率');
   eq(JSON.stringify(network.grid), JSON.stringify(window.PerfCharts.metricOption({series:[]}).grid), '网络双轴与单轴图共用绘图区');
   eq(network.series.map(s=>s.yAxisIndex).join(','),'1,0','按方向绑定左右轴，不依赖图例顺序');
+  for (const [down,up,ratio] of [[79,10,1],[80,10,2],[150,10,5],[299,10,5],[300,10,10],[3,7000,1/500]]) {
+    const [left,right]=networkOption([0,down],[null,up]).yAxis;
+    eq(left.max/right.max,ratio,'上下行峰值 '+down+'/'+up+' 的实际轴倍率');
+    eq(left.min===0 && right.min===0 && left.max>=down && right.max>=up &&
+      Math.abs(left.max/left.interval-right.max/right.interval)<1e-8,true,'零线和网格对齐且不裁掉任何方向的峰');
+    const strongStep=down>=up ? left.interval : right.interval;
+    eq([1,2,5].some(n=>Math.abs(Math.log10(strongStep/n)-Math.round(Math.log10(strongStep/n)))<1e-8),true,'主轴采用 1/2/5 × 10 的整数次方，弱侧间隔按倍率折算');
+  }
+  const inactive=networkOption([0,null],[null,0]);
+  eq(inactive.yAxis.every(a=>a.min===0 && a.max===1 && a.interval===.2),true,'双向只有零或缺测时共用有效的 0–1 刻度');
+  eq(JSON.stringify(inactive.series.map(s=>s.data)),'[[null,0],[0,null]]','线性刻度不填补缺测、不修改真实零值');
 }
 {
   const cards=window.PerfPlatformCards;
@@ -1801,7 +2205,8 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     const all={fps_avg:58,fps_min_active:12,jank_count:0,big_jank_count:0,jank_avg:0,stutter_pct:0,frame_tails:{p95_ms:20,low1:10,low5:14},
       cpu_avg:4,pss_peak:200,pss_avg:120,temp_avg:35};
     pc.renderSummary('summary',all);
-    eq(summaryKeys(),'fps,fps,jank,big_jank,jank_rate,stutter,frame_p95_ms,low1,low5,cpu_process_pct,mem_pss_kb,mem_pss_kb,therm_temp_c','Android 总览帧数与时长卡顿数据顺序，保留两个有效零值');
+    eq(summaryKeys(),'fps,fps,jank,big_jank,stutter,frame_p95_ms,low1,low5,cpu_process_pct,mem_pss_kb,mem_pss_kb,therm_temp_c','Android 总览卡顿百分比只显示 Stutter');
+    eq(el.innerHTML.includes('class="k">Stutter</div>'),true,'Android 总览 Stutter 只显示指标名');
     pc.renderSummary('summary',{fps_avg:0,jank_count:0,frame_tails:{}});
     eq(summaryKeys(),'fps,jank','Android 跳过无有效观测的指标，保留零帧与零次卡顿');
     pc.renderSummary('summary',{frame_tails:{}});
@@ -1825,8 +2230,24 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(window.PerfPlatformCards.overviewItems(descriptors,[],[],true,null,platform).length,0,platform+' 总览全缺时不补空项');
   }
 }
-// The capture timeline uses elapsed time independently of platform cadence.
+// Report cards and legends name the same statistics at different levels of detail.
 {
+  const cards=window.PerfPlatformCards, key='stutter.coreprofile_system_graphics', fps='fps.coreprofile_system_graphics';
+  const metric=(unit,label)=>({unit,view:{version:1,label,group:'帧',color:'#cc6231',summary:['weighted_mean']}});
+  const descriptors={[key]:metric('ratio','旧标签'),[fps]:metric('fps','帧率')};
+  const points=[{values:{[key]:0.1,[fps]:60},weights:{[key]:1,[fps]:1}},{values:{[key]:0,[fps]:30},weights:{[key]:3,[fps]:3}}];
+  const items=cards.reportSummaryItems(descriptors,points,[]);
+  eq(items.find(i=>i.key===key)?.label,'Stutter','iOS 总览使用简洁 Stutter 标题');
+  eq(items.find(i=>i.key===key)?.value,'2.50','iOS 总览保留未取整的原生时长权重');
+  eq(items.find(i=>i.key===fps)?.label,'FPS','iOS 帧率总览不重复加权说明');
+  eq(cards.summaryItems(descriptors,points,[]).find(i=>i.key===key)?.label,'Stutter · 时长加权平均','iOS 图表统计说明保留时长加权平均');
+  const harmony=cards.reportSummaryItems({},[],[],{harmonyStutter:{source:'smartperf',jankCount:3,bigJankCount:1,stutterPct:2.184}});
+  eq(harmony.map(i=>i.label).join(','),'Jank · 合计,BigJank · 合计,Stutter','鸿蒙旧原档完整间隔能够生成三项总览');
+  eq(harmony.at(-1).value,'2.18','鸿蒙卡片以百分比显示两位且比较保留原精度');
+  eq(cards.reportSummaryItems({},[],[],{harmonyStutter:null}).length,0,'鸿蒙缺乏证据时省略时长占比');
+}
+{
+  // The capture timeline uses elapsed time independently of platform cadence.
   const android = [0, 895999, 896000, 1196000].map(t_ms => ({t_ms}));
   eq(window.PerfCharts.recentLivePoints(android,'t_ms','ms')[0].t_ms,896000,'Android 实时窗口左边界包含等时采样');
   for (const [platform,unit,scale] of [['ios','ns',1e9],['harmonyos','ms',1000]]) {
@@ -1873,6 +2294,12 @@ Promise.all(actionChecks).then(() => {
  eq(c.displayText(1024*1024,mem),'1 GB','系统内存到1GB转换');
  eq(c.displayText(null,mem),'—','系统内存缺数不补零');
  eq(c.displayText(2048,{unit:'bytes/s',statistic:'native_rate',source:'SP_daemon.networkDown'}),'2 KB/s','网络原生速率只换算单位');
+ const down={unit:'bytes/s',statistic:'native_rate',source:'SP_daemon.networkDown',value:0};
+ const up={...down,source:'SP_daemon.networkUp',value:2048};
+ const network={net_down_delta:down,net_up_delta:up};
+ eq(c.overviewItems(network,[],[],false).map(item=>item.key+'='+item.value).join(','),'net_down_delta=0','实时总览只列下行，保留有效零');
+ const view={version:1,label:'上行',group:'网络流量',color:'#fc6790',summary:['mean']};
+ eq(c.overviewItems({net_up_delta:{...up,view}},[{values:{net_up_delta:2048}}],[],false).length,0,'只有上行的旧描述也不回填实时总览');
  eq(c.displayText(897000000,{unit:'Hz',source:'SP_daemon.gpuFrequency'}),'897 MHz','GPU频率换算MHz');
  eq(c.displayText(60,{unit:'Hz',source:'SP_daemon.refreshrate'}),'60 Hz','不改变刷新率单位');
  eq(c.metricName('fps',{scope:'unknown'}),'FPS','FPS口径移入帮助说明');
@@ -1915,6 +2342,22 @@ Promise.all(actionChecks).then(() => {
   const initial = JSON.stringify(weighted);
   expected(weighted, 1, 280 / 620 * 100, '按窗选取原 Jank 并累计时长，125ms 不进 BigJank');
   eq(JSON.stringify(weighted), initial, 'Android 卡顿统计保留原始间隔顺序');
+  const timeline = window.PerfCharts.androidFrameWindows;
+  const observed = sample([
+    {...short(1, 3, 2, {fps:50}), sampled_t_ms:500},
+    {...short(2, 2, 0, {fps:60}), sampled_t_ms:1000},
+    {...short(4, 1, 1, {fps:40}), sampled_t_ms:2000},
+  ], [16, 125, 156, 16, 16, 200].map(ns), {t_ms:2100});
+  const summarizePoints = rows => timeline(rows).map(p=>[p.time,p.fps,p.jank,p.big]);
+  eq(JSON.stringify(summarizePoints([observed,observed])),JSON.stringify([
+    [0.5,50,2,1],[1,60,0,0],[1.5,null,null,null],[2,40,1,1],
+  ]),'Android 图按短窗时钟计数；同窗重投仅一次，丢窗保留单独缺口');
+  eq(JSON.stringify(summarizePoints([{t_ms:1000,fps:{fps:0,jank_rate:0}}])),
+    '[[1,0,null,null]]','Android 旧报告的零帧率与缺少事件计数分别保留');
+  eq(JSON.stringify(summarizePoints([sample([
+    {...short(1,3,2,{fps:36,source:'gfxinfo'}),sampled_t_ms:1000},
+  ],[16,110,140].map(ns),{t_ms:1100})])), '[[1,36,2,null]]',
+    'Android gfxinfo 提供的总数可用，BigJank 分级仍然未知');
   expected([sample([short(1, 2, 0)], [ns(12), ns(16)])], 0, 0, '有效间隔没有卡顿');
   expected([sample([short(1, 1, 1, {source: 'surfaceflinger_latency'})], [ns(126)]),
     sample([{seq: 3, data: {error: 'no_layer', fps: null}}], undefined, {fps_windows_dropped: 1})],
@@ -1946,4 +2389,91 @@ Promise.all(actionChecks).then(() => {
   expected([healthy, {
     fps: {jank_total: 2, jank_count: 1, fps: 60}, metric_meta: {fps: {is_reused: true}},
   }], 1, 140 / 156 * 100, '无短窗的复用 FPS 不重复计数');
+}
+
+// Harmony Stutter measures verified frame time across the full report.
+{
+  const summarize=window.PerfPlatformCards.harmonyReportStutter;
+  const gameKeys=['jank.game_frame_intervals','jank.game_frame_intervals_big'];
+  const smartKeys=['jank.sp_frame_intervals','jank.sp_frame_intervals_big'];
+  const ns=ms=>ms*1000000;
+  function sample(kind,time,values,counts=[],target={app_id:'example.game',process_id:12}) {
+    const game=kind==='game';
+    const metrics={fps:{unit:'fps',scope:game?'game_render_layer':'unknown',
+      source:game?'RenderService.wagame_buffer':'SP_daemon.fps',value:60}};
+    counts.forEach((value,i)=>{metrics[(game?gameKeys:smartKeys)[i]]={value};});
+    const row={metrics,target,source_timestamp:{value:time,unit:'ms',clock_domain:'SP_daemon_timestamp_epoch_unverified'}};
+    if(values!==undefined){
+      row.frame_intervals_ns=values;
+      if(game)row.frame_interval_observation={source:'RenderService.wagame_buffer.presentTime',scope:'game_render_layer',
+        source_timestamp:{value:ns(time+1000),unit:'ns',clock_domain:'RenderService_present'},
+        window_duration_ns:ns(100),window_end_host_monotonic_ns:ns(time+5000),
+        layer:{name:'exampleSurface',node_id:1,layer_id:2},buffer_queue_id:'17'};
+      else metrics.frame_intervals_ns={value:values,raw:values.join(';;'),unit:'ns',source:'SP_daemon.fpsJitters'};
+    }
+    return row;
+  }
+  const report=(rows,changed=[])=>summarize(rows,rows.map(row=>({
+    time:row.source_timestamp.value,frame_intervals_ns:row.frame_intervals_ns,
+  })),changed);
+  function expected(rows,kind,janks,big,pct,label,changed=[]) {
+    const got=report(rows,changed);
+    eq(got?.source,kind,label+' 来源');
+    eq(got?.jankCount,janks,label+' Jank');
+    eq(got?.bigJankCount,big,label+' BigJank');
+    eq(typeof got?.stutterPct==='number'&&Math.abs(got.stutterPct-pct)<1e-9,true,label+' Stutter');
+  }
+  const first=sample('game',100,[99.999999,100,299.999999,300].map(ns),[3,1]);
+  const second=sample('game',200,[ns(16)]);
+  const inputs=[first,second];
+  const before=JSON.stringify(inputs);
+  expected(inputs,'game',3,1,(100+299.999999+300)/(99.999999+100+299.999999+300+16)*100,'固定阈值含等值，以真实间隔时长加权');
+  eq(JSON.stringify(inputs),before,'鸿蒙卡顿统计保留输入');
+  const ordinary=sample('smartperf',100,[ns(16),ns(14)]);
+  expected([ordinary],'smartperf',0,0,0,'旧 SmartPerf 可回算有效零');
+  const missingSmartFps=sample('smartperf',110,[ns(100)],[1,0]);
+  delete missingSmartFps.metrics.fps;
+  const zeroSmartFps=sample('smartperf',120,[ns(300)],[1,1]);
+  zeroSmartFps.metrics.fps.value=0;
+  expected([missingSmartFps,zeroSmartFps],'smartperf',2,1,100,
+    'SmartPerf 独立帧间隔保留缺失或零 FPS 的有效计数',['fps']);
+  const unusableSmart=sample('smartperf',180);
+  unusableSmart.metrics.frame_intervals_ns={source:'SP_daemon.fpsJitters',unit:'ns',value:null,reason_code:'unknown_na'};
+  expected([ordinary,unusableSmart],'smartperf',0,0,0,'缺少有效间隔和计数的 SmartPerf 窗跳过');
+  const resources={metrics:{mem_pss_kb:{value:1}},target:{app_id:'other.app'},source_timestamp:{value:120}};
+  const waiting=sample('game',150);
+  waiting.metrics.fps={...waiting.metrics.fps,value:null,reason_code:'waiting_for_window'};
+  const staticWindow=sample('game',180);
+  staticWindow.metrics.fps.value=0;
+  const recoveredWithoutTail=sample('game',190);
+  const movedResources={...second,target:{...second.target,process_id:99,recording_process_instance:'other'}};
+  expected([first,resources,waiting,staticWindow,recoveredWithoutTail,movedResources,first],
+    'game',3,1,(100+299.999999+300)/(99.999999+100+299.999999+300+16)*100,
+    '排除静止和资源轮，按真实帧目标并去重',['mem_pss_kb']);
+  const withFrame=(row,patch)=>({...row,frame_interval_observation:{...row.frame_interval_observation,...patch}});
+  const withFps=(row,patch)=>({...row,metrics:{...row.metrics,fps:{...row.metrics.fps,...patch}}});
+  const nativeWindow={duration_ns:second.frame_interval_observation.window_duration_ns,
+    end_host_monotonic_ns:second.frame_interval_observation.window_end_host_monotonic_ns};
+  expected([withFps(second,{native_window:nativeWindow})],'game',0,0,0,'游戏原生 FPS 窗与帧观察一致');
+  for(const [label,rows,changed] of [
+    ['全静止和缺测',[waiting,staticWindow,resources]],
+    ['来源混用',[first,ordinary]],
+    ['帧目标切换',[first,withFrame(second,{buffer_queue_id:'18'})]],
+    ['明确图层切换使前后帧窗不可合并',[first,withFps(waiting,{reason_code:'layer_changed'}),second]],
+    ['普通应用进程切换',[ordinary,sample('smartperf',200,[ns(16)],[],{app_id:'example.game',process_id:13})]],
+    ['游戏应用切换',[first,{...second,target:{app_id:'other.app'}}]],
+    ['游戏帧时钟错误',[first,withFrame(second,{source_timestamp:{value:2,unit:'ms',clock_domain:'host'}})]],
+    ['缺少原生帧窗',[first,{...second,frame_interval_observation:undefined}]],
+    ['游戏原生窗时长不符',[withFps(second,{native_window:{...nativeWindow,duration_ns:1}})]],
+    ['游戏原生窗末时刻不符',[withFps(second,{native_window:{...nativeWindow,end_host_monotonic_ns:1}})]],
+    ['普通帧间隔混入活跃其它 FPS',[withFps(ordinary,{source:'other.fps'})]],
+    ['有计数却没有间隔',[first,sample('game',220,undefined,[0,0])]],
+    ['计数与间隔不符',[sample('game',100,[ns(100),ns(300)],[1,0])]],
+    ['间隔非安全整数或非正',[first,sample('game',200,[0,Number.MAX_SAFE_INTEGER+1])]],
+    ['同一设备帧窗给出冲突内容',[first,sample('game',100,[ns(20)])]],
+    ['关键指标签名变化',[first],['fps']],
+  ])eq(report(rows,changed),null,'鸿蒙 Stutter '+label);
+  const legacy={...ordinary,frame_intervals_ns:undefined};
+  const model=window.PerfReportModel.fromSamples([legacy],{platform:'harmonyos',execution:'device_capture'});
+  eq(summarize(model.samples,model.points,model.changed)?.stutterPct,0,'鸿蒙 Stutter 使用旧档原文验证投影');
 }

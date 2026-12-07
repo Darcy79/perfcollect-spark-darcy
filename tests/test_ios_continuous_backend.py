@@ -71,6 +71,92 @@ class ContinuousBackendTests(unittest.TestCase):
             self.backend.collect(self.run,'fixture-device','com.synthetic.metrics',self.emit,self.stop)
         self.receiver.close();return list(read_events(self.path))
 
+    def test_sysmon_system_windows_reach_public_report_across_packet_boundaries(self):
+        from platform_paths import platform_root, use_backend_source
+        use_backend_source(platform_root('ios'), 'perfcollectios')
+        from perfcollectios.continuous_codec import encode
+        from perfcollectios.continuous_projection import Binding, Projector
+        from perfcollectios.continuous_storage import Archive, DeliveryArchive
+
+        # The archive codec also recognizes SDK-specific classes. This fixture
+        # supplies only built-in plist values and runs without the device SDK.
+        sdk_types = SimpleNamespace(NSMutableArray=None, NSDate=None, NSUUID=None)
+        sdk = patch.dict(sys.modules, {'pymobiledevice3.dtx.ns_types': sdk_types})
+        sdk.start()
+        self.addCleanup(sdk.stop)
+        target = self.points[0]['point']['sample']['target']
+        pid = target['process_id']
+        instance = target['process_instance']['value']
+
+        def process(n):
+            return {'Processes': {pid: [pid, instance, 24., 2048]},
+                    'StartMachAbsTime': 100*n+1, 'EndMachAbsTime': 100*(n+1)}
+
+        def system(n, loads, total=50.):
+            return {'StartMachAbsTime': 100*n+1, 'EndMachAbsTime': 100*(n+1),
+                    'CPUCount': 2, 'SystemCPUUsage': {'CPU_TotalLoad': total},
+                    'PerCPUUsage': [{'CPU_TotalLoad': load} for load in loads]}
+
+        # The pair for process(2) arrives on its own before a heartbeat. The bad
+        # breakdown for process(3) must leave the other metrics and process(4) intact.
+        # An implausibly long warm-up must not suppress later healthy windows.
+        warmup = {**system(0, [20, 30]), 'EndMachAbsTime': 2**60}
+        packets = [[warmup, process(0)], [process(1), system(1, [20, 30])],
+                   [system(2, [20, 30])], {'k': 1024}, [process(2)],
+                   [process(3), system(3, [2, 3])], [system(4, [20, 30]), process(4)],
+                   [system(5, [20, 30])], [process(5), system(5, [10, 40])],
+                   [process(6), system(6, [0, 0], total=0.)]]
+        policy = self.backend.capture_request_for_session(self.run)
+        archive = Archive(self.root / 'sysmon-replay', policy)
+        source = archive.sources['sysmon']
+        projector = Projector(source, Binding(target),
+                              process_attrs=['pid', 'uniqueID', 'cpuUsage', 'physFootprint'])
+        self.points = []
+
+        def receive(point):
+            self.points.append({'seq': len(self.points), 'point': point})
+            return True
+
+        delivery = DeliveryArchive(archive, receive)
+        try:
+            for i, packet in enumerate(packets, 1):
+                source.append_native('plist', None, i*100_000_000, encoded_payload=encode(packet))
+            source.finish_raw()
+            while source.derived_seq < source.confirmed_seq:
+                projector.process(source.read_next())
+            projector.finish()
+            while delivery.deliver_next() is not None:
+                pass
+            delivery.seal()
+        finally:
+            source.close_files()
+            delivery.close_files()
+            archive.close()
+
+        rows = self.collect()
+        self.assertEqual(rows[-1]['payload']['status'], 'complete')
+        batches = [r['payload'] for r in rows if r['event'] == 'sample_batch']
+        samples = [batch['samples'][0] for batch in batches]
+        self.assertEqual(len(samples), 7)
+        self.assertEqual([s['index'] for s in samples], list(range(7)))
+        metrics = [s['metrics'] for s in samples]
+        self.assertEqual([m['cpu.system_total_pct']['value'] for m in metrics],
+                         [None, 25., 25., None, 25., None, 0.])
+        self.assertIn('warm-up', metrics[0]['cpu.system_total_pct']['reason'])
+        refs = batches[2]['continuous_point']['evidence_refs']['native']
+        system_ref = metrics[2]['cpu.system_total_pct']['native_ref']
+        self.assertIn(system_ref, refs)
+        self.assertLess(system_ref['source_seq'], refs[0]['source_seq'])
+        self.assertIn('per-core', metrics[3]['cpu.system_total_pct']['reason'])
+        conflict = metrics[5]['cpu.system_total_pct']
+        self.assertIn('conflict', conflict['reason'].lower())
+        self.assertEqual((conflict['native_ref']['source_seq'], conflict['native_row_index']), (8, 0))
+        self.assertEqual((conflict['conflicting_native_ref']['source_seq'], conflict['conflicting_native_row_index']), (9, 1))
+        conflict_refs = batches[5]['continuous_point']['evidence_refs']['native']
+        self.assertEqual({ref['source_seq'] for ref in conflict_refs}, {8, 9})
+        self.assertEqual([m['cpu.process_percent_of_core']['value'] for m in metrics[1:]], [24.]*6)
+        self.assertEqual([m['memory.phys_footprint_bytes']['value'] for m in metrics], [2048]*7)
+
     def test_five_points_are_durable_and_visible_before_worker_returns(self):
         rows=self.collect()
         self.assertEqual(self.visible,[1,2,3,4,5]);self.assertEqual(len(self.live.latest),20)

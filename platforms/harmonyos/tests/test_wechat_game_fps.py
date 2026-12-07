@@ -157,6 +157,54 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertEqual(1, regular['native_window']['new_records'])
         self.assertNotIn('frame_interval_observation', regular)
 
+    def test_consecutive_missing_enumerations_use_latest_direct_window_without_double_count(self):
+        gap = read([], status='no_game_surface')
+        with patch('perfcollectharmony.wechat_game_fps._MAX_AGE_NS', 8 * NS):
+            _, calls, metrics = self._drive_rechecks((
+                self._ring(20, 10, complete=False), gap, self._ring(30, 20, complete=False), gap, self._ring(40, 30),
+                gap, self._ring(50, 40), self._ring(60, 50), self._ring(70, 60)))
+        self.assertEqual([False, False, True, False, True, False, True, False, False],
+                         [deadline is not None for _, deadline in calls])
+        self.assertEqual([1] * 5, [metric['native_window']['new_records'] for metric in metrics[1:]])
+        self.assertTrue(all('frame_interval_observation' not in metric for metric in metrics[1:5]))
+        self.assertEqual([100], metrics[-1]['frame_interval_observation']['intervals'])
+
+    def test_direct_rechecks_are_capped_and_do_not_extend_identity_expiry(self):
+        gap = read([], status='no_game_surface')
+        base = self._ring(20, 10)
+        summary, calls, metrics = self._drive_rechecks((
+            base, gap, self._ring(30, 20), gap, self._ring(40, 30), gap, self._ring(50, 40), gap, gap))
+        self.assertEqual(3, sum(deadline is not None for _, deadline in calls))
+        self.assertEqual(2, summary['counts']['no_game_surface']['skipped_direct_limit'])
+        self.assertIsNone([metric for metric in metrics if metric is not None][-1]['value'])
+        summary, calls, metrics = self._drive_rechecks((
+            base, gap, self._ring(30, 20), {**gap, 'delay': 7.1}, self._ring(60, 30)))
+        self.assertEqual(1, sum(deadline is not None for _, deadline in calls))
+        self.assertEqual(1, summary['counts']['no_game_surface']['skipped_no_baseline'])
+        self.assertEqual('first_window', [metric for metric in metrics if metric is not None][-1]['reason_code'])
+
+    def test_failed_direct_retry_after_success_respects_backoff(self):
+        gap = read([], status='no_game_surface')
+        summary, calls, _ = self._drive_rechecks((
+            self._ring(20, 10), gap, self._ring(30, 20), gap, read([], status='timing_query_failed'), gap, gap))
+        self.assertEqual(2, sum(deadline is not None for _, deadline in calls))
+        counts = summary['counts']['no_game_surface']
+        self.assertEqual((1, 1, 2), (counts['recovered'], counts['failed'], counts['skipped_backoff']))
+
+    def test_full_recheck_can_prove_zero_only_without_conflicting_initial_ring(self):
+        base = self._ring(20, 10)
+        for initial, expected, reason in (
+                ({**base, 'frame_records_complete': False}, 0, 'raw_ring_incomplete'),
+                (self._ring(20), None, 'raw_ring_changed')):
+            with self.subTest(expected=expected):
+                summary, calls, (_, metric) = self._drive_rechecks((base, initial, base))
+                self.assertEqual(1, sum(deadline is not None for _, deadline in calls))
+                self.assertEqual(expected, metric['value'])
+                self.assertNotIn('frame_interval_observation', metric)
+                evidence, = summary['recent_gaps']
+                self.assertEqual(reason, evidence['initial']['zero_unverified_reason'])
+                self.assertNotIn('frame_records', evidence['initial'])
+
     def test_reconfirmed_window_requires_original_identity_and_strict_direct_overlap(self):
         resumed = self._ring(30, 20, 10)
         for current, reason in ((self._ring(40, 30, queue='18'), 'layer_changed'),
@@ -659,8 +707,63 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertEqual((2, 1), tuple(current['metrics'][key]['value'] for key in GAME_JANK_KEYS))
         legacy = {**current, 'metrics': {key: metric for key, metric in current['metrics'].items()
                                         if key not in GAME_JANK_KEYS}}
-        self.assertEqual({key: current['metrics'][key] for key in GAME_JANK_KEYS}, game_frame_jank_metrics(legacy))
+        for key, derived in game_frame_jank_metrics(legacy).items():
+            public = current['metrics'][key]
+            self.assertEqual(derived, {field: public[field] for field in derived})
+            self.assertEqual('unverified', public['semantic_status'])
+            self.assertEqual({'status': 'raw_value', 'reason': None}, public['quality'])
         self.assertEqual(2, terminal['fps_window_delivery']['delivered'])
+
+    def test_invalid_game_frame_evidence_leaves_jank_missing_and_next_window_delivers_zero(self):
+        def fps_window(end, intervals):
+            fps = _fps_metric(None, end, NS, 1)
+            fps['frame_interval_observation'] = {
+                'intervals': intervals, 'scope': 'game_render_layer',
+                'source': 'RenderService.wagame_buffer.presentTime',
+                'source_timestamp': {'value': end, 'unit': 'ns', 'clock_domain': 'RenderService_present'},
+                'window_end_host_monotonic_ns': end, 'window_duration_ns': NS,
+            }
+            return fps
+
+        bad_intervals = fps_window(2 * NS, [float('nan')])
+        bad_timestamp = fps_window(3 * NS, [16_000_000])
+        bad_timestamp['frame_interval_observation']['source_timestamp']['value'] = float('nan')
+        bad_duration = fps_window(4 * NS, [16_000_000])
+        bad_duration['frame_interval_observation']['window_duration_ns'] = float('inf')
+        bad_structure = fps_window(5 * NS, [16_000_000])
+        bad_structure['frame_interval_observation'] = [float('nan')]
+        with tempfile.TemporaryDirectory() as directory:
+            recording, data = wechat_recording(directory, include_fps=True)
+            data += b''.join(row(i).replace(APP.encode(), WECHAT_PACKAGE.encode()) for i in range(3, 7))
+            with patch.object(WechatGameFps, 'next_metric', side_effect=(
+                    bad_intervals, bad_timestamp, bad_duration, bad_structure,
+                    fps_window(6 * NS, [16_000_000]), None)):
+                result = recording.collect(data, points=6)
+            samples = [event['payload']['samples'][0] for event in recording.events
+                       if event['event'] == 'sample_batch']
+            stop_trigger = recording.terminal['stop_trigger']
+        *rejected, healthy, tail = samples
+        for sample in samples:
+            json.dumps(sample, allow_nan=False)
+            self.assertEqual(12, sample['metrics']['cpu_process_pct']['value'])
+            self.assertEqual(500, sample['metrics']['mem_pss_kb']['value'])
+        for bad, reason in zip(rejected, (
+                'game_frame_intervals_invalid', 'game_frame_device_timestamp_invalid',
+                'game_frame_window_invalid', 'game_frame_observation_invalid'), strict=True):
+            self.assertEqual(1, bad['metrics']['fps']['value'])
+            self.assertNotIn('frame_intervals_ns', bad)
+            self.assertNotIn('frame_interval_observation', bad)
+            for key in GAME_JANK_KEYS:
+                metric = bad['metrics'][key]
+                self.assertIsNone(metric['value'])
+                self.assertEqual(reason, metric['reason_code'])
+                self.assertEqual({'status': 'missing', 'reason': reason}, metric['quality'])
+        for key in GAME_JANK_KEYS:
+            metric = healthy['metrics'][key]
+            self.assertEqual(0, metric['value'])
+            self.assertEqual({'status': 'raw_value', 'reason': None}, metric['quality'])
+        self.assertTrue(set(GAME_JANK_KEYS).isdisjoint(tail['metrics']))
+        self.assertEqual(('cancelled', 6, 'user_stop'), (result.status, result.sample_count, stop_trigger))
 
     def test_last_pre_stop_window_is_archived_without_reusing_resource_sample(self):
         samples, terminal = self._record_with_two_fps_windows(2)

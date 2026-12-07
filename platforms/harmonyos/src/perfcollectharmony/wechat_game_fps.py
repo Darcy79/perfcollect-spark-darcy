@@ -17,7 +17,8 @@ _TIMING_CAPACITY = 8
 _RETAINED_GAP_REASONS = ('no_game_surface', 'surface_query_failed', 'timing_query_failed')
 _RECHECK_REASONS = ('no_game_surface', 'no_new_records')
 _RECHECK_OUTCOMES = ('recovered', 'failed', 'timed_out', 'cancelled', 'cancelled_before_query',
-                     'skipped_no_baseline', 'skipped_backoff', 'skipped_budget')
+                     'skipped_no_baseline', 'skipped_backoff', 'skipped_budget', 'skipped_direct_limit')
+_MAX_DIRECT_RECHECKS = 3
 _RECHECK_WAIT_S = 0.08
 _RECHECK_MIN_QUERY_S = 0.15
 _RECHECK_MAX_QUERY_S = 0.45
@@ -38,6 +39,24 @@ def _contradicts_layer(previous, read):
     identity = _layer_identity(read)
     expected = previous[0]
     return identity[:3] != expected[:3] or (identity[3] is not None and identity[3] != expected[3])
+
+
+def _zero_unverified_reason(identity, previous_read, current):
+    if not identity[-1]:
+        return 'queue_unverified'
+    if previous_read is None:
+        return 'adjacent_full_read_missing'
+    before, after = previous_read.get('frame_records'), current.get('frame_records')
+    if not before or not after:
+        return 'raw_ring_unavailable'
+    if previous_read.get('frame_records_complete') is not True or current.get('frame_records_complete') is not True:
+        return 'raw_ring_incomplete'
+    if before != after:
+        return 'raw_ring_changed'
+    if (any(not 0 < column < _TIMESTAMP_LIMIT for pair in after for column in pair)
+            or any(a[0] < b[0] or a[1] < b[1] for a, b in zip(after, after[1:]))):
+        return 'raw_ring_invalid'
+    return None
 
 
 def _window(previous, current, *, previous_read=None):
@@ -65,11 +84,7 @@ def _window(previous, current, *, previous_read=None):
     if remaining != before[:len(remaining)]:
         return baseline, ('buffer_discontinuity', stamp, None, None)
     if not first_shared:
-        raw = current.get('frame_records')
-        if (identity[-1] and previous_read and previous_read.get('frame_records_complete') is True
-                and current.get('frame_records_complete') is True and raw and raw == previous_read.get('frame_records')
-                and all(0 < column < _TIMESTAMP_LIMIT for pair in raw for column in pair)
-                and all(a[0] >= b[0] and a[1] >= b[1] for a, b in zip(raw, raw[1:]))):
+        if _zero_unverified_reason(identity, previous_read, current) is None:
             return baseline, (None, stamp, elapsed, 0)
         return baseline, ('no_new_records', stamp, None, None)
     return baseline, (None, stamp, elapsed, first_shared)
@@ -131,13 +146,16 @@ def _timestamp_overlap_window(previous_stamp, previous_read, current):
         return ('invalid_window_length', None, None, None)
     before = previous_read.get('frame_records')
     after = current.get('frame_records')
+    if not before or not after:
+        return ('recheck_continuity_unverified', stamp, None, None)
     if before and after and after == before[:len(after)]:
         return ('no_new_records', stamp, None, None)
     overlap = _present_overlap(before, after)
     if overlap is not None:
         recent, _, _ = overlap
         new_records = set(recent[:-1])
-        if len(new_records) == len(recent) - 1 and new_records.isdisjoint(before):
+        if (before.count(before[0]) == 1 and len(new_records) == len(recent) - 1 and new_records.isdisjoint(before)
+                and all(a[0] >= b[0] for a, b in zip(recent, recent[1:]))):
             return (None, stamp, stamp - previous_stamp, len(new_records))
     return ('recheck_continuity_unverified', stamp, None, None)
 
@@ -171,6 +189,7 @@ def _read_evidence(read, view):
             'unknown_visibility_layers': enumeration.get('unknown_visibility_layers'),
             'queue_reported': bool(read.get('buffer_queue_id')),
             'timestamp_records': len(read.get('timestamp_pairs', ())),
+            'zero_unverified_reason': read.get('zero_unverified_reason'),
             'advanced': bool(view[3]) if reason is None else False if reason == 'no_new_records' else None}
 
 
@@ -242,13 +261,16 @@ class WechatGameFps:
                           'enumeration_ns': commands.get('enumeration'), 'timestamps_ns': commands.get('timestamps')}
         return read
 
-    def _recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings):
+    def _recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings, *,
+                 direct_attempts, allow_zero):
         now = time.monotonic()
         if previous is None or not previous[0][-1]:
             outcome = 'skipped_no_baseline'
         elif view[0] == 'no_game_surface' and (not previous_read.get('frame_records')
                                                or time.monotonic_ns() - previous[1] >= _MAX_WINDOW_NS):
             outcome = 'skipped_no_baseline'
+        elif view[0] == 'no_game_surface' and direct_attempts >= _MAX_DIRECT_RECHECKS:
+            outcome = 'skipped_direct_limit'
         elif now < self.next_recheck:
             outcome = 'skipped_backoff'
         elif round_deadline - now < _RECHECK_WAIT_S + _RECHECK_MIN_QUERY_S:
@@ -258,12 +280,13 @@ class WechatGameFps:
             ready = self._wait_recheck()
             timings['recheck_wait_ns'] = time.monotonic_ns() - wait_started_ns
             if ready:
-                return self._read_recheck(previous, previous_read, read, baseline, view, round_deadline, timings)
+                return self._read_recheck(previous, previous_read, read, baseline, view, round_deadline, timings,
+                                          allow_zero=allow_zero)
             outcome = 'cancelled_before_query'
         self._record_gap(read, view, outcome)
         return read, baseline, view, False
 
-    def _read_recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings):
+    def _read_recheck(self, previous, previous_read, read, baseline, view, round_deadline, timings, *, allow_zero):
         now = time.monotonic()
         if round_deadline - now < _RECHECK_MIN_QUERY_S:
             self._record_gap(read, view, 'skipped_budget')
@@ -277,10 +300,17 @@ class WechatGameFps:
                 return read, baseline, view, False
             deadline = min(deadline, now + remaining)
             retry = self._observe(timings, 'recheck', deadline_s=deadline, previous_name=previous[0][0])
-            rebaseline, revised = None, _timestamp_overlap_window(previous[1], previous_read, retry)
+            rebaseline, revised = None, _timestamp_overlap_window(
+                previous_read['read_host_monotonic_ns'], previous_read, retry)
         else:
             retry = self._observe(timings, 'recheck', deadline_s=deadline)
-            rebaseline, revised = _window(previous, retry)
+            before, initial = previous_read.get('frame_records'), read.get('frame_records')
+            zero_candidate = (allow_zero and initial and before and
+                              (initial == before or (read.get('frame_records_complete') is not True
+                                                     and initial == before[:len(initial)])))
+            rebaseline, revised = _window(previous, retry, previous_read=previous_read if zero_candidate else None)
+            if revised[3] == 0 and revised[1] <= baseline[1]:
+                revised = ('recheck_continuity_unverified', revised[1], None, None)
         finished = time.monotonic()
         evidence = _read_evidence(retry, revised)
         if self.is_set():
@@ -288,7 +318,8 @@ class WechatGameFps:
             return read, baseline, view, False
         if finished >= deadline or retry['status'] == 'recheck_deadline_elapsed':
             outcome = 'timed_out'
-        elif revised[0] is None and (direct or _present_intervals(previous_read, retry, revised) is not None):
+        elif revised[0] is None and (direct or revised[3] == 0
+                                    or _present_intervals(previous_read, retry, revised) is not None):
             outcome = 'recovered'
         else:
             outcome = 'failed'
@@ -300,7 +331,7 @@ class WechatGameFps:
             self.recheck_backoff = _RECHECK_INTERVAL_S
         else:
             self.recheck_backoff = min(self.recheck_backoff * 2, _RECHECK_MAX_BACKOFF_S)
-        self.next_recheck = finished + self.recheck_backoff
+        self.next_recheck = finished if direct and outcome == 'recovered' else finished + self.recheck_backoff
         self._record_gap(read, view, outcome, evidence)
         if outcome == 'timed_out':
             if _contradicts_layer(previous, retry):
@@ -315,6 +346,7 @@ class WechatGameFps:
         frame_contiguous = False
         retained_after_missing = False
         direct_cursor = None
+        direct_attempts = 0
         last_start_ns = last_read_ns = last_wait_ns = last_work_ns = None
         while not self.is_set():
             start = time.monotonic()
@@ -332,13 +364,13 @@ class WechatGameFps:
             baseline, view = _window(previous, observed,
                                      previous_read=None if retained_after_missing else previous_read)
             recovered = False
+            if direct_cursor is not None and time.monotonic_ns() - direct_cursor[0][1] >= _MAX_WINDOW_NS:
+                direct_cursor = None
             reconfirming = direct_cursor is not None and baseline is not None
             if direct_cursor is not None:
                 verified, direct_read = direct_cursor
                 # The cursor carries no new identity and inherits the original verification's expiry.
-                if time.monotonic_ns() - verified[1] > _MAX_WINDOW_NS:
-                    direct_cursor = None
-                elif reconfirming:
+                if reconfirming:
                     direct_cursor = None
                     if baseline[0] == verified[0]:
                         view = _timestamp_overlap_window(direct_read['read_host_monotonic_ns'], direct_read, observed)
@@ -346,9 +378,19 @@ class WechatGameFps:
                         view = ('layer_changed', baseline[1], None, None)
                 elif view[0] not in _RETAINED_GAP_REASONS or _contradicts_layer(verified, observed):
                     direct_cursor = None
+            if view[0] == 'no_new_records':
+                observed['zero_unverified_reason'] = ('previous_read_name_only' if reconfirming else
+                    _zero_unverified_reason(baseline[0], None if retained_after_missing else previous_read, observed))
             if view[0] in _RECHECK_REASONS and not reconfirming:
+                direct = view[0] == 'no_game_surface'
+                anchor, anchor_read = direct_cursor if direct and direct_cursor is not None else (previous, previous_read)
                 observed, baseline, view, recovered = self._recheck(
-                    previous, previous_read, observed, baseline, view, start + _PERIOD_S, timings)
+                    anchor, anchor_read, observed, baseline, view, start + _PERIOD_S, timings,
+                    direct_attempts=direct_attempts, allow_zero=not retained_after_missing)
+                if direct and timings['recheck'] is not None:
+                    direct_attempts += 1
+                if direct and recovered:
+                    direct_cursor = (anchor, observed)
             elif view[0] not in (None, 'first_window'):
                 self._record_gap(observed, view, 'not_eligible')
             if retained_after_missing and view[0] is None and not recovered:
@@ -359,9 +401,8 @@ class WechatGameFps:
             # The FPS rate uses the real read interval, with no frame-time point for the interruption.
             frame = (_present_intervals(previous_read, observed, view)
                      if frame_contiguous and not recovered and not reconfirming else None)
-            if recovered and baseline is None:
-                direct_cursor = (previous[:2], {'read_host_monotonic_ns': view[1],
-                                               'frame_records': observed['frame_records']})
+            if baseline is not None and baseline[0][-1]:
+                direct_attempts = 0
             retained_after_missing = (view[0] in _RETAINED_GAP_REASONS and previous is not None
                                       and bool(previous[0][-1]) and bool(previous_read.get('frame_records'))
                                       and not _contradicts_layer(previous, observed))

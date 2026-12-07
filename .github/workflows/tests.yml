@@ -76,6 +76,10 @@ jobs:
         shell: pwsh
         run: bun run tests/test_nearest_cat.js
 
+      - name: Frame-time viewport (bundled ECharts)
+        shell: pwsh
+        run: bun run tests/test_frame_time_viewport.js
+
   harmony:
     runs-on: windows-latest
     timeout-minutes: 15
