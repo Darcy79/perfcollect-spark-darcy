@@ -11,17 +11,23 @@ class LiveProjectionTests(unittest.TestCase):
     def assert_network_totals(self, platform, samples, expected):
         from platform_export import chart_report_rows, render_platform_html
         import json
-        live = LiveBatchProjection(1)
+        live = LiveBatchProjection(len(samples))
         for i, point in enumerate(samples):
             state = live.accept([point], i)
         self.assertEqual(state['platform_session_aggregates']['network_totals'], expected)
         events = [{'event':'meta','format':'perfcollect-platform-v1','platform':platform},
                   {'event':'sample_batch','payload':{'samples':samples}},
                   {'event':'session_end','payload':{'status':'complete'}}]
-        self.assertEqual(chart_report_rows(events, compact=True)[0]['network_totals'], expected)
+        rows = chart_report_rows(events, compact=True)
+        self.assertEqual(rows[0]['network_totals'], expected)
         html = render_platform_html(events)
         data = html.split('<script id="report-data" type="application/json">', 1)[1].split('</script>', 1)[0]
-        self.assertEqual(json.loads(data)['meta']['network_totals'], expected)
+        model = json.loads(data)
+        self.assertEqual(model['meta']['network_totals'], expected)
+        for points in (state['platform_series'], rows[1]['payload']['samples'], model['samples']):
+            for direction, total in expected.items():
+                values = [p['network_windows'][direction][1] for p in points if direction in p.get('network_windows', {})]
+                self.assertEqual(sum(values) if values else None, total)
 
     def test_ios_network_deltas_reset_per_direction_and_process_instance(self):
         def point(t, up, down, instance='first'):

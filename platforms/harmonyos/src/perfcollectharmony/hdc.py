@@ -880,17 +880,30 @@ class HdcClient:
 
     def device_metadata(self, connect_key, stop_event=None):
         """Read bounded metadata and keep only approved fields from deviceinfo."""
-        from .device_info import CPU_PRESENT_PATH, deviceinfo_fields
+        from .device_info import CPU_PRESENT_PATH, RAM_NOMINAL_BOOT_KEY, deviceinfo_fields
 
         stop = stop_event if stop_event is not None else threading.Event()
+        # Scan the entire successful device response, transferring only one exact key/value.
+        nominal_query = (
+            "{ hidumper -c base 2>/dev/null && printf '\\n__pc_ddrsize_ok__\\n'; } | ("
+            f"set -f; key='{RAM_NOMINAL_BOOT_KEY}'; found=; duplicate=; ok=; "
+            'while IFS= read -r line; do '
+            'if [ "$line" = __pc_ddrsize_ok__ ]; then ok=1; continue; fi; '
+            'for token in $line; do case "$token" in "$key="*) '
+            'if [ -n "$found" ]; then duplicate=1; else found=$token; fi;; esac; done; done; '
+            '[ "$ok" = 1 ] || exit 1; [ -z "$duplicate" ] || exit 0; '
+            'case "${found#*=}" in [1-9]|[1-5][0-9]|6[0-4]) printf "%s\\n" "$found";; esac)'
+        )
         def read_basic(key, command, *, timeout_s):
-            return self._render_query(key, command, stop, timeout_s=timeout_s, output_budget_bytes=65536)
+            budget = 128 if command == nominal_query else 65536
+            return self._render_query(key, command, stop, timeout_s=timeout_s, output_budget_bytes=budget)
 
         responses = _parallel_shell(self, connect_key, (
             ('model', 'param get const.product.model', 10),
             ('os', 'param get const.ohos.fullname', 10),
             ('ram_total_bytes', 'cat /proc/meminfo', 2),
             ('cpu_count', f'cat {CPU_PRESENT_PATH}', 2),
+            ('ram_nominal_gb', nominal_query, 2),
         ), budget_s=12, stop_event=stop, read=read_basic)
         if stop.is_set():
             return responses

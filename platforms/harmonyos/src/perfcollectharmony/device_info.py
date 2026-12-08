@@ -17,13 +17,15 @@ def field(value, source, reason=None):
     return {'value': value, 'source': source, 'reason': reason}
 
 
-HARDWARE_FIELDS = ('ram_total_bytes', 'cpu_hardware', 'screen_resolution', 'cpu_count')
+HARDWARE_FIELDS = ('ram_total_bytes', 'ram_nominal_gb', 'cpu_hardware', 'screen_resolution', 'cpu_count')
+RAM_NOMINAL_BOOT_KEY = 'ohos.boot.vendor.ddrsize'
 CPU_PRESENT_PATH = '/sys/devices/system/cpu/present'
 _MAX_CPU_ID = 8191
 _CPU_RANGE = re.compile(r'(0|[1-9][0-9]{0,3})(?:-(0|[1-9][0-9]{0,3}))?')
 OPTIONAL_METADATA_FIELDS = ('model', 'os') + HARDWARE_FIELDS
 HARDWARE_SOURCES = {
     'ram_total_bytes': '/proc/meminfo:MemTotal',
+    'ram_nominal_gb': f'hidumper -c base:{RAM_NOMINAL_BOOT_KEY}',
     'cpu_hardware': 'const.product.soc_model',
     'screen_resolution': 'SP_daemon -screen:activeMode',
     'cpu_count': CPU_PRESENT_PATH,
@@ -74,6 +76,10 @@ def _hardware_value(name, response):
             rows = re.findall(r'^MemTotal:[ \t]*([0-9]{1,18})[ \t]+kB[ \t]*\r?$', text, re.M)
             if len(rows) == 1 and int(rows[0]) > 0:
                 value = int(rows[0]) * 1024
+        elif name == 'ram_nominal_gb':
+            match = re.fullmatch(re.escape(RAM_NOMINAL_BOOT_KEY) + r'=([1-9]|[1-5][0-9]|6[0-4])(?:\r?\n)?', text)
+            if match is not None:
+                value = int(match[1])
         elif name == 'cpu_count':
             value = _count_present_cpus(text)
         elif name == 'cpu_hardware':
@@ -157,6 +163,10 @@ def resolve_metadata(base, responses):
             continue
         if name in HARDWARE_FIELDS:
             result[name] = _hardware_value(name, response)
+            if name == 'ram_nominal_gb' and result[name]['value'] is not None:
+                usable = result['ram_total_bytes']['value']
+                if usable is not None and not 0 <= result[name]['value'] * 1024**3 - usable < 4 * 1024**3:
+                    result[name].update(value=None, reason='nominal_ram_inconsistent_with_memtotal')
         else:
             value = response.stdout.strip() if response.ok else ''
             result[name] = field(value or None, 'device_param_response',

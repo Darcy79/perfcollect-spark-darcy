@@ -21,7 +21,7 @@ from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.core import CaptureRequest
 from perfcollectharmony.hdc import CommandResult
 from perfcollectharmony.observability import CaptureObservation
-from build_bridge_fixtures import PREPARATION_BUDGETS, stable_preparation_order, stable_projection
+from build_bridge_fixtures import PREPARATION_BUDGETS, preparation_command_key, stable_preparation_order, stable_projection
 from build_contract_fixtures import encode, synthetic_raw
 from build_monitor_fixtures import fixture_files as monitor_files
 from replay_cadence import run_case
@@ -73,7 +73,8 @@ class FakeTransport:
             return result('synthetic-model' if command.endswith('model') else 'synthetic-os')
         if command == 'cat /sys/devices/system/cpu/present':
             return result('0-7\n')
-        if command in ('cat /proc/meminfo', 'SP_daemon -deviceinfo', 'SP_daemon -screen'):
+        if preparation_command_key(command) in (
+                'cat /proc/meminfo', 'SP_daemon -deviceinfo', 'SP_daemon -screen', 'ram_nominal_gb'):
             return result()
         if command == 'hidumper -s NetsysNative':
             return result()
@@ -202,10 +203,11 @@ def stable_command_log(commands):
     # host scheduling delay in a portable protocol fixture.
     stable = list(commands)
     for phase, budgets in PREPARATION_BUDGETS.items():
-        slots = [index for index, row in enumerate(stable) if row['phase'] == phase and row['argv'][-1] in budgets]
+        slots = [index for index, row in enumerate(stable)
+                 if row['phase'] == phase and preparation_command_key(row['argv'][-1]) in budgets]
         ordered = stable_preparation_order([stable[index] for index in slots], phase, lambda row: row['argv'][-1])
         for index, row in zip(slots, ordered):
-            stable[index] = {**row, 'timeout_s': budgets[row['argv'][-1]]}
+            stable[index] = {**row, 'timeout_s': budgets[preparation_command_key(row['argv'][-1])]}
     return stable
 
 

@@ -79,13 +79,18 @@
   function clearChartRange() {
     if (activeRange) activeRange.close();
   }
+  function plotLocalX(dom, clientX) {
+    var x = clientX - dom.getBoundingClientRect().left;
+    var motion = dom.__historyGridMotion;
+    return motion ? motion.left + (x - motion.left) / motion.scale : x;
+  }
   function bindChartRange(chart) {
     var dom = chart.getDom(), suppressClick = false;
     function down(e) {
       suppressClick = false;
       if (e.button !== 0 || !e.isPrimary || chart.isDisposed() || !chart.__rangeSource) return;
       var rect = dom.getBoundingClientRect();
-      var x = e.clientX - rect.left, y = e.clientY - rect.top;
+      var x = plotLocalX(dom, e.clientX), y = e.clientY - rect.top;
       if (!chart.containPixel({gridIndex:0}, [x,y])) return;
       clearChartRange();
       var grid = chart.getModel().getComponent('grid').coordinateSystem.getRect();
@@ -129,7 +134,7 @@
       function outside() { close(); }
       function cancel(ev) { if (ev.pointerId === e.pointerId) close(); }
       function update(ev) {
-        end = Math.max(grid.x, Math.min(grid.x + grid.width, ev.clientX - dom.getBoundingClientRect().left));
+        end = Math.max(grid.x, Math.min(grid.x + grid.width, plotLocalX(dom, ev.clientX)));
         if (!dragging && Math.abs(end-start) < 5) return;
         if (!band) {
           dragging = true;
@@ -457,7 +462,7 @@
       var pressedFrame=null;
       dom.addEventListener('pointerdown',function(e) {
         var shown=chart.__frameHoverPoint;
-        var x=e.clientX-dom.getBoundingClientRect().left;
+        var x=plotLocalX(dom,e.clientX);
         pressedFrame=e.button===0 && shown && Math.abs(chart.__rangeSource.pixel(shown.time)-x)<2 ? shown : null;
       },true);
       dom.addEventListener('pointercancel',function(){pressedFrame=null;},true);
@@ -468,7 +473,7 @@
       dom.addEventListener('click', function (e) {
         var x = e.clientX, y = e.clientY;
         var r = dom.getBoundingClientRect();
-        var localX = x - r.left;      // 容器内像素（所见即所点，与包围盒同一坐标系）
+        var localX = plotLocalX(dom,x);      // 容器内像素（所见即所点，与包围盒同一坐标系）
         var localY = y - r.top;
         if (_hitLegendBox(chart, localX, localY)) {
           console.log('[PerfCollect] 点击 legend → 跳过贯穿线锁定');
@@ -671,43 +676,53 @@
   // v54（可读性）：按模块分组多行——groups 顺序固定（FPS→帧时间→CPU→内存→网络→温度），
   // 组内仍按数值降序。返回 { t:'12.3s', groups:[{name,text},...], text:'...'(兼容拼接) }；
   // 无行数据/无任何有效指标返回 null。
+  function framePinGroup(name, point) {
+    function count(value) { return Number.isSafeInteger(value) ? value + ' 次' : '—'; }
+    var items = [
+      {text:'FPS ' + formatFps(point.fps), color:COLORS.fps},
+      {text:'Jank ' + count(point.jank), color:point.jank > 0 && validBigCount(point) === null ? COLORS.unsplitJank : COLORS.jank},
+      {text:'其中 BigJank ' + count(point.big), color:COLORS.bigjank}
+    ];
+    return {name:name, items:items, text:items[0].text + ' · ' + items[1].text + '，' + items[2].text};
+  }
+
   function framePinText(row, point) {
     if (!point) {
       var points = androidFrameRow(row);
       point = points[points.length - 1];
     }
     if (!point) return '';
-    function count(value) { return Number.isSafeInteger(value) ? value + ' 次' : '—'; }
-    return 'FPS ' + formatFps(point.fps) + ' · Jank ' + count(point.jank) + '，其中 BigJank ' + count(point.big);
+    return framePinGroup('帧率与卡顿', point).text;
   }
 
   function _buildPinSnapshot(row, framePoint) {
     if (!row) return null;
     var f = row.fps || {}, c = row.cpu || {}, m = row.mem || {}, n = row.net || {}, th = row.therm || {};
     // 每项 [数值, 文本]；数值仅用于组内排序（与 _pinSortParts 同口径），null 项过滤
-    function push(arr, v, text) { if (v != null && isFinite(v)) arr.push([v, text]); }
+    function push(arr, v, color, text) { if (v != null && isFinite(v)) arr.push([v, {text:text, color:color}]); }
     function group(name, arr) {
       arr.sort(function (a, b) { return b[0] - a[0]; });
-      return arr.length ? { name: name, text: arr.map(function (it) { return it[1]; }).join(' · ') } : null;
+      var items = arr.map(function (it) { return it[1]; });
+      return items.length ? {name:name, items:items, text:items.map(item=>item.text).join(' · ')} : null;
     }
     var ftG = [], cpuG = [], memG = [], netG = [], tempG = [];
-    var frameText = framePinText(row, framePoint);
+    var frame = framePoint || androidFrameRow(row).at(-1);
     var frameP95 = fpsMetric(row, 'frame_p95_ms');
     var frameMax = fpsMetric(row, 'frame_max_ms');
-    push(ftG, f.frame_p50_ms, 'P50 ' + f.frame_p50_ms + 'ms');
-    push(ftG, frameP95, 'P95 ' + frameP95 + 'ms');
-    push(ftG, frameMax, 'Max ' + frameMax + 'ms');
-    push(cpuG, c.cpu_total_pct, 'CPU总 ' + c.cpu_total_pct + '%');
-    push(cpuG, c.cpu_proc_pct, 'CPU进程 ' + c.cpu_proc_pct + '%');
-    if (_cores && c.cpu_proc_pct != null) push(cpuG, c.cpu_proc_pct / _cores, '占整机 ' + (c.cpu_proc_pct / _cores).toFixed(1) + '%');
-    if (m.pss_kb != null) push(memG, m.pss_kb / 1024, 'PSS ' + (m.pss_kb / 1024).toFixed(1) + 'MB');
-    if (m.vmrss_kb != null) push(memG, m.vmrss_kb / 1024, 'RSS ' + (m.vmrss_kb / 1024).toFixed(1) + 'MB');
-    push(netG, n.rx_kbps, '↓' + n.rx_kbps + 'KB/s');
-    push(netG, n.tx_kbps, '↑' + n.tx_kbps + 'KB/s');
-    push(tempG, th.temp_c, th.temp_c + '°C');
-    push(tempG, th.voltage_v, th.voltage_v + 'V');
+    push(ftG, f.frame_p50_ms, COLORS.p50, 'P50 ' + f.frame_p50_ms + 'ms');
+    push(ftG, frameP95, COLORS.p95, 'P95 ' + frameP95 + 'ms');
+    push(ftG, frameMax, COLORS.max, 'Max ' + frameMax + 'ms');
+    push(cpuG, c.cpu_total_pct, COLORS.cpu_total, 'CPU总 ' + c.cpu_total_pct + '%');
+    push(cpuG, c.cpu_proc_pct, COLORS.cpu_proc, 'CPU进程 ' + c.cpu_proc_pct + '%');
+    if (_cores && c.cpu_proc_pct != null) push(cpuG, c.cpu_proc_pct / _cores, COLORS.cpu_proc_of_total, '占整机 ' + (c.cpu_proc_pct / _cores).toFixed(1) + '%');
+    if (m.pss_kb != null) push(memG, m.pss_kb / 1024, COLORS.pss, 'PSS ' + (m.pss_kb / 1024).toFixed(1) + 'MB');
+    if (m.vmrss_kb != null) push(memG, m.vmrss_kb / 1024, COLORS.rss, 'RSS ' + (m.vmrss_kb / 1024).toFixed(1) + 'MB');
+    push(netG, n.rx_kbps, COLORS.rx, '↓' + n.rx_kbps + 'KB/s');
+    push(netG, n.tx_kbps, COLORS.tx, '↑' + n.tx_kbps + 'KB/s');
+    push(tempG, th.temp_c, COLORS.temp, th.temp_c + '°C');
+    push(tempG, th.voltage_v, null, th.voltage_v + 'V');
 
-    var groups = [frameText ? {name:'帧率与卡顿', text:frameText} : null, group('帧时间', ftG), group('CPU', cpuG),
+    var groups = [frame ? framePinGroup('帧率与卡顿', frame) : null, group('帧时间', ftG), group('CPU', cpuG),
                   group('内存', memG), group('网络', netG), group('温度', tempG)]
                  .filter(Boolean);
     if (!groups.length) return null;
@@ -718,7 +733,7 @@
   }
   function _pinShowData(idx, localX) {
     // 历史页在顶部统一展示锁定快照；实时页继续使用原图内数据提示。
-    if (document.getElementById('pin-snapshot')) return;
+    if (document.getElementById('history-inspector') || document.getElementById('pin-snapshot')) return;
     var row = _pinRows[_pinFullIdx(idx)];   // v58：显示索引 → 全量行
     if (!row) return;
     _pinCharts.forEach(function (c) {
@@ -1228,7 +1243,6 @@
     if (device.screen_resolution) lines.push({ label: '分辨率', value: device.screen_resolution });
     if(Number.isFinite(device.ram_nominal_gb)&&device.ram_nominal_gb>0)
       lines.push({label:'运行内存',value:device.ram_nominal_gb+'G'});
-    else if(Object.prototype.hasOwnProperty.call(device,'ram_total_bytes'))lines.push({label:'运行内存',value:'标称容量未确认'});
     return lines;
   }
 
@@ -1447,7 +1461,7 @@
   // 曲线另一个色、白线 tooltip marker 又一个色"的错位。取值以既有 lineStyle.color 为准，
   // 不改变曲线本身颜色。
   var COLORS = {
-    fps: '#4fc3f7', jank: '#ff8a65',
+    fps: '#4fc3f7', jank: '#ff8a65', bigjank: '#ed535f', unsplitJank: '#d5bf8f',
     p50: '#80deea', p95: '#ffab40', max: '#ef5350',
     cpu_total: '#81c784', cpu_proc: '#ffd54f', cpu_proc_of_total: '#b39ddb',
     pss: '#ba68c8', rss: '#ffca28',
@@ -1519,6 +1533,18 @@
       .replace(/'/g, '&#39;');
   }
 
+  // The last duplicate timestamp may be an explicit break in the plotted line.
+  function tooltipPoint(rows, x) {
+    function pair(i) {var row=rows[i];return row?.value ?? row;}
+    var lo=0,hi=rows.length;
+    while(lo<hi){
+      var mid=(lo+hi)>>>1;
+      if(pair(mid)[0]<=x)lo=mid+1;else hi=mid;
+    }
+    var left=lo?pair(lo-1):null,right=lo<rows.length?pair(lo):null;
+    return !right || (left && x-left[0]<=right[0]-x) ? left : right;
+  }
+
   function axisTooltipHtml(seriesList, params) {
     var ps = Array.isArray(params) ? params : (params ? [params] : []);
     if (!ps.length) return '';
@@ -1538,15 +1564,7 @@
       if (Array.isArray(sample)) {
         var hit = first.value;
         var x = Array.isArray(hit) ? hit[0] : Number(first.axisValue);
-        var lo = 0, hi = s.data.length;
-        while (lo < hi) {
-          var mid = (lo + hi) >>> 1;
-          var candidate = s.data[mid];
-          candidate = candidate && candidate.value != null ? candidate.value : candidate;
-          if (candidate[0] <= x) lo = mid + 1; else hi = mid;
-        }
-        var point = lo ? s.data[lo - 1] : null;
-        point = point && point.value != null ? point.value : point;
+        var point = tooltipPoint(s.data,x);
         value = point && point[0] === x ? point[1] : null;
       }
       if (typeof value !== 'number' || !isFinite(value)) {
@@ -2452,8 +2470,8 @@
     opt.series=[Object.assign({},baseLine,{id:'frame-fps',name:fpsName,color:COLORS.fps,z:4,
       showSymbol:fps.length===1,symbolSize:5,lineStyle:{width:1.6,color:COLORS.fps},data:fps}),
       bar('frame-ordinary',normalName,COLORS.jank,ordinary),
-      bar('frame-big',bigName,'#ed535f',severe)];
-    if (hasUnsplit) opt.series.push(bar('frame-total',totalName,'#d5bf8f',totals));
+      bar('frame-big',bigName,COLORS.bigjank,severe)];
+    if (hasUnsplit) opt.series.push(bar('frame-total',totalName,COLORS.unsplitJank,totals));
     // Keep the time pin visible when the user hides a metric in the legend.
     opt.series.push({id:'frame-pin',type:'line',data:[],silent:true,tooltip:{show:false,trigger:'none'}});
     opt.legend.right=106;
@@ -2731,7 +2749,9 @@
           return rows[idxArr?idxArr[index]:index].t_ms/1000;
         },
         lines:function(a,b) {
-          return androidRangeLines(k,rows.filter(function(r){var t=r.t_ms/1000;return t>=a && t<=b;}));
+          var lines=androidRangeLines(k,rows.filter(function(r){var t=r.t_ms/1000;return t>=a && t<=b;}));
+          if(k==='net')lines.push(networkSelectionLine(androidTrafficWindows(rows),0,1000,a,b,true));
+          return lines;
         }
       };
       var el = c.getDom && c.getDom();
@@ -2740,15 +2760,58 @@
   }
 
   // ---------------- 统计栏 ----------------
-  function updateNetworkTotals(container, totals, estimated, hint, colors) {
-    function volume(bytes) {
-      if (!Number.isFinite(bytes) || bytes < 0) return '—';
-      var mb = bytes / 1000000;
-      var value = mb > 0 && mb < 0.01 ? '<0.01' : mb.toLocaleString('zh-CN', {maximumFractionDigits:2});
-      return (estimated ? '约 ' : '') + value + ' MB';
+  function networkVolume(bytes, estimated) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '—';
+    var mb = bytes / 1000000;
+    var value = mb > 0 && mb < 0.01 ? '<0.01' : mb.toLocaleString('zh-CN', {maximumFractionDigits:2});
+    return (estimated ? '约 ' : '') + value + ' MB';
+  }
+
+  function* androidTrafficWindows(rows) {
+    var previous=null;
+    for(var row of rows){
+      var meta=row.metric_meta?.net, net=row.net;
+      if(!meta || !net || !Number.isInteger(meta.seq) || meta.seq<0 || !Number.isFinite(meta.sampled_at_ms)){
+        previous=null;continue;
+      }
+      if(meta.is_reused || previous?.meta.seq===meta.seq)continue;
+      var last=previous;
+      if(net.error && net.error!=='counter_reset' && net.error!=='interface_changed'){previous=null;continue;}
+      previous={meta:meta,net:net,target:row.target};
+      if(!last || meta.seq!==last.meta.seq+1 || row.target!==last.target || net.scope!==last.net.scope || net.pid!==last.net.pid)continue;
+      var start=last.meta.sampled_at_ms,end=meta.sampled_at_ms;
+      if(end<=start)continue;
+      var windows={};
+      for(var [direction,rate] of [['down',net.rx_kbps],['up',net.tx_kbps]]){
+        if(Number.isFinite(rate) && rate>=0)windows[direction]=[start,rate*1024*(end-start)/1000];
+      }
+      yield {time:end,network_windows:windows};
     }
-    container.children[0].textContent = '上行总计 ' + volume(totals && totals.up);
-    container.children[1].textContent = '下行总计 ' + volume(totals && totals.down);
+  }
+
+  function networkSelectionLine(points,origin,scale,a,b,estimated) {
+    var totals={up:null,down:null},partial={up:false,down:false};
+    for(var point of points){
+      if(!point.network_windows)continue;
+      var end=(point.time-origin)/scale;
+      for(var direction of ['up','down']){
+        var win=point.network_windows[direction];
+        if(!win)continue;
+        var start=(win[0]-origin)/scale, duration=end-start;
+        var overlap=Math.min(end,b)-Math.max(start,a);
+        if(overlap<=0 || duration<=0)continue;
+        totals[direction]=(totals[direction]??0)+win[1]*(overlap/duration);
+        if(start<a || end>b)partial[direction]=true;
+      }
+    }
+    var both=totals.up!==null && totals.down!==null ? totals.up+totals.down : null;
+    return '下行小计 '+networkVolume(totals.down,estimated||partial.down)+'　上行小计 '+networkVolume(totals.up,estimated||partial.up)+
+      '　合计 '+networkVolume(both,estimated||partial.up||partial.down);
+  }
+
+  function updateNetworkTotals(container, totals, estimated, hint, colors) {
+    container.children[0].textContent = '上行总计 ' + networkVolume(totals && totals.up,estimated);
+    container.children[1].textContent = '下行总计 ' + networkVolume(totals && totals.down,estimated);
     container.children[0].style.color = colors && colors.up || COLORS.tx;
     container.children[1].style.color = colors && colors.down || COLORS.rx;
     container.title = hint;
@@ -3734,6 +3797,7 @@
     setAxisScale: setAxisScale,
     forgetAxisScales: forgetAxisScales,
     updateNetworkTotals: updateNetworkTotals,
+    networkSelectionLine: networkSelectionLine,
     rangeStatsLine: rangeStatsLine,
     formatFps: formatFps,
     isFpsUnit: isFpsUnit,
@@ -3746,6 +3810,7 @@
     metricOption: metricOption,
     renderFrameChart: renderFrameChart,
     setFramePin: setFramePin,
+    framePinGroup: framePinGroup,
     nearestFramePoint: nearestFramePoint,
     metricSignature: metricSignature,
     isProcessDiskRate: diskRate,
@@ -3769,6 +3834,7 @@
     linkPlatformPointer: linkPlatformPointer,
     enableClickPin: enableClickPin,
     clearPin: _pinUnlockAll,
+    refreshPinPosition: _refreshPinAfterZoom,
     createTimeSliders: createTimeSliders,
     clearTimeSliders: clearTimeSliders,
     renderEvents: renderEvents,
@@ -3805,6 +3871,7 @@
     completenessGrade: completenessGrade,
     _reasonText: _reasonText,   // 纯函数，供错误码文案回归测试
     fpsQualityNote: fpsQualityNote, // FPS 低置信/钳制注记（纯函数）
+    tooltipPoint: tooltipPoint,
     axisTooltipHtml: axisTooltipHtml, // 跨图联动时按 dataIndex 重建完整序列 tooltip
     _statText: statText,
   };
@@ -4323,7 +4390,8 @@
   }
   function systemMemory(m) { return smartPerfMemory(m)&&/^SP_daemon\.mem(Total|Free|Available)$/.test(m.source); }
   function memoryText(mb) { return finite(mb) ? fmt(mb>=1024?mb/1024:mb)+' '+(mb>=1024?'GB':'MB') : '—'; }
-  function displayText(v,m,key) { var value=finite(v)?v/factor(m,key):null;if(systemMemory(m))return memoryText(value);
+  function displayText(v,m,key) { return displayChartValue(finite(v)?v/factor(m,key):null,m,key); }
+  function displayChartValue(value,m,key) { if(systemMemory(m))return memoryText(value);
     if(!finite(value))return '—';
     return (diskRate(key)?formatDiskRate(value):fmt(value,m.unit))+' '+displayUnit(m,key); }
   function rangeStats(key,metric,descriptors,points) {
@@ -4545,22 +4613,30 @@
     if(time!==null)state.points.forEach(function(p){var d=Math.abs(p.time-time);if(d<distance){point=p;distance=d;}});
     if(clicked && point && window.PerfCharts.pinClickTarget(previous,point.time)===null)point=null;
     state.pinTime=point ? point.time : null;
+    var sec=point?(point.time-state.origin)/state.scale:null;
+    function groupTitle(c,t){return c.title+(finite(t)&&Math.abs(t-sec)>1e-7?'（'+fmt(t)+' '+state.timeLabel+'）':'');}
     var groups=[];
     if(point)state.cards.forEach(function(c){
       if(c.card.hidden)return;
       if(c.frameKeys){
-        var sec=(point.time-state.origin)/state.scale,frame=window.PerfCharts.nearestFramePoint(c.frameRows,sec);
-        if(!frame || Math.abs(frame.time-sec)>1e-7){groups.push({name:c.title,text:'本事件未采样'});return;}
-        groups.push({name:c.title,text:'FPS '+(finite(frame.fps)?formatFps(frame.fps):'—')+
-          ' · Jank '+(finite(frame.jank)?frame.jank+' 次':'—')+'，其中 BigJank '+(finite(frame.big)?frame.big+' 次':'—')});
+        var frame=window.PerfCharts.nearestFramePoint(c.frameRows,sec);
+        if(!frame){groups.push({name:c.title,text:'—'});return;}
+        groups.push(window.PerfCharts.framePinGroup(groupTitle(c,frame.time),frame));
         return;
       }
       if(!c.drawable.length)return;
-      groups.push({name:c.title,text:c.drawable.map(function(item){var m=state.descriptors[item.key],v=point.values[item.key];
-        return metricName(item.key,m,state.descriptors)+' '+(point.observation_mode==='metric_update'&&!Object.prototype.hasOwnProperty.call(point.values,item.key)?'本事件未采样':displayText(v,m,item.key));}).join(' · ')});});
+      var stamp=c.tooltipTime(sec);
+      var items=c.drawable.map(function(item){
+        var m=state.descriptors[item.key],row=window.PerfCharts.tooltipPoint(c.plotRows(item.key),stamp);
+        var v=row && row[0]===stamp?row[1]:null;
+        return {color:item.color, text:metricName(item.key,m,state.descriptors)+' '+displayChartValue(v,m,item.key)};
+      });
+      groups.push({name:groupTitle(c,stamp),items:items,text:items.map(item=>item.text).join(' · ')});
+    });
     var snapshot=point?{t:fmt((point.time-state.origin)/state.scale)+' '+state.timeLabel,groups:groups}:null;
-    if(state.labelHistory && window.PerfCharts.presentHistoryPin && previous!==state.pinTime){
-      window.PerfCharts.presentHistoryPin(snapshot,state.snapshot,'#platform-report .chart',null);
+    if(state.labelHistory && window.PerfCharts.presentHistoryPin){
+      state.snapshot.hidden=true;
+      if(previous!==state.pinTime)window.PerfCharts.presentHistoryPin(snapshot,()=>setPin(state,null));
     }else{
       state.snapshot.classList.toggle('show',!!point);
       state.snapshot.hidden=!point;
@@ -4860,6 +4936,25 @@
     state.cards.forEach(function(c){
       var drawable=c.items.filter(function(item){var m=descriptors[item.key];return m.unit&&m.unit!=='unknown'&&changed.indexOf(item.key)<0&&observedCounts[item.key];});
       c.drawable=drawable;
+      var rowCache=new Map();
+      c.plotRows=function(key){
+        if(!rowCache.has(key)){
+          var rows=data(points,key,origin,unit),divisor=factor(descriptors[key],key);
+          if(divisor!==1)rows.forEach(row=>{if(finite(row[1]))row[1]/=divisor;});
+          rowCache.set(key,rows);
+        }
+        return rowCache.get(key);
+      };
+      c.tooltipTime=function(sec){
+        if(c.frameKeys)return window.PerfCharts.nearestFramePoint(c.frameRows,sec)?.time ?? sec;
+        var hit=null;
+        for(var item of drawable){
+          var candidate=window.PerfCharts.tooltipPoint(c.plotRows(item.key),sec);
+          if(candidate && (!hit || Math.abs(candidate[0]-sec)<Math.abs(hit[0]-sec) ||
+              (Math.abs(candidate[0]-sec)===Math.abs(hit[0]-sec) && candidate[0]<hit[0])))hit=candidate;
+        }
+        return hit?hit[0]:sec;
+      };
       if(c.frameKeys)c.frameRows=platformFramePoints(points,c.frameKeys,descriptors,changed,origin,state.scale);
       var hasData=c.frameKeys?c.frameRows.length>0:drawable.length>0;
       c.card.hidden=!hasData&&!c.diskNote;
@@ -4911,7 +5006,7 @@
           c.chart.getZr().on('click',function(e){var pos=[e.offsetX,e.offsetY];
             if(!c.chart.containPixel({gridIndex:0},pos))return;
             var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);
-            if(c.frameKeys){var frame=window.PerfCharts.nearestFramePoint(c.frameRows,value);if(!frame)return;value=frame.time;}
+            value=c.tooltipTime(value);
             setPin(state,state.origin+value*state.scale,true);});
           c.chart.getZr().on('dblclick',function(){setPin(state,null);});
           c.chart.on('datazoom',function(e){
@@ -4957,7 +5052,9 @@
           seconds:function(x) {return c.chart.convertFromPixel({xAxisIndex:0},x);},
           lines:function(a,b) {
             var selected=state.points.filter(function(p){var t=(p.time-state.origin)/state.scale;return t>=a && t<=b;});
-            return c.drawable.map(function(item){return rangeStats(item.key,state.descriptors[item.key],state.descriptors,selected);});
+            var lines=c.drawable.map(function(item){return rangeStats(item.key,state.descriptors[item.key],state.descriptors,selected);});
+            if(c.totals)lines.push(window.PerfCharts.networkSelectionLine(state.points,state.origin,state.scale,a,b,platform==='harmonyos'));
+            return lines;
           }
         };
         var frameTimeMs = c.unit === 'ms' && (c.title === '帧时间' ||
@@ -4980,7 +5077,7 @@
             valueFormatter:isFpsUnit(m.unit)?formatFps:diskRate(item.key)?function(v){return formatDiskRate(v)+' '+c.unit;}:systemMemory(m)?memoryText:integerAxis?v=>fmt(v)+' '+c.unit:undefined,
             showSymbol:observedCounts[item.key]===1,symbolSize:6,
             color:item.color,
-            data:data(points,item.key,origin,unit).map(function(row){return [row[0],finite(row[1])?row[1]/factor(m,item.key):null];})
+            data:c.plotRows(item.key)
           };
             if(displayUnit(m,item.key)==='KB/s'){
               if(item.key==='network.process_rx_bytes'||item.key==='net_down_delta')line.rateDirection='下行';
@@ -5042,6 +5139,7 @@
       signatures[k]=sig;descriptors[k]=m;values[k]=m.value;
       if(m.aggregation&&typeof m.aggregation.weight==='number'&&isFinite(m.aggregation.weight)&&m.aggregation.weight>0)weights[k]=m.aggregation.weight;
     });var point={time:s.source_timestamp.value,values:values,observation_mode:mode,observation_source:s.observation_source};
+      if(s.network_windows)point.network_windows=s.network_windows;
       if(Array.isArray(s.frame_intervals_ns))point.frame_intervals_ns=s.frame_intervals_ns;
       else if(s.payload&&Array.isArray(s.payload.frame_intervals_ns))point.frame_intervals_ns=s.payload.frame_intervals_ns;
       else if(meta && meta.platform==='harmonyos' && meta.execution==='device_capture') {

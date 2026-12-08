@@ -302,13 +302,16 @@ def _with_game_frame_jank(sample):
     return {**sample, 'metrics': {**metrics, **derived}} if derived else sample
 
 
-def chart_sample(sample, platform=None):
+def chart_sample(sample, platform=None, traffic=None):
     """Fields used by the live-style charts, scope checks and historical quality table."""
     if platform == 'harmonyos':
         sample = _with_game_frame_jank(sample)
     projected = {k: sample[k] for k in ('sample_id', 'source_timestamp', 'observation_mode',
                  'observation_source', 'frame_intervals_ns', 'frame_interval_observation') if k in sample}
     projected['source_timestamp'] = chart_timestamp(sample)
+    windows = traffic.add(sample) if traffic is not None else None
+    if windows:
+        projected['network_windows'] = windows
     if 'frame_intervals_ns' not in projected and 'frame_intervals_ns' in (sample.get('payload') or {}):
         projected['frame_intervals_ns'] = sample['payload']['frame_intervals_ns']
     target = sample.get('target') or {}
@@ -391,6 +394,10 @@ def _chart_rows(rows, compact):
     packer = ChartMetricPacker() if compact else None
     traffic = NetworkTraffic()
     meta = {**meta, 'network_totals': traffic.totals}
+    from device_specs import history_ram
+    confirmed_ram = history_ram(meta)
+    if confirmed_ram:
+        meta['device_info'] = {**meta['device_info'], **confirmed_ram}
     if packer:
         meta = {**meta, "chart_metric_templates": packer.templates}
     yield meta
@@ -399,14 +406,12 @@ def _chart_rows(rows, compact):
         payload = row.get('payload') or {}
         samples = event_samples(row)
         if samples:
-            for sample in samples:
-                traffic.add(sample)
             if meta.get('platform') == 'harmonyos' and not (meta.get('device_info') or {}).get('cpu_count'):
                 from platform_live import harmony_cpu_device
                 device = harmony_cpu_device(meta.get('device_info'), samples)
                 if device is not None:
                     meta['device_info'] = device
-            projected = (chart_sample(s, meta.get('platform')) for s in samples)
+            projected = (chart_sample(s, meta.get('platform'), traffic) for s in samples)
             body = {'samples': [packer.pack(s) for s in projected] if packer else list(projected)}
             if kind == 'diagnostic':
                 body['kind'] = payload['kind']
@@ -432,8 +437,7 @@ def render_platform_html(rows, assets_dir=None):
     traffic = NetworkTraffic()
     packed = []
     for sample in model['samples']:
-        traffic.add(sample)
-        packed.append(packer.pack(chart_sample(sample, model['meta'].get('platform'))))
+        packed.append(packer.pack(chart_sample(sample, model['meta'].get('platform'), traffic)))
     model['meta'] = {**model['meta'], 'network_totals': traffic.totals}
     model['samples'] = packed
     return _platform_html(model, packer.templates, assets_dir)

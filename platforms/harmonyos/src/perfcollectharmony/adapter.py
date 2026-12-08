@@ -122,7 +122,7 @@ class HarmonyAdapter:
                     evidence.update({'metadata.' + name: asdict(result) for name, result in responses.items()})
                     metadata['cache'] = {'status': 'fresh', 'scope': connection_scope, 'readiness_is_cached': False}
                     if (metadata_cache and all(name in responses for name in ('model', 'os'))
-                            and all(result.ok for result in responses.values())
+                            and all(result.ok for name, result in responses.items() if name != 'ram_nominal_gb')
                             and all(metadata[name]['value'] is not None for name in ('model', 'os'))):
                         metadata_cache.put(connection_scope, native_target, metadata)
                 except (OSError, HdcError) as exc:

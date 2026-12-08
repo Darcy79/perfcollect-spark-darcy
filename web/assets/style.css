@@ -1242,6 +1242,171 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
   .history-ui .report-main { overflow:auto; min-height:0; }
 }
 
+/* History drawers share the layout transition duration. The left one is an
+   overlay, while the inspector and the report reserve the same width. */
+body.history-ui:has(#history-drawer-toggle) {
+  --history-side-gap: clamp(9px, 1.3vw, 16px);
+  --history-side-duration: 240ms;
+  --history-side-easing: cubic-bezier(.2, .75, .25, 1);
+  --history-inspector-easing: cubic-bezier(.2, .76, .27, 1.035);
+  --history-inspector-width: 294px;
+  height: 100dvh; min-height: 0; overflow: hidden;
+}
+.history-ui header:has(> #history-drawer-toggle) {
+  flex: none; justify-content: flex-start; gap: 7px 12px;
+}
+.history-ui header:has(> #history-drawer-toggle) #status-bar { margin-inline-start: auto; }
+.history-ui .report-layout:has(> #history-inspector) {
+  position: relative; min-height: 0; overflow: clip; gap: 0;
+}
+.history-ui .report-layout:has(> #history-inspector) > .report-main {
+  min-height: 0; overflow: auto; margin-right: 0;
+}
+
+/* The glass is confined to the pseudo-element so viewport-positioned
+   calendar menus keep the same containing block when the drawer opens. */
+.history-ui:has(#history-drawer-toggle) #run-list.run-list {
+  --history-drawer-width: min(290px, calc(100% - 2 * var(--history-side-gap)));
+  position: absolute; z-index: 40; align-self: auto;
+  inset-block: var(--history-side-gap);
+  left: calc(-1 * var(--history-drawer-width) - var(--history-side-gap) - 20px);
+  width: var(--history-drawer-width);
+  max-height: none; padding: 13px 14px;
+  background: none; box-shadow: none; overflow: visible;
+  color: #e4edf4; visibility: hidden; pointer-events: none;
+  transition: left var(--history-side-duration) var(--history-side-easing),
+              visibility 0s linear var(--history-side-duration);
+}
+.history-ui:has(#history-drawer-toggle) #run-list.run-list::before {
+  content: ""; position: absolute; z-index: -1; inset: 0; pointer-events: none;
+  border: 1px solid #587487ad; border-radius: 13px;
+  background: rgba(20, 33, 44, .80); backdrop-filter: blur(18px) saturate(1.15);
+  box-shadow: 0 9px 28px #050a1085, 0 2px 7px #050a1059;
+}
+.history-ui.history-drawer-open:has(#history-drawer-toggle) #run-list.run-list {
+  left: var(--history-side-gap); visibility: visible; pointer-events: auto; transition-delay: 0s;
+}
+.history-ui:has(#history-drawer-toggle) #run-list:has(.perf-select.is-open, .filter-range.editing) { z-index: 151; }
+.history-ui:has(#history-drawer-toggle) #run-list :is(.history-list-heading, .filter-bar) { width: 100%; }
+.history-ui:has(#history-drawer-toggle) #run-list .history-list-heading { align-items: center; gap: 8px; }
+.history-ui:has(#history-drawer-toggle) #run-list #filter-result-count { margin-inline-start: auto; }
+.history-ui:has(#history-drawer-toggle) #run-list #runs { overscroll-behavior: contain; }
+
+.history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close) {
+  position: relative; display: grid; place-items: center; flex: none;
+  width: 32px; height: 32px; margin: 0; padding: 0;
+  border: 0; border-radius: 50%; background: transparent; color: #afc6d6;
+  font: inherit; cursor: pointer;
+}
+.history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close)::before {
+  content: ""; position: absolute; inset: 1px; z-index: -1;
+  border-radius: 50%; background: #405f73; opacity: 0;
+  transition: opacity 160ms ease;
+}
+.history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close) { isolation: isolate; }
+.history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close):is(:hover,:focus-visible)::before {
+  opacity: .66;
+}
+.history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close):focus-visible {
+  outline: 2px solid #91dfff; outline-offset: 1px;
+}
+.history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close) svg {
+  width: 18px; height: 18px; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.history-ui #history-drawer-toggle .drawer-chevron {
+  opacity: 0; transform-box: fill-box; transform-origin: center;
+  transition: opacity 150ms ease, transform 220ms var(--history-side-easing);
+}
+.history-ui #history-drawer-toggle:is(:hover,:focus-visible) .drawer-chevron { opacity: 1; }
+.history-ui.history-drawer-open #history-drawer-toggle .drawer-chevron { transform: scaleX(-1); }
+.history-ui.history-drawer-pinned #history-drawer-pin { color: #f5d08b; }
+.history-ui.history-drawer-pinned #history-drawer-pin::before { opacity: .45; }
+
+.history-ui #history-inspector {
+  position: absolute; z-index: 30; inset-block: var(--history-side-gap);
+  right: var(--history-side-gap); width: var(--history-inspector-width);
+  padding: 12px 14px; overflow: auto; overscroll-behavior: contain;
+  border: 1px solid #3b5261; border-radius: 9px;
+  background: #16232d; color: #e4edf4; box-shadow: -8px 0 24px #0b131a55;
+  transform: translateX(calc(100% + var(--history-side-gap)));
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: transform var(--history-side-duration) var(--history-side-easing),
+              opacity var(--history-side-duration) var(--history-side-easing),
+              visibility 0s linear var(--history-side-duration);
+}
+.history-ui.history-inspecting #history-inspector {
+  transform: none; opacity: 1; visibility: visible; pointer-events: auto; transition-delay: 0s;
+}
+.history-ui #history-inspector .inspector-head {
+  display: contents;
+}
+.history-ui #history-inspector #inspector-close {
+  position: absolute; top: 14px; right: 10px; width: 28px; height: 28px;
+}
+.history-ui #history-inspector :is(h2,h3) { font-size: 14px; color: #e4edf4; }
+.history-ui #history-inspector .pin-snapshot-label {
+  margin: 3px 0 10px; padding-right: 34px;
+  color: #91def5; font-size: 20px; line-height: 1.35; font-variant-numeric: tabular-nums;
+}
+.history-ui #history-inspector .pin-snapshot-label::after {
+  content: ""; display: inline-block; margin-inline-start: 8px;
+  width: 14px; height: 2px; vertical-align: .28em; border-radius: 1px;
+  background: currentColor; opacity: 0; transform: scaleX(.3);
+  transform-origin: left center; pointer-events: none;
+}
+.history-ui #history-inspector .pin-snapshot-row {
+  display: grid; gap: 2px; padding: 7px 0; border-bottom: 1px solid #2c404f;
+  overflow-wrap: anywhere;
+}
+.history-ui #history-inspector .pin-snapshot-name { color: #a3b8c8; }
+.history-ui #history-inspector .pin-snapshot-text {
+  color: #e4edf4; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.history-ui #history-inspector .pin-snapshot-text > span { display: block; }
+@media (min-width: 901px) {
+  .history-ui .report-layout:has(> #history-inspector) > .report-main {
+    transition: margin-right var(--history-side-duration) var(--history-inspector-easing);
+  }
+  .history-ui #history-inspector {
+    transition-timing-function: var(--history-inspector-easing), var(--history-side-easing), linear;
+  }
+  .history-ui.history-inspecting .report-layout:has(> #history-inspector) > .report-main {
+    margin-right: calc(var(--history-inspector-width) + var(--history-side-gap));
+  }
+  /* Keep ZRender's layer stack in its rendered coordinate space so the
+     inspector transition can transform the whole stack from its left edge. */
+  .history-ui .report-main .chart > div:has(> canvas[data-zr-dom-id]) {
+    transform-origin: left center;
+  }
+}
+@media (max-width: 900px) {
+  .history-ui #history-inspector {
+    inset: auto var(--history-side-gap) var(--history-side-gap);
+    width: auto; max-height: 43%; padding: 8px 12px;
+    transform: translateY(calc(100% + var(--history-side-gap)));
+  }
+  .history-ui #history-inspector .inspector-content {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+    gap: 0 12px;
+  }
+  .history-ui #history-inspector .pin-snapshot-label {
+    grid-column: 1/-1; margin: 0 0 3px; font-size: 15px;
+  }
+  .history-ui #history-inspector #inspector-close {
+    top: 5px; right: 8px; width: 26px; height: 26px;
+  }
+  .history-ui #history-inspector .pin-snapshot-row { padding: 3px 0; }
+  .history-ui #history-inspector .pin-snapshot-text { font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .history-ui #history-inspector .pin-snapshot-label::after { visibility: hidden; }
+  .history-ui:has(#history-drawer-toggle) #run-list.run-list,
+  .history-ui :is(#history-inspector, #history-drawer-toggle .drawer-chevron),
+  .history-ui .report-layout:has(> #history-inspector) > .report-main,
+  .history-ui :is(#history-drawer-toggle, #history-drawer-pin, #inspector-close)::before { transition: none; }
+}
+
 #tb-app-status:empty { display: none; }
 
 /* Shared desktop update action under the brand. */

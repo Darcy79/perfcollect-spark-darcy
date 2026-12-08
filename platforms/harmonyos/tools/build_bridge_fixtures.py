@@ -24,17 +24,25 @@ SCENARIOS = {'online': None, 'unauthorized': 'device_unauthorized',
     'target_disappeared': 'target_disappeared', 'budget': 'output_budget_exceeded', 'timeout': 'timeout'}
 PREPARATION_BUDGETS = {
     'preflight': {'param get const.product.model': 10, 'param get const.ohos.fullname': 10,
-                  'cat /proc/meminfo': 2, 'cat /sys/devices/system/cpu/present': 2},
+                  'cat /proc/meminfo': 2, 'cat /sys/devices/system/cpu/present': 2, 'ram_nominal_gb': 2},
     'apps': {'ps -ef': 20, 'aa dump -l': 20},
 }
+
+
+def preparation_command_key(command):
+    if command.startswith('{ hidumper -c base ') and 'ohos.boot.vendor.ddrsize' in command:
+        return 'ram_nominal_gb'
+    return command
 
 
 def stable_preparation_order(rows, phase, command):
     """Synthetic preparation steps have a stable order independent of thread scheduling."""
     order = tuple(PREPARATION_BUDGETS[phase])
-    matching = (row for row in rows if command(row) in order)
-    ordered = iter(sorted(matching, key=lambda row: order.index(command(row))))
-    return [next(ordered) if command(row) in order else row for row in rows]
+    def key(row):
+        return preparation_command_key(command(row))
+    matching = (row for row in rows if key(row) in order)
+    ordered = iter(sorted(matching, key=lambda row: order.index(key(row))))
+    return [next(ordered) if key(row) in order else row for row in rows]
 
 
 def fake_runner(scenario, commands=None):

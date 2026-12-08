@@ -68,7 +68,7 @@ class BridgeObservabilityTests(unittest.TestCase):
             adapter.discover(); adapter.preflight('PHONE', include_metadata=True); adapter.apps('PHONE')
             adapter.collect(request(), lambda event: None)
         self.assertTrue(calls)
-        self.assertEqual({65536, 2097152}, {budget for _, budget in calls})
+        self.assertEqual({128, 65536, 2097152}, {budget for _, budget in calls})
         self.assertTrue(any(argv[-1].startswith('SP_daemon -N') for argv, _ in calls))
         self.assertTrue(any(argv[-1] == 'ps -ef' for argv, _ in calls))
 

@@ -12,6 +12,7 @@ from perfcollectharmony.hdc import CommandResult, HdcClient
 
 
 CPU_QUERY = f'cat {CPU_PRESENT_PATH}'
+NOMINAL_KEY = 'ohos.boot.vendor.ddrsize'
 
 
 def hardware(mem='MemTotal: 12000000 kB', cpu='synthetic-chip',
@@ -38,7 +39,7 @@ def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transp
         elif isinstance(response, CommandResult):
             return response
         else:
-            value = (response or hardware()).get(command, '')
+            value = (response or hardware()).get(NOMINAL_KEY if 'hidumper -c base' in command else command, '')
         if isinstance(value, Exception):
             raise value
         if isinstance(value, CommandResult):
@@ -48,6 +49,41 @@ def adapter_for(response=None, exception=None, stop=None, *, netsys=None, transp
 
 
 class HardwareMetadataTests(unittest.TestCase):
+    def test_nominal_ram_requires_single_exact_value_and_memtotal_agreement(self):
+        cases = (
+            ('12', 'MemTotal: 12000000 kB', 12, None),
+            ('12', f'MemTotal: {12 * 1024**2} kB', 12, None),
+            ('12', f'MemTotal: {12 * 1024**2 + 1} kB', None, 'nominal_ram_inconsistent_with_memtotal'),
+            ('12', f'MemTotal: {8 * 1024**2} kB', None, 'nominal_ram_inconsistent_with_memtotal'),
+            ('12', f'MemTotal: {8 * 1024**2 + 1} kB', 12, None),
+            ('64', '', 64, None),
+            ('1', '', 1, None),
+            ('65', '', None, 'field_missing_invalid_or_ambiguous'),
+            ('12GB', '', None, 'field_missing_invalid_or_ambiguous'),
+            ('12\n' + NOMINAL_KEY + '=12', '', None, 'field_missing_invalid_or_ambiguous'),
+        )
+        for raw, memory, expected, reason in cases:
+            with self.subTest(raw=raw, memory=memory):
+                adapter, _ = adapter_for({**hardware(memory), NOMINAL_KEY: f'{NOMINAL_KEY}={raw}\n'})
+                field = adapter.preflight('PHONE', include_metadata=True)['target']['metadata']['ram_nominal_gb']
+                self.assertEqual((expected, reason, f'hidumper -c base:{NOMINAL_KEY}'),
+                                 (field['value'], field['reason'], field['source']))
+
+    def test_nominal_ram_timeout_is_cached_as_optional_missing(self):
+        timeout = CommandResult(('fake',), -1, '', '', timed_out=True)
+        for response, expected, reason in (
+                (timeout, None, 'timeout'), (f'{NOMINAL_KEY}=12\n', 12, None)):
+            adapter, calls = adapter_for({**hardware(), NOMINAL_KEY: response})
+            options = dict(include_metadata=True, metadata_cache=DeviceInfoCache(), connection_scope='one')
+            first, second = (adapter.preflight('PHONE', **options)['target']['metadata'] for _ in range(2))
+            self.assertEqual((expected, reason, 12288000000),
+                             (first['ram_nominal_gb']['value'], first['ram_nominal_gb']['reason'],
+                              first['ram_total_bytes']['value']))
+            self.assertEqual(first['ram_nominal_gb'], second['ram_nominal_gb'])
+            self.assertEqual('hit', second['cache']['status'])
+            query, = [item for item in calls if 'hidumper -c base' in item[0][-1]]
+            self.assertEqual(2, query[1])
+
     def test_present_cpu_list_is_strict_and_counts_sparse_ids(self):
         for text, expected in (('0', 1), ('0-7\n', 8), ('0-2,4,7-8\r\n', 6), ('5,9', 2), ('0-8191', 8192)):
             with self.subTest(text=text):
@@ -110,8 +146,9 @@ class HardwareMetadataTests(unittest.TestCase):
                     paired.wait(timeout=2)
                 if command == system:
                     return CommandResult(argv, -1, 'partial-system', '', timed_out=True, output_complete=False)
-                text = {model: 'synthetic-model', memory: 'MemTotal: 50 kB', CPU_QUERY: '0-3',
-                        deviceinfo: 'deviceTypeName: Synthetic SoC\nactiveMode: 10x20'}[command]
+                text = {model: 'synthetic-model', memory: 'MemTotal: 50 kB', CPU_QUERY: '0-3', NOMINAL_KEY: '',
+                        deviceinfo: 'deviceTypeName: Synthetic SoC\nactiveMode: 10x20'}[
+                            NOMINAL_KEY if 'hidumper -c base' in command else command]
                 return CommandResult(argv, 0, text, '')
             finally:
                 with lock:
@@ -119,10 +156,12 @@ class HardwareMetadataTests(unittest.TestCase):
 
         results = HdcClient('unused', runner=runner).device_metadata('DEVICE')
         self.assertEqual(2, peak)
-        self.assertCountEqual([model, system, memory, CPU_QUERY], [command for command, _ in calls[:4]])
         self.assertEqual((deviceinfo, 3), calls[-1])
-        maximum = {model: 10, system: 10, memory: 2, CPU_QUERY: 2}
-        self.assertTrue(all(0 < timeout <= maximum[command] for command, timeout in calls[:4]))
+        basic = [(NOMINAL_KEY if 'hidumper -c base' in command else command, timeout)
+                 for command, timeout in calls[:-1]]
+        maximum = {model: 10, system: 10, memory: 2, CPU_QUERY: 2, NOMINAL_KEY: 2}
+        self.assertCountEqual(maximum.keys(), [command for command, _ in basic])
+        self.assertTrue(all(0 < timeout <= maximum[command] for command, timeout in basic))
         self.assertEqual('synthetic-model', results['model'].stdout)
         self.assertEqual('MemTotal: 50 kB', results['ram_total_bytes'].stdout)
         self.assertTrue(results['os'].timed_out)
@@ -143,7 +182,7 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertEqual('usb', info['transport']['value'])
         self.assertEqual('const.product.soc_model', info['cpu_hardware']['source'])
         self.assertEqual(hardware()['SP_daemon -screen'], result['evidence']['metadata.screen_resolution']['stdout'])
-        self.assertEqual(9, len(calls))
+        self.assertEqual(10, len(calls))
         for query, budget in (('cat /proc/meminfo', 2), ('param get const.product.soc_model', 2),
                               ('SP_daemon -deviceinfo', 3), ('SP_daemon -screen', 3)):
             self.assertEqual([budget], [timeout for argv, timeout in calls if argv[-1] == query])
@@ -191,7 +230,7 @@ class HardwareMetadataTests(unittest.TestCase):
                 result = adapter.preflight('PHONE', include_metadata=True)
                 self.assertEqual('ready', result['status'])
                 self.assertNotIn('network_state', result['target']['metadata'])
-                self.assertEqual(9, len(calls))
+                self.assertEqual(10, len(calls))
 
     def test_non_usb_and_lightweight_preflight_skip_route_query(self):
         for transport, include_metadata in (('TCP', True), ('UART', True), ('Wi-Fi', True), ('USB', False)):
@@ -248,7 +287,7 @@ class HardwareMetadataTests(unittest.TestCase):
                 self.assertEqual('ready', result['status'])
                 for name in HARDWARE_FIELDS:
                     self.assertIsNone(result['target']['metadata'][name]['value'])
-                self.assertEqual(9, len(calls))
+                self.assertEqual(10, len(calls))
         adapter, _ = adapter_for(exception=OSError('synthetic startup failure'))
         self.assertEqual('ready', adapter.preflight('PHONE', include_metadata=True)['status'])
 
@@ -265,7 +304,7 @@ class HardwareMetadataTests(unittest.TestCase):
         self.assertEqual('1040×1800', metadata['screen_resolution']['value'])
         self.assertEqual('permission_denied', metadata['ram_total_bytes']['reason'])
         self.assertNotIn('PRIVATE-', repr(result))
-        self.assertEqual(7, len(calls))
+        self.assertEqual(8, len(calls))
         self.assertNotIn('metadata.hardware', result['evidence'])
 
     def test_cancel_during_model_query_skips_hardware(self):
@@ -285,7 +324,7 @@ class HardwareMetadataTests(unittest.TestCase):
         opts = dict(include_metadata=True, metadata_cache=DeviceInfoCache(), connection_scope='one')
         first = adapter.preflight('PHONE', **opts)
         second = adapter.preflight('PHONE', **opts)
-        self.assertEqual(11, len(calls))
+        self.assertEqual(12, len(calls))
         self.assertEqual(2, sum(argv[-1] == 'hidumper -s NetsysNative' for argv, _ in calls))
         self.assertEqual('hit', second['target']['metadata']['cache']['status'])
         for name in HARDWARE_FIELDS:

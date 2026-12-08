@@ -24,6 +24,19 @@ def _result(entry):
     if not isinstance(entry.get('source'),str) or not entry['source'].startswith('https://'):return {}
     return {'ram_nominal_gb':capacity,'ram_nominal_source':entry['source']}
 
+
+def history_ram(meta):
+    device = meta.get('device_info') or {}
+    if meta.get('platform') != 'harmonyos' or device.get('ram_nominal_gb'):
+        return {}
+    entry = _read().get('report:' + str(meta.get('session_id')))
+    if not isinstance(entry, dict) or not device.get('model') or entry.get('model') != device['model']:
+        return {}
+    capacity = entry.get('ram_gb')
+    if type(capacity) is not int or not 1 <= capacity <= 64 or not entry.get('source'):
+        return {}
+    return {'ram_nominal_gb': capacity, 'ram_nominal_source': entry['source']}
+
 def parse_i4_ram(page):
     text=html.unescape(re.sub(r'<[^>]+>',' ',page))
     section=re.search(r'运行内存\s*(.*?)机身容量',text,re.S)

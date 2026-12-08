@@ -44,6 +44,7 @@ class NetworkTraffic:
             if isinstance(instance, dict):
                 instance = instance.get('value')
             identity += (target.get('app_id'), target.get('process_id'), instance)
+        windows = {}
         for index, (key, direction) in enumerate(zip(keys, ('up', 'down'))):
             if key not in metrics and sample.get('observation_mode') == 'metric_update':
                 continue
@@ -77,7 +78,9 @@ class NetworkTraffic:
                     delta = value - last[2]
                 if delta is not None:
                     self.totals[direction] = (self.totals[direction] or 0) + delta
+                    windows[direction] = [last[1], delta]
             self.previous[key] = (signature, time, value)
+        return windows
 
 
 def _finite(value):

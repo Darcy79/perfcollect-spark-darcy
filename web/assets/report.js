@@ -242,6 +242,8 @@
   }
 
   function clearDisplayedReport(showHint) {
+    if (unlock) unlock();
+    if (deferredPlots) deferredPlots.disconnect();
     window.PerfCharts.forgetAxisScales(charts);
     selected = null;
     ++loadingSeq;
@@ -325,7 +327,7 @@
       };
       el.appendChild(trash);
     }
-    el.onclick = function () { selectRun(run.name); };
+    el.onclick = function () { if (!pinned) openDrawer(false); selectRun(run.name); };
     return el;
   }
 
@@ -652,6 +654,8 @@
   }
 
   function selectRun(name, filterMatches, animateFilter) {
+    if (unlock) unlock();
+    if (deferredPlots) deferredPlots.disconnect();
     if (selected !== name) window.PerfCharts.forgetAxisScales(charts);
     selected = name;
     // v36 修复：loadRuns 有签名检测（无变化直接 return），点击记录后列表高亮不会
@@ -1403,85 +1407,174 @@
 
   window.PerfCharts.initSortable('#report-body');
 
-  // 列表从初始位置开始吸顶，避免锁定的阅读位置补偿使左列先跳到另一个 top。
-  (function () {
-    var list = document.getElementById('run-list');
-    var header = document.querySelector('header');
-    var layout = document.querySelector('.report-layout');
-    if (!list || !header || !layout) return;
-    function updateListTop() {
-      list.style.setProperty('--run-list-top', (header.offsetHeight + parseFloat(getComputedStyle(layout).paddingTop || 0)) + 'px');
-    }
-    updateListTop();
-    if (typeof ResizeObserver !== 'undefined') {
-      var observer = new ResizeObserver(updateListTop);
-      observer.observe(header);
-    }
-    window.addEventListener('resize', updateListTop);
-  })();
-
-  // v52（需求 B）：注册锁定/解锁快照钩子——由 app.js 在锁定/解锁同一处驱动，
-  // 保证顶部快照条与蓝线锁定状态严格同步；解锁/切报告传 null 即隐藏。
-  // 快照高度与吸顶偏移同步更新，并保持正在阅读的图表在视口中的位置。
-  // 只对快照内容揭示/收起，不再逐帧改变整份报告的布局高度。
-  (function () {
-    var body = document.getElementById('report-body');
-    var entering = null, leaving = null;
-    function clearAnimation() {
-      if (entering) { entering.cancel(); entering = null; }
-      if (leaving) { leaving.animation.cancel(); leaving.element.remove(); leaving = null; }
-    }
-    function animateSnapshot(bar, showing) {
-      if (typeof bar.animate !== 'function' || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-      var frames = [{opacity:0, clipPath:'inset(0 0 100% 0)'}, {opacity:1, clipPath:'inset(0 0 0% 0)'}];
-      if (showing) {
-        entering = bar.animate(frames, {duration:240, easing:'cubic-bezier(.2,.7,.2,1)'});
-      } else {
-        // 离场副本不占布局；原快照立即收起，快速重锁不会留下延迟状态回写。
-        var rect = bar.getBoundingClientRect();
-        var ghost = bar.cloneNode(true);
-        ghost.removeAttribute('id'); ghost.setAttribute('aria-hidden','true');
-        ghost.style.cssText = 'position:fixed;pointer-events:none;margin:0;animation:none;z-index:16;top:' + rect.top + 'px;left:' + rect.left + 'px;width:' + rect.width + 'px;';
-        document.body.appendChild(ghost);
-        var animation = ghost.animate(frames.slice().reverse(), {duration:200, easing:'ease-in'});
-        leaving = {element:ghost, animation:animation};
-        animation.onfinish = function () { ghost.remove(); if (leaving && leaving.element === ghost) leaving = null; };
+  var drawer = document.getElementById('run-list');
+  var drawerToggle = document.getElementById('history-drawer-toggle');
+  var drawerPin = document.getElementById('history-drawer-pin');
+  var inspector = document.getElementById('history-inspector');
+  var inspection = inspector.querySelector('.inspector-content');
+  var unlock = null;
+  var pinned = false;
+  try { pinned = localStorage.getItem('perfcollect_history_drawer_pinned') === '1'; } catch (_) {}
+  function openDrawer(open) {
+    document.body.classList.toggle('history-drawer-open', open);
+    drawer.inert = !open;
+    drawerToggle.setAttribute('aria-expanded', String(open));
+    drawerToggle.title = open ? '关闭边栏' : '打开边栏';
+    drawerToggle.setAttribute('aria-label', drawerToggle.title);
+    if (!open && drawer.contains(document.activeElement)) drawerToggle.focus({preventScroll:true});
+  }
+  function pinDrawer(value) {
+    pinned = value;
+    document.body.classList.toggle('history-drawer-pinned', value);
+    drawerPin.setAttribute('aria-pressed', String(value));
+    drawerPin.title = value ? '取消固定' : '固定边栏';
+    drawerPin.setAttribute('aria-label', drawerPin.title);
+  }
+  pinDrawer(pinned);
+  openDrawer(pinned || !location.hash.startsWith('#name='));
+  drawerToggle.onclick = () => openDrawer(drawer.inert);
+  drawerPin.onclick = function () {
+    pinDrawer(!pinned);
+    try { localStorage.setItem('perfcollect_history_drawer_pinned', pinned ? '1' : '0'); } catch (_) {}
+  };
+  document.addEventListener('pointerdown', function(e) {
+    if (!pinned && !drawer.inert && !drawer.contains(e.target) && !drawerToggle.contains(e.target)
+        && !e.target.closest('dialog,[role="dialog"],.perf-select-menu')) openDrawer(false);
+  });
+  function showInspection(snapshot, release) {
+    var wasOpen = !inspector.inert;
+    unlock = snapshot ? release : null;
+    inspector.inert = !snapshot;
+    document.body.classList.toggle('history-inspecting', !!snapshot);
+    if (!snapshot) return;
+    var title = inspection.firstElementChild;
+    if (!title) { title=document.createElement('div'); title.className='pin-snapshot-label'; inspection.append(title); }
+    var timeLabel = 'T = '+snapshot.t;
+    if (title.textContent !== timeLabel) {
+      title.textContent = timeLabel;
+      if (wasOpen && title.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        if (title.markerAnimation) title.markerAnimation.cancel();
+        title.markerAnimation = title.animate([
+          {opacity:.85, transform:'scaleX(1)'},
+          {opacity:0, transform:'scaleX(.15)'}
+        ], {duration:180, easing:'ease-out', pseudoElement:'::after'});
       }
     }
-
-    function presentHistoryPin(snapshot, bar, chartSelector, offsetOwner) {
-      if (!bar) return;   // index.html 无该容器，天然无行为
-      clearAnimation();
-      var anchor = Array.prototype.find.call(document.querySelectorAll(chartSelector), function (chart) {
-        var rect = chart.getBoundingClientRect();
-        return rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight;
+    snapshot.groups.forEach(function(group,i) {
+      var row = inspection.children[i+1];
+      if (!row) {
+        row=document.createElement('div'); row.className='pin-snapshot-row';
+        var label=document.createElement('span'), values=document.createElement('span');
+        label.className='pin-snapshot-name'; values.className='pin-snapshot-text';
+        row.append(label,values); inspection.append(row);
+      }
+      row.firstChild.textContent=group.name;
+      var box=row.lastChild, parts=group.items || [{text:group.text}];
+      parts.forEach(function(item,index){
+        var value=box.children[index];
+        if(!value){value=document.createElement('span');box.append(value);}
+        value.style.color=item.color || '';
+        if(value.textContent===item.text)return;
+        value.textContent=item.text;
       });
-      var before = anchor ? anchor.getBoundingClientRect().top : 0;
-
-      if (!snapshot) {
-        if (bar.classList.contains('show')) animateSnapshot(bar, false);
-        bar.classList.remove('show');
-        bar.hidden=true;
-        bar.textContent = '';
-      } else {
-        bar.hidden=false;
-        bar.innerHTML=window.PerfCharts.pinSnapshotHtml(snapshot);
-        bar.classList.add('show');
-        animateSnapshot(bar, true);
-      }
-      if (offsetOwner) offsetOwner.style.setProperty('--snap-h', snapshot ? (bar.offsetHeight + 10) + 'px' : '0px');
-      if (anchor) {
-        var delta = anchor.getBoundingClientRect().top - before;
-        var scroller = window.matchMedia && window.matchMedia('(min-width:901px)').matches
-          ? document.querySelector('.report-main') : window;
-        if (delta) scroller.scrollBy({top:delta, left:0, behavior:'instant'});
-      }
-    }
-    window.PerfCharts.presentHistoryPin=presentHistoryPin;
-    window.PerfCharts.setPinHook(function(snapshot){
-      presentHistoryPin(snapshot,document.getElementById('pin-snapshot'),'#report-body .chart',body);
+      while(box.children.length>parts.length)box.lastChild.remove();
     });
-  })();
+    while(inspection.children.length>snapshot.groups.length+1)inspection.lastChild.remove();
+  }
+  window.PerfCharts.presentHistoryPin=showInspection;
+  window.PerfCharts.setPinHook(s=>showInspection(s,window.PerfCharts.clearPin));
+  document.getElementById('inspector-close').onclick=()=>{if(unlock)unlock();};
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='Escape'||e.defaultPrevented||document.querySelector('dialog[open]')||e.target.closest('input,select,[role="dialog"]'))return;
+    if(unlock)unlock();else if(!drawer.inert)openDrawer(false);
+  });
+
+  // During the transition, map the existing grid into the current plot width.
+  // Fixed grid margins keep the final axis positions aligned with the resized chart.
+  var reportMain = document.querySelector('.report-main');
+  var lastMainWidth = reportMain.clientWidth;
+  var settleTimer;
+  var movingPlots = new Map();
+  function clearPlotTransform(el) {
+    var motion = movingPlots.get(el);
+    if (!motion) return;
+    motion.layer.style.removeProperty('transform');
+    if (motion.line) motion.line.style.removeProperty('translate');
+    delete el.__historyGridMotion;
+    movingPlots.delete(el);
+  }
+  function fitVisiblePlots() {
+    var view = reportMain.getBoundingClientRect();
+    reportMain.querySelectorAll('.chart').forEach(function(el) {
+      var chart = echarts.getInstanceByDom(el);
+      if (!chart || !el.clientWidth) return;
+      var bounds = el.getBoundingClientRect();
+      if (bounds.bottom < view.top || bounds.top > view.bottom) return;
+      var motion = movingPlots.get(el);
+      if (!motion) {
+        var grid = chart.getModel()?.getComponent('grid')?.coordinateSystem?.getRect();
+        var layer = chart.getZr().painter.getViewportRoot();
+        if (!grid || !grid.width || !layer) return;
+        motion = {layer:layer, left:grid.x, gridWidth:grid.width, width:chart.getWidth()};
+        movingPlots.set(el, motion);
+      }
+      var scale = 1 + (el.clientWidth - motion.width) / motion.gridWidth;
+      if (scale <= 0) return;
+      var shift = motion.left * (1 - scale);
+      motion.layer.style.transform = 'matrix(' + scale + ',0,0,1,' + shift + ',0)';
+      motion.scale = scale;
+      el.__historyGridMotion = motion;
+      motion.line = el.querySelector('.pin-line');
+      if (motion.line) {
+        var lineX = parseFloat(motion.line.style.left);
+        if (Number.isFinite(lineX)) motion.line.style.translate = ((lineX - motion.left) * (scale - 1)) + 'px';
+      }
+    });
+  }
+  function resizePlot(el) {
+    clearPlotTransform(el);
+    var chart = echarts.getInstanceByDom(el);
+    if (chart && el.clientWidth && chart.getWidth() !== el.clientWidth) {
+      chart.resize({animation:{duration:0}});
+    }
+  }
+  var deferredPlots = new IntersectionObserver(function(entries) {
+    entries.forEach(function(entry) {
+      if (!entry.isIntersecting) return;
+      deferredPlots.unobserve(entry.target);
+      resizePlot(entry.target);
+    });
+    window.PerfCharts.refreshPinPosition();
+  }, {root:reportMain, rootMargin:'100px'});
+  function settlePlotWidths() {
+    clearTimeout(settleTimer);
+    lastMainWidth = reportMain.clientWidth;
+    movingPlots.forEach((_, el) => clearPlotTransform(el));
+    deferredPlots.disconnect();
+    var view = reportMain.getBoundingClientRect();
+    reportMain.querySelectorAll('.chart').forEach(function(el) {
+      if (!echarts.getInstanceByDom(el) || !el.clientWidth) return;
+      var bounds = el.getBoundingClientRect();
+      if (bounds.bottom >= view.top && bounds.top <= view.bottom) resizePlot(el);
+      else deferredPlots.observe(el);
+    });
+    window.PerfCharts.refreshPinPosition();
+  }
+  new ResizeObserver(function () {
+    var width = reportMain.clientWidth;
+    if (width === lastMainWidth) return;
+    lastMainWidth = width;
+    clearTimeout(settleTimer);
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      settlePlotWidths();
+      return;
+    }
+    fitVisiblePlots();
+    settleTimer = setTimeout(settlePlotWidths, 100);
+  }).observe(reportMain);
+  reportMain.addEventListener('transitionend', function(event) {
+    if (event.target === reportMain && event.propertyName === 'margin-right') settlePlotWidths();
+  });
 
   // v97：Label 时间轨跟随全局拖动条吸顶。越过 sentinel 时只切换视觉状态，
   // sticky 本身由 CSS 完成；阴影/位移过渡不会触发图表重排。

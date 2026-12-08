@@ -323,12 +323,17 @@ class HarmonyBridgeTests(unittest.TestCase):
         self.backend.adapter.preflight.return_value = {'status':'ready', 'target':{
             'connect_key':'device', 'metadata':{'model':{'value':'phone'}, 'os':{'value':'version'},
                                                'transport':{'value':'usb'},
+                                               'ram_nominal_gb':{'value':12,'source':'hidumper -c base:ohos.boot.vendor.ddrsize'},
+                                               'ram_total_bytes':{'value':12223909888},
                                                'network_state':{'state':'cellular','display_label':'移动网络'}}}}
         self.assertEqual(self.backend.prepare('device'), 'device')
         self.assertEqual(self.backend.revalidate_connection('device'), 'device')
         self.backend.adapter.preflight.assert_called_with('device', include_metadata=False)
         info = self.backend.device_info('device')
         self.assertEqual(info['system_version'], 'version')
+        self.assertEqual(info['ram_nominal_gb'], 12)
+        self.assertEqual(info['ram_total_bytes'], 12223909888)
+        self.assertEqual(info['ram_nominal_source'], info['metadata']['ram_nominal_gb']['source'])
         self.assertEqual(info['network_state']['state'], 'cellular')
         info['metadata']['model']['value'] = 'modified'
         self.assertEqual(self.backend.device_info('device')['model'], 'phone')

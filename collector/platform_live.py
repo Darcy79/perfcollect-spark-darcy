@@ -83,7 +83,7 @@ class LiveBatchProjection:
                readonly_status=False):
         updated_intervals = set()
         for sample in samples:
-            self.network_traffic.add(sample)
+            network_windows = self.network_traffic.add(sample)
             intervals = sample.get('frame_intervals_ns') if 'frame_intervals_ns' in sample else (sample.get('payload') or {}).get('frame_intervals_ns')
             self.frame_tails.add(intervals)
             stamp = sample['source_timestamp']
@@ -143,6 +143,8 @@ class LiveBatchProjection:
             for key,value in values.items():
                 self.numeric_counts[key]=self.numeric_counts.get(key,0)+(value is not None)
             point={'time':display_stamp['value'], 'values':values}
+            if network_windows:
+                point['network_windows'] = network_windows
             if type(point['time']) is int and abs(point['time']) > (1 << 53) - 1:
                 self.browser_time_order_safe = False
             weights = {key: metric['aggregation']['weight'] for key, metric in sample['metrics'].items()

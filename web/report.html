@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=269">
+<link rel="stylesheet" href="/assets/style.css?v=278">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -12,6 +12,7 @@
   <symbol id="icon-wifi" viewBox="0 0 24 24"><path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r=".6"/></symbol>
 </defs></svg>
 <header>
+  <button type="button" id="history-drawer-toggle" aria-controls="run-list" aria-expanded="false" aria-label="打开边栏" title="打开边栏"><svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="M7 4v12"/><path class="drawer-chevron" d="m11 7 3 3-3 3"/></svg></button>
   <h1><span class="brand-mark" aria-hidden="true">P</span>PerfCollect <small>历史看板</small></h1>
   <div id="status-bar">
     <span><a href="/">← 采集工作台</a></span>
@@ -22,6 +23,7 @@
   <aside id="run-list" class="run-list">
     <div class="history-list-heading">
       <h3>采集记录</h3><span id="filter-result-count" role="status"></span>
+      <button type="button" id="history-drawer-pin" aria-pressed="false" aria-label="固定边栏" title="固定边栏"><svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m11 3 6 6-2 .7-2.5 2.5-.6 2.6-6.5-6.5 2.7-.6 2.4-2.5zM8.6 11.4 3.5 16.5"/></svg></button>
     </div>
     <!-- v48（UI优化 2.4）：轮询发现新记录时的提示胶囊（点击滚回顶部） -->
     <div class="new-runs-pill" id="new-runs-pill"></div>
@@ -69,8 +71,6 @@
     <div id="report-body" style="display:none">
       <div class="report-meta" id="report-meta"></div>
       <div class="summary" id="report-summary"></div>
-      <!-- 锁定时刻快照与时间条一起吸顶，显隐时保持图表阅读位置。 -->
-      <div id="pin-snapshot" class="pin-snapshot"></div>
       <div class="global-slider-wrap" id="global-slider-wrap" style="display:none"></div>
       <div id="label-sticky-sentinel" class="label-sticky-sentinel"></div>
       <div id="report-label-timeline" class="label-timeline report-label-compact report-label-timeline" style="display:none"></div>
@@ -106,6 +106,10 @@
       </section>
     </div>
   </section>
+  <aside id="history-inspector" aria-label="锁点检视器" inert>
+    <div class="inspector-head"><button id="inspector-close" type="button" title="解除锁定" aria-label="解除锁定">×</button></div>
+    <div class="inspector-content"></div>
+  </aside>
 </main>
 
 <footer><span>自研 PerfCollect · 报告数据来自本地 output/*.jsonl，不传云端</span></footer>
@@ -122,9 +126,9 @@
 </dialog>
 <div class="pd-toast" id="pd-toast" role="status"></div>
 
-<script src="/assets/echarts.min.js?v=269"></script>
-<script src="/assets/app.js?v=269"></script>
-<script src="/assets/report_actions.js?v=269"></script>
-<script src="/assets/report.js?v=269"></script>
+<script src="/assets/echarts.min.js?v=278"></script>
+<script src="/assets/app.js?v=278"></script>
+<script src="/assets/report_actions.js?v=278"></script>
+<script src="/assets/report.js?v=278"></script>
 </body>
 </html>

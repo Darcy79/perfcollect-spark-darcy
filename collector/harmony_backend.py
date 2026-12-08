@@ -322,17 +322,19 @@ class HarmonyBackend:
         if target['connect_key'] != serial:
             raise RuntimeError('Harmony预检返回了不同设备')
         metadata = target.get('metadata') or {}
-        from device_specs import nominal_ram
+        ram = metadata.get('ram_nominal_gb') or {}
         transport = (metadata.get('transport') or {}).get('value')
         self._device_info[serial] = {
             'model': (metadata.get('model') or {}).get('value'),
-            **nominal_ram('harmonyos', (metadata.get('model') or {}).get('value')),
             'system_version': (metadata.get('os') or {}).get('value'),
             **{k:(metadata.get(k) or {}).get('value') for k in ('cpu_hardware','cpu_count','screen_resolution','ram_total_bytes')},
             'connection':{'label': 'Wi-Fi' if transport == 'tcp' else transport or 'HDC',
                           'transport': 'wifi' if transport == 'tcp' else transport},
             'metadata': deepcopy(metadata),
         }
+        nominal_gb = ram.get('value')
+        if type(nominal_gb) is int and 1 <= nominal_gb <= 64 and ram.get('source') and not ram.get('reason'):
+            self._device_info[serial].update(ram_nominal_gb=nominal_gb, ram_nominal_source=ram['source'])
         if transport == 'tcp':
             identity = expected_identity or self._physical_identity(serial)
             if identity:

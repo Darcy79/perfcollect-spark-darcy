@@ -828,6 +828,11 @@ if (typeof computeCompleteness !== 'function') {
   eq(peakOption.tooltip.formatter([{dataIndex:peakIndex}]).includes('2778.26 ms'),true,'长报告峰值悬停与原始短窗峰值对齐');
   eq(charts.frametime.__rangeSource.lines(2.5,2.5).some(line=>line.includes((2778.26).toLocaleString()+' ms')),true,'同一峰值区间统计仍以原始毫秒计算');
   const netOption=charts.net.options[0];
+  for(const [i,seq] of [[0,1],[1,1],[2,2]]){
+    longRows[i]={...longRows[i],net:{rx_kbps:976.5625,tx_kbps:0},metric_meta:{net:{seq:seq,sampled_at_ms:seq===1?0:1000,is_reused:i===1}}};
+  }
+  window.PerfCharts.renderAll(charts,longRows,{zoom:true});
+  eq(charts.net.__rangeSource.lines(0,1).at(-1),'下行小计 约 1 MB　上行小计 约 0 MB　合计 约 1 MB','Android 选区按实际采样窗口去重并换算字节');
   eq(netOption.xAxis.data,peakOption.xAxis.data,'长报告的上下行与帧时间共用同一组抽稀时刻');
   eq(netOption.yAxis.map(axis=>axis.name).join('/'),'下行 KB/s/上行 KB/s · 刻度放大 ×1000','长报告按全量峰值计算弱方倍率');
   eq(netOption.yAxis[0].max/netOption.yAxis[1].max,1000,'长报告网络纵轴在同一零线上保持标注的比例');
@@ -1349,44 +1354,41 @@ const actionChecks = [];
   })());
 }
 
-// 快照显隐必须同步维持正在阅读的图表位置，不能留下延迟回调重新展开。
+// 历史锁点检视器复用节点，换点后直接更新读数，保留图表色。
 {
-  const source = require('fs').readFileSync(require('path').join(__dirname, '../web/assets/report.js'), 'utf8').replace(/\r\n/g,'\n');
-  const begin = source.indexOf('  (function () {\n    var body = document.getElementById(\'report-body\');');
-  const hookCode = source.slice(begin, source.indexOf('  // v97：Label', begin));
-  const classes = new Set(); let scroll = 0, snapH = '';
-  const bar = {classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},appendChild(){},textContent:'',offsetHeight:150};
-  const chart = {getBoundingClientRect:()=>({top:250+(classes.has('show')?160:0)-scroll,bottom:470+(classes.has('show')?160:0)-scroll,height:220})};
-  let hook;
-  const win = {innerHeight:900,scrollBy:({top})=>{scroll+=top;},PerfCharts:{setPinHook:fn=>{hook=fn;},pinSnapshotHtml:window.PerfCharts.pinSnapshotHtml}};
-  const doc = {getElementById:id=>id==='report-body'?{classList:{toggle(){}},style:{setProperty:(_,v)=>{snapH=v;}}}:bar,querySelectorAll:()=>[chart],createElement:()=>({appendChild(){}})};
-  new Function('window','document',hookCode)(win,doc);
-  hook({t:'1.0',groups:[{name:'FPS',text:'60'}]});
-  eq(chart.getBoundingClientRect().top,250,'锁定时保持图表视口位置');
-  eq(snapH,'160px','快照吸顶偏移同步包含下边距');
+  const source = fs.readFileSync(path.join(__dirname, '../web/assets/report.js'), 'utf8');
+  const code = source.slice(source.indexOf('  function showInspection('), source.indexOf('  window.PerfCharts.presentHistoryPin'));
+  function node() {
+    return {children:[], style:{}, textContent:'', animations:0,
+      append(...items){items.forEach(item=>{item.parent=this;this.children.push(item);});},
+      remove(){this.parent.children.pop();},
+      get firstElementChild(){return this.children[0];}, get firstChild(){return this.children[0];},
+      get lastChild(){return this.children.at(-1);}, getAnimations(){return [];}, animate(frames,options){this.animations++;this.options=options;return {cancel(){}};}};
+  }
+  const inspector={inert:true}, inspection=node(), classes=new Map();
+  const doc={createElement:node,body:{classList:{toggle:(key,val)=>classes.set(key,val)}}};
+  const hook=new Function('window','document','inspector','inspection','var unlock;'+code+';return showInspection;')(
+    {matchMedia:()=>({matches:false})},doc,inspector,inspection);
+  const snap=(t,text)=>({t,groups:[{name:'网络',text,items:text.split(' · ').map((text,i)=>({text,color:i?'pink':'cyan'}))}]});
+  hook(snap('1 秒','下行 0 · 上行 4'),()=>{});
+  eq(inspector.inert,false,'锁点打开可交互面板');
+  eq(classes.get('history-inspecting'),true,'锁点启动主区过渡');
+  const row=inspection.children[1], values=row.lastChild.children;
+  eq(values[0].textContent,'下行 0','保留真实零值');
+  eq(values[0].style.color,'cyan','读数复用所属曲线的颜色');
+  eq(values[1].animations,0,'首次打开无需再播放读数切换');
+  hook(snap('2 秒','下行 0 · 上行 8'),()=>{});
+  eq(inspection.children[1]===row,true,'换点复用同一行');
+  eq(inspection.firstChild.options.pseudoElement,'::after','换点动效仅作用于时间旁的标记');
+  eq(values[0].animations,0,'相同读数保持稳定');
+  eq(values[1].animations,0,'变化读数直接显示，不播放底色动画');
+  eq(values[1].textContent,'上行 8','连续换点显示最新读数');
   hook(null);
-  eq(chart.getBoundingClientRect().top,250,'取消锁定时保持图表视口位置');
-  eq(snapH,'0px','取消锁定立即清除吸顶偏移');
-  eq(classes.has('show'),false,'取消锁定立即收起快照');
-  hook({t:'2.0',groups:[]}); hook(null);
-  eq(scroll,0,'快速锁定取消不积累滚动偏移');
-  const animations = [], ghosts = [];
-  function animate() { const a={cancelled:false,cancel(){this.cancelled=true;}};animations.push(a);return a; }
-  bar.animate = animate;
-  bar.getBoundingClientRect = ()=>({top:0,left:300,width:900});
-  bar.cloneNode = ()=>({removeAttribute(){},setAttribute(){},style:{},animate,remove(){this.removed=true;}});
-  doc.body = {appendChild:node=>ghosts.push(node)};
-  win.matchMedia = ()=>({matches:false});
-  hook({t:'3.0',groups:[]});
-  eq(classes.has('show'),true,'进入动效无需结束即可完成锁定状态更新');
-  hook(null);
-  eq(classes.has('show'),false,'离场动效不延迟真实解锁');
-  eq(ghosts.length,1,'离场仅保留一个不占布局的视觉副本');
-  const exit = animations[1];
-  hook({t:'4.0',groups:[]});
-  eq(ghosts[0].removed && exit.cancelled,true,'快速重锁会清理旧离场动画与副本');
-  exit.onfinish();
-  eq(classes.has('show'),true,'旧离场结束不能隐藏新锁定信息框');
+  eq(inspector.inert,true,'收起立即撤销面板交互');
+  eq(classes.get('history-inspecting'),false,'解锁恢复主区宽度');
+  hook({t:'3 秒',groups:[]},()=>{});
+  eq(inspection.children.length,1,'不同报告重新锁定清理多余分组');
+  eq(inspection.firstChild.textContent,'T = 3 秒','检视器显示新锁点时间');
 }
 
 // 自绘选择器保留设备字符定位及搜索输入框的原生光标操作。
@@ -1659,6 +1661,18 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       visibility([{target:card,isIntersecting:true}]);
       eq(disk.options.at(-1).series.map(s=>s.id).join(','),[readKey,writeKey].join(','),'回到视口后读写均在当前卡上锁线');
       eq(disk.options.at(-1).series.every(s=>s.markLine.data[0].xAxis===2),true,'新绘出的曲线保持选中的同一秒');
+      const sparse=[
+        {time:1,values:{[readKey]:500000,[writeKey]:0}},
+        {time:1.2,values:{'cpu.system_total_pct':21}},
+        {time:2,values:{[readKey]:null,[writeKey]:1500000}},
+        {time:2.1,values:{'cpu.system_total_pct':22}}
+      ].map(p=>({...p,observation_mode:'metric_update'}));
+      renderResources('lazy-pin',resources,sparse);
+      const cpu=charts.findLast(c=>c.id.endsWith('cpu_system_total_pct-plot'));
+      cpu.clickAt(.2);
+      eq(snapshot.innerHTML.includes('0.5 MB/s')&&snapshot.innerHTML.includes('0 MB/s')&&snapshot.innerHTML.includes('（0 秒）'),true,'锁定异步 CPU 事件时磁盘使用气泡读数并注明观测时刻');
+      cpu.clickAt(1.1);
+      eq(snapshot.innerHTML.includes('—')&&snapshot.innerHTML.includes('1.5 MB/s')&&!snapshot.innerHTML.includes('0.5 MB/s'),true,'磁盘明确缺测时不回填先前的有效读数');
     } finally {
       api.makeChart=makeTestChart;
       if(oldObserver===undefined)delete globalThis.IntersectionObserver;
@@ -2086,6 +2100,11 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
 }
 {
   const summarize=window.PerfCharts.rangeStatsLine;
+  const traffic=window.PerfCharts.networkSelectionLine;
+  const packets=[{time:12,network_windows:{down:[10,4000000],up:[10,0]}}];
+  eq(traffic(packets,10,1,0,2,false),'下行小计 4 MB　上行小计 0 MB　合计 4 MB','完整计数窗按原始字节累计');
+  eq(traffic(packets,10,1,0.5,1.5,false),'下行小计 约 2 MB　上行小计 约 0 MB　合计 约 2 MB','选区切在窗内按重叠时长估算');
+  eq(traffic(packets,10,1,2,3,false),'下行小计 —　上行小计 —　合计 —','仅接触边界不会将缺测当零');
   eq(summarize('Jank',[null,0,2,1],'次','sum'),'Jank　合计 3 次','区间事件累计忽略缺测');
   eq(summarize('Jank',[null],'次','sum'),'Jank　—','全缺区间不计作零');
   eq(summarize('FPS',[30,60],'fps','weighted_mean',[3,1]),'FPS　时长加权平均 37.5 fps　最高 60.0 fps　最低 30.0 fps','区间 FPS 遵循时长权重');
@@ -2322,10 +2341,10 @@ Promise.all(actionChecks).then(() => {
  const info=window.PerfCharts.deviceInfoLines;
  const d={ram_total_bytes:null};
  const m={sys_mem_total_kb:{unit:'kB',scope:'device',source:'SP_daemon.memTotal',value:8*1024*1024}};
- eq(info(d,null,m).find(x=>x.label==='运行内存').value,'标称容量未确认','内核总内存不能冒充厂商标称');
+ eq(info(d,null,m).some(x=>x.label==='运行内存'),false,'内核总内存不能冒充厂商标称');
  eq(d.ram_total_bytes,null,'内存展示不修改原始设备证据');
- eq(info({ram_total_bytes:7978528768}).find(x=>x.label==='运行内存').value,'标称容量未确认','仅凭系统可见字节数不推算物理运存');
- eq(info(d,null,{sys_mem_total_kb:{...m.sys_mem_total_kb,source:'unknown'}}).find(x=>x.label==='运行内存').value,'标称容量未确认','未知来源不冒充设备运存');
+ eq(info({ram_total_bytes:7978528768}).some(x=>x.label==='运行内存'),false,'仅凭系统可见字节数不推算物理运存');
+ eq(info(d,null,{sys_mem_total_kb:{...m.sys_mem_total_kb,source:'unknown'}}).some(x=>x.label==='运行内存'),false,'未知来源不冒充设备运存');
 }
 
 

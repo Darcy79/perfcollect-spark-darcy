@@ -79,6 +79,34 @@ async function check(base, name) {
     await page.mouse.move(2, 2);
     await page.waitForFunction(() => !Array.from(document.querySelectorAll('.perf-axis-tooltip'))
       .some(tip => getComputedStyle(tip).visibility === 'visible'));
+    // A delayed canvas resize used to leave the curve still while the card moved.
+    // Compare displayed plot coordinates through both directions of the transition.
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    await charts[2].scrollIntoViewIfNeeded();
+    const diskEl = await charts[2].elementHandle();
+    await diskEl.evaluate(el => {
+      const chart = echarts.getInstanceByDom(el);
+      const layer = chart.getZr().painter.getViewportRoot();
+      window.plotMotionSamples = [];
+      new ResizeObserver(() => {
+        const grid = chart.getModel().getComponent('grid').coordinateSystem.getRect();
+        const previousWidth = chart.getWidth();
+        const delta = el.clientWidth - previousWidth;
+        if (Math.abs(delta) < 2) return;
+        const scale = layer.getBoundingClientRect().width / previousWidth;
+        const visualRight = layer.getBoundingClientRect().left + (grid.x + grid.width) * scale;
+        const expectedRight = el.getBoundingClientRect().left + grid.x + grid.width + delta;
+        window.plotMotionSamples.push({delta, error:Math.abs(visualRight - expectedRight)});
+      }).observe(el);
+    });
+    await charts[2].click({position:{x:260,y:100}});
+    await page.waitForFunction(el => document.body.classList.contains('history-inspecting') &&
+      window.plotMotionSamples.some(p => p.delta < 0) && echarts.getInstanceByDom(el).getWidth() === el.clientWidth, diskEl);
+    await page.locator('#inspector-close').click();
+    await page.waitForFunction(el => window.plotMotionSamples.some(p => p.delta > 0) &&
+      echarts.getInstanceByDom(el).getWidth() === el.clientWidth, diskEl);
+    assert.ok(await page.evaluate(() => window.plotMotionSamples.every(p => p.error < 2)),
+      'the plotted time axis must move with the card throughout open and close');
     console.log('Sparse disk hover stays beside the pointer in both directions, after zoom and at report end.');
   } finally { await browser.close(); }
 }

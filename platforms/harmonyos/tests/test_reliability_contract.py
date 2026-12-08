@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from perfcollectharmony.adapter import HarmonyAdapter
 from perfcollectharmony.core import CaptureRequest
 from perfcollectharmony.observability import CaptureObservation
-from build_reliability_fixtures import FakeTransport, SCENARIOS, run_scenario, build_bundle, batch_comparison
+from build_bridge_fixtures import stable_preparation_order
+from build_reliability_fixtures import FakeTransport, SCENARIOS, run_scenario, build_bundle, batch_comparison, stable_command_log
 
 
 class ReliabilityContractTests(unittest.TestCase):
@@ -24,14 +25,41 @@ class ReliabilityContractTests(unittest.TestCase):
         self.assertEqual('com.example.app', data['apps']['apps'][0]['package'])
         self.assertFalse(data['apps']['apps'][0]['label_metadata']['device_language_verified'])
         self.assertEqual((20, 'complete'), (data['expected']['sample_count'], data['expected']['terminal_status']))
-        for phase, count in (('discover', 1), ('preflight', 9), ('apps', 4), ('collect', 11)):
+        for phase, count in (('discover', 1), ('preflight', 10), ('apps', 4), ('collect', 11)):
             self.assertEqual(count, sum(c['phase'] == phase for c in data['commands']), phase)
         self.assertEqual([('preflight', 2)], [(c['phase'], c['timeout_s']) for c in data['commands']
                                               if c['argv'][-1] == 'hidumper -s NetsysNative'])
-        self.assertEqual({65536, 2097152}, {c['output_budget_bytes'] for c in data['commands']})
+        self.assertEqual({128, 65536, 2097152}, {c['output_budget_bytes'] for c in data['commands']})
+        nominal, = [c for c in data['commands'] if c['argv'][-1].startswith('{ hidumper -c base ')]
+        self.assertEqual(('preflight', 2, 128),
+                         (nominal['phase'], nominal['timeout_s'], nominal['output_budget_bytes']))
         samples = [s for e in data['collect_events'] if e['event'] == 'sample_batch' for s in e['payload']['samples']]
         self.assertTrue(all(s['target']['process_instance']['value'] for s in samples))
         self.assertEqual('completed_no_custom_resources', data['observation']['cleanup_status'])
+
+    def test_nominal_metadata_interleaving_has_stable_order_and_keeps_command_budgets(self):
+        def entry(command, timeout, budget=65536, phase='preflight'):
+            return {'argv': ['fake', '-t', 'PHONE', 'shell', command], 'phase': phase,
+                    'timeout_s': timeout, 'output_budget_bytes': budget}
+
+        model = entry('param get const.product.model', 9.9)
+        os_version = entry('param get const.ohos.fullname', 9.8)
+        memory = entry('cat /proc/meminfo', 1.9)
+        cpu = entry('cat /sys/devices/system/cpu/present', 1.8)
+        nominal = entry('{ hidumper -c base 2>/dev/null; } | project ohos.boot.vendor.ddrsize', 1.7, 128)
+        fallback = entry('SP_daemon -deviceinfo', 3)
+        collect = [entry(cpu['argv'][-1], 1.1, phase='collect'),
+                   entry(nominal['argv'][-1], 1.2, 128, phase='collect')]
+        first = [model, os_version, memory, cpu, nominal, fallback, *collect]
+        second = [nominal, memory, os_version, model, cpu, fallback, *collect]
+        command = lambda row: row['argv'][-1]
+        self.assertEqual(first[:-2], stable_preparation_order(second[:-2], 'preflight', command))
+        stable = stable_command_log(second)
+        self.assertEqual(stable_command_log(first), stable)
+        self.assertEqual([10, 10, 2, 2, 2, 3], [row['timeout_s'] for row in stable[:6]])
+        self.assertEqual([65536, 65536, 65536, 65536, 128, 65536],
+                         [row['output_budget_bytes'] for row in stable[:6]])
+        self.assertEqual(collect, stable[6:])
 
     def test_failed_discovery_does_not_masquerade_as_empty_success_or_switch_target(self):
         for name, code in (('offline', 'device_unavailable'), ('unauthorized', 'device_unauthorized'),
