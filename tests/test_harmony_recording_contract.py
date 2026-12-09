@@ -175,9 +175,9 @@ class HarmonyRecordingContractTests(unittest.TestCase):
         epoch = 1_700_000_000 * NS
         counters = [(100, 400), (200, 460), (460, 600), (460, 720), (460, 840), (460, 960)]
         process_ticks = [0, 12, 12, 15, 16, 25]
-        # The second pair exceeds the 250 ms allowance by exactly 1 ns.
-        arrivals = [8 * NS, 10 * NS + 250_000_000, 12 * NS + 500_000_001, 14 * NS + 500_000_001]
-        arrivals.extend([16 * NS + 500_000_001, 18 * NS + 500_000_001])
+        # The second pair exceeds the 500 ms allowance by exactly 1 ns.
+        arrivals = [8 * NS, 10 * NS + 500_000_000, 12 * NS + 1_000_000_001, 14 * NS + 1_000_000_001]
+        arrivals.extend([16 * NS + 1_000_000_001, 18 * NS + 1_000_000_001])
         ready = threading.Semaphore(0)
         disk_key = ('never-launch-hdc', '-t', 'SYNTHETIC', 'shell')
         emit_frames = '''
@@ -258,5 +258,5 @@ time.sleep(30)
                          (1, len(counters), 0))
         rejected = delivery['wall_delta_rejections']
         self.assertEqual((rejected['arrival_clock_domain'], rejected['count']), ('host_perf_counter_ns', 1))
-        self.assertEqual(rejected['recent'], [{'device_delta_ns': 2 * NS, 'host_delta_ns': 2 * NS + 250_000_001,
-                                               'deviation_ns': 250_000_001}])
+        self.assertEqual(rejected['recent'], [{'device_delta_ns': 2 * NS, 'host_delta_ns': 2 * NS + 500_000_001,
+                                               'deviation_ns': 500_000_001}])

@@ -54,6 +54,10 @@ class SysmonStopTests(unittest.TestCase):
             initial=base64.b64decode(FIXTURE['initial_DATA_base64'])
             tail=[(item['type'],archiver.archive(item['payload']) if item['type']=='data' else item['payload']) for item in FIXTURE['events']]
             semantic_fault=mode in ('target_exit_while_stopping','bad_data_while_stopping')
+            backpressure=mode in ('short_read_pause','sustained_read_pause')
+            pause_evidence={}
+            if backpressure:
+                tail=[('plist',{'k':100+i}) for i in range(8)]+tail
             if mode=='target_exit_while_stopping':
                 tail=[('data',archiver.archive({'Processes':{}}))]*3+tail[:2]
             elif mode=='bad_data_while_stopping':
@@ -194,6 +198,26 @@ class SysmonStopTests(unittest.TestCase):
                 await start_original(adapter)
                 session=adapter.session
                 trace_original=session.trace_stop
+                if adapter.source=='sysmon' and backpressure:
+                    read_original=session.read
+
+                    async def pause_once():
+                        if tail_sent.is_set() and not pause_evidence:
+                            channel_queue=session.service._channel._queue
+                            tap_queue=session.service.messages
+                            async with asyncio.timeout(5):
+                                while not (channel_queue.full() and tap_queue.full() and session.source_waits):
+                                    await asyncio.sleep(.001)
+                                pause_evidence.update(wait_cap_s=session.read_gate_wait_s,
+                                    channel_slots=channel_queue.maxsize,tap_slots=tap_queue.maxsize)
+                                if mode=='short_read_pause':
+                                    await asyncio.sleep(.35)
+                                else:
+                                    while session.source_error is None:
+                                        await asyncio.sleep(.001)
+                        return await read_original()
+
+                    session.read=pause_once
                 if adapter.source=='sysmon' and mode=='tail_after_both_replies':
                     drain_held=True
                     pending_original=session.has_stop_tail_pending
@@ -301,6 +325,7 @@ class SysmonStopTests(unittest.TestCase):
                     report={'device_operations':False,'mode':mode,'result':result,'points':points,
                         'sysmon_packets':native,'wire_order':order,'SDK_warnings':warnings,'sysmon_channel':code_used,'physical':verified}
                     report['sysmon_diagnostics']=diagnostics
+                    report['pause_evidence']=pause_evidence
                     report['elapsed_s']=time.monotonic()-started
                     if save_evidence:
                         destination=HERE/'evidence'/mode;destination.parent.mkdir(exist_ok=True)
@@ -405,6 +430,28 @@ class SysmonStopTests(unittest.TestCase):
         self.assertLess(order.index('tail_DATA'),order.index('sysmon_cancel_fenced'))
 
     def test_disk_commit_in_progress_during_close_keeps_owned_read_and_ACKs(self):self.good(self.scenario('slow_raw_commit'))
+
+    def test_short_backpressure_drains_all_tail_and_persists_acks(self):
+        from perfcollectios.continuous_codec import decode
+        report=self.scenario('short_read_pause')
+        self.good(report)
+        self.assertEqual(report['pause_evidence'],{'wait_cap_s':2,'channel_slots':2,'tap_slots':2})
+        controls=[decode(p['decoded_payload']) for p in report['sysmon_packets'] if p['kind']=='plist']
+        self.assertEqual([p['k'] for p in controls if 100<=p['k']<108],list(range(100,108)))
+        self.assertIsNone(report['result']['wire_budget']['budget_error'])
+
+    def test_sustained_backpressure_fails_at_formal_gate_and_preserves_acked_prefix(self):
+        report=self.scenario('sustained_read_pause')
+        result=report['result']
+        self.assertEqual(report['pause_evidence'],{'wait_cap_s':2,'channel_slots':2,'tap_slots':2})
+        self.assertEqual(result['status'],'failed',result['error'])
+        state=result['sources']['sysmon']
+        self.assertEqual(state['tail_integrity']['status'],'unknown')
+        error=state['termination']['source_error']
+        self.assertEqual(error['code'],'source_backpressure_timeout')
+        self.assertGreaterEqual(error['backpressure_diagnostic']['wait_elapsed_ns'],2_000_000_000)
+        self.assertIsNone(result['wire_budget']['budget_error'])
+        self.assertEqual({p['source'] for p in report['points']},PREFIX_SOURCES)
 
     def test_missing_source_reply_is_bounded_failure_with_prefix(self):
         report=self.scenario('missing_source_reply');self.assertEqual(report['result']['status'],'failed')

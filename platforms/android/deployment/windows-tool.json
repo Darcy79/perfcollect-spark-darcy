@@ -1,0 +1,7 @@
+{
+  "url": "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip",
+  "sha256": "89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d",
+  "member": "platform-tools/adb.exe",
+  "version": "37.0.3",
+  "license_url": "https://developer.android.com/studio/terms"
+}

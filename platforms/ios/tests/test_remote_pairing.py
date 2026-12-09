@@ -241,13 +241,14 @@ class TransportFacadeTests(unittest.TestCase):
 
 class PreparationHandshakeTests(unittest.IsolatedAsyncioTestCase):
     async def test_identity_skips_remote_lockdown_while_catalog_keeps_full_rsd_setup(self):
+        from perfcollectios.rsd_route import rsd_handshake_only_type
         from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
         from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
         for with_apps in (False, True):
             with self.subTest(with_apps=with_apps):
                 Rsd = (RemoteServiceDiscoveryService if with_apps
-                       else rp._preparation_rsd_type(RemoteServiceDiscoveryService))
+                       else rsd_handshake_only_type(RemoteServiceDiscoveryService))
                 rsd = Rsd(("::1", 1234), open_connection=AsyncMock())
                 rsd.service = SimpleNamespace(
                     connect=AsyncMock(), send_device_handshake=AsyncMock(),

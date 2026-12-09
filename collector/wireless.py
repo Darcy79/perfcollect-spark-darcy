@@ -1,7 +1,7 @@
 """ADB operations shared by the dashboard's connection preparation."""
 import subprocess
 
-from adb import AdbError, _find_adb
+from adb import AdbError, AdbToolMissing, _find_adb
 from adb_connection import parse_devices, validate_endpoint
 
 
@@ -9,7 +9,7 @@ class WirelessAdb:
     def __init__(self, adb_path=None):
         self.adb = adb_path or _find_adb()
         if not self.adb:
-            raise AdbError("未找到可用ADB，请安装Android SDK Platform-Tools并检查PATH。")
+            raise AdbToolMissing()
 
     def _run(self, args, timeout=15):
         try:

@@ -69,10 +69,130 @@ class Desktop:
             if self.closing or self.capture is not None:
                 return
             python, env = capture_environment()
-            self.capture = ServiceProcess([python, '-u', '-B', str(ROOT / 'collector/main.py'),
-                '--web', '--no-browser', '--port', '0', '--output', str(self.output),
-                '--desktop-ready-file', str(self.state / 'capture.json')],
-                self.state / 'capture.json', self.state / 'capture.log', env=env)
+            self.capture = self.new_capture_service(python, env, self.state / 'capture.json')
+
+    def new_capture_service(self, python, env, ready_file):
+        return ServiceProcess([python, '-u', '-B', str(ROOT / 'collector/main.py'),
+            '--web', '--no-browser', '--port', '0', '--output', str(self.output),
+            '--desktop-ready-file', str(ready_file)], ready_file, self.state / 'capture.log', env=env)
+
+    def prepare_ios_usb(self):
+        if not self.update_lock.acquire(blocking=False):
+            return {'ok': False, 'error': '已有准备或更新任务正在执行。'}
+        replacement = None
+        log = self.state / 'ios-usb-setup.log'
+        try:
+            self.require_idle()
+            prep = request(self.capture.port, '/api/preparation', timeout=2)
+            if prep.get('platform') != 'ios' or prep.get('preparation_action') != 'prepare_ios_usb':
+                raise ValueError('请先选择需要准备环境的 iOS 设备页。')
+            script = ROOT / 'platforms/ios/deployment/prepare-ios-usb.ps1'
+            shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+            with log.open('wb') as stream:
+                subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                                '-File', str(script)], cwd=ROOT, stdin=subprocess.DEVNULL,
+                               stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            # A user may have closed the window or selected another system during download.
+            self.require_idle()
+            if request(self.capture.port, '/api/preparation').get('platform') != 'ios':
+                return {'ok': True}
+            managed = dict(os.environ)
+            for key in ('PERFCOLLECT_IOS_SOURCE', 'PERFCOLLECT_IOS_PYTHON'):
+                managed.pop(key, None)
+            python, env = capture_environment(environ=managed)
+            if not env.get('PERFCOLLECT_IOS_PYTHON'):
+                raise RuntimeError('准备后的 iOS 解释器未通过版本校验。')
+            with tempfile.TemporaryDirectory(dir=self.state) as directory:
+                replacement = self.new_capture_service(python, env, Path(directory) / 'ready.json')
+                port = replacement.wait_ready()['port']
+                result = request(port, '/api/platform?platform=ios', data=b'')
+                if not result.get('ok'):
+                    raise RuntimeError(result.get('error') or '无法恢复 iOS 设备发现。')
+                with self.capture_lock:
+                    self.require_idle()
+                    snapshot = request(self.capture.port, '/api/preparation')
+                    if snapshot.get('platform') != 'ios' or snapshot.get('busy'):
+                        return {'ok': True}
+                    old = self.capture
+                    self.window.load_url(f'http://127.0.0.1:{port}/?desktop=1')
+                    self.capture, replacement = replacement, None
+                    old.stop()
+                    old.close_log()
+            return {'ok': True}
+        except Exception:
+            logging.exception('iOS USB preparation failed')
+            return {'ok': False, 'error': f'iOS 环境准备失败，可检查网络后重试。日志：{log}'}
+        finally:
+            if replacement:
+                replacement.stop()
+                replacement.close_log()
+            self.update_lock.release()
+
+    def prepare_ios_device(self, serial):
+        if not self.update_lock.acquire(blocking=False):
+            return {'ok': False, 'error': '已有准备或更新任务正在执行。'}
+        try:
+            self.require_idle()
+            state = request(self.capture.port, '/api/preparation', timeout=3)
+            device = next((row for row in state.get('devices', [])
+                           if row.get('serial') == serial and row.get('state') == 'device'
+                           and row.get('transport') == 'usb'), None)
+            if state.get('platform') != 'ios' or state.get('busy') or not device or not serial:
+                raise ValueError('USB 设备已变化，请重新选择。')
+            python, env = capture_environment()
+            if not env.get('PERFCOLLECT_IOS_PYTHON'):
+                raise ValueError('请先准备 iOS USB 环境。')
+            env['PYTHONPATH'] = str(ROOT / 'platforms/ios/src')
+            with (self.state / 'ios-device-setup.log').open('wb') as log:
+                result = subprocess.run([python, '-B', '-m', 'perfcollectios.prepare_usb_device',
+                                         '--udid', serial, '--parent-pid', str(os.getpid())],
+                                        cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=log,
+                                        encoding='utf-8', errors='replace', timeout=600,
+                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            lines = result.stdout.strip().splitlines()
+            reply = json.loads(lines[-1]) if lines else {}
+            if result.returncode or reply.get('ok') is not True:
+                raise ValueError(reply.get('error') or '设备准备未完成，请检查 USB 连接后重试。')
+            return {'ok': True}
+        except subprocess.TimeoutExpired:
+            return {'ok': False, 'error': '设备准备超时，请检查设备上的授权提示后重试。'}
+        except Exception as exc:
+            logging.exception('iOS USB device preparation failed')
+            return {'ok': False, 'error': str(exc)}
+        finally:
+            self.update_lock.release()
+
+    def prepare_device_tool(self, platform, use_local=False):
+        from desktop_device_tools import EXECUTABLES, prepare_device_tool
+        if platform not in EXECUTABLES or type(use_local) is not bool or not self.workstation_origin():
+            return {'ok': False, 'error': '请在设备准备页选择平台。'}
+        if not self.update_lock.acquire(blocking=False):
+            return {'ok': False, 'error': '已有准备或更新任务正在执行。'}
+        try:
+            self.require_idle()
+            def selected():
+                state = request(self.capture.port, '/api/preparation')
+                return state.get('platform') == platform and state.get('preparation_action') == 'prepare_' + platform
+            if not selected():
+                raise ValueError('请重新选择需要准备的系统。')
+            archive = None
+            if use_local:
+                import webview
+                files = self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                       file_types=('ZIP (*.zip)',))
+                if not files:
+                    return {'ok': True}
+                archive = files[0]
+            prepare_device_tool(platform, archive)
+            # Normal discovery runs periodically and picks up the new executable.
+            return {'ok': True}
+        except Exception as exc:
+            logging.exception('Device tool preparation failed for %s', platform)
+            return {'ok': False, 'error': f'工具准备失败：{exc}'}
+        finally:
+            self.update_lock.release()
 
     def show_ready_window(self):
         if self.closing or self.page_visible:
@@ -232,6 +352,15 @@ class WindowAPI:
 
     def check_update(self):
         return self._desktop.update_available()
+
+    def prepare_ios_usb(self):
+        return self._desktop.prepare_ios_usb()
+
+    def prepare_ios_device(self, serial):
+        return self._desktop.prepare_ios_device(serial)
+
+    def prepare_device_tool(self, platform, use_local=False):
+        return self._desktop.prepare_device_tool(platform, use_local)
 
     def apply_update(self):
         return self._desktop.apply_update()

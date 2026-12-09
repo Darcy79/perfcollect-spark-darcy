@@ -2397,6 +2397,10 @@
       }));
   }
 
+  function withoutFrameHoverEmphasis(axis) {
+    return Object.assign({},axis,{axisPointer:Object.assign({},axis.axisPointer,{triggerEmphasis:false})});
+  }
+
   function renderFrameChart(chart,spec,updateOptions) {
     var points=spec.points, xAxis=spec.xAxis;
     var categories=xAxis.type==='category' ? xAxis.data : null;
@@ -2461,6 +2465,7 @@
       Object.assign({},xAxis,{position:'bottom',axisPointer:{show:false}})
     ] : xAxis;
     if(categories && opt.dataZoom)opt.dataZoom.push(Object.assign({},opt.dataZoom[0],{xAxisIndex:1}));
+    if (!spec.live) opt.xAxis = Array.isArray(opt.xAxis) ? opt.xAxis.map(withoutFrameHoverEmphasis) : withoutFrameHoverEmphasis(opt.xAxis);
     var maxFps=fps.reduce(function(v,p){return Number.isFinite(p[1])?Math.max(v,p[1]):v;},0);
     opt.yAxis=metricAxisStyle([{type:'value',position:'left',name:'FPS',min:0,max:Math.max(30,Math.ceil(maxFps/20)*20),
       splitNumber:4,nameGap:10,axisLabel:{fontSize:10,color:COLORS.fps},nameTextStyle:{fontSize:10,color:COLORS.fps}},
@@ -2473,7 +2478,7 @@
       bar('frame-big',bigName,COLORS.bigjank,severe)];
     if (hasUnsplit) opt.series.push(bar('frame-total',totalName,COLORS.unsplitJank,totals));
     // Keep the time pin visible when the user hides a metric in the legend.
-    opt.series.push({id:'frame-pin',type:'line',data:[],silent:true,tooltip:{show:false,trigger:'none'}});
+    if (!spec.live) opt.series.push({id:'frame-pin',type:'line',data:[],silent:true,tooltip:{show:false,trigger:'none'}});
     opt.legend.right=106;
     opt.legend.data=[{name:fpsName},{name:normalName,icon:'rect'},{name:bigName,icon:'rect'}];
     if(hasUnsplit) opt.legend.data.push({name:totalName,icon:'rect'});
@@ -3083,7 +3088,7 @@
     }
     var fpsMinActive = stats.fps_min_active != null ? stats.fps_min_active : stats.fps_min;
     var items = orderedReportItems([
-      stat('fps','mean','平均帧率',stats.fps_avg,1,'/ 满帧 ' + hz,fpsGrade(stats.fps_avg),true),
+      stat('fps','mean','平均帧率',stats.fps_avg,1,'fps',fpsGrade(stats.fps_avg),true),
       stat('fps','min','最低帧率(除静止)',fpsMinActive,1,'FPS'),
       stat('jank','sum','Jank · 本次累计',stats.jank_count,0,'次'),
       stat('big_jank','sum','BigJank · 本次累计',stats.big_jank_count,0,'次'),
@@ -4054,11 +4059,11 @@
       row('温度与网络','温度总览使用电池读数；SoC 与机身传感器在明细图中分别显示。网络为整机上下行速率，设备原生 bytes/s 除以 1024 显示为 KB/s。GPU 频率和 GPU 负载分别读数。');
       row('进程磁盘','跟随已核验的进程实例，读、写分别以累计字节差除以设备实际采样间隔，并核验主机到达间隔。权限不足、实例变化或时钟不可信时留空。图表以 MB/s 显示（1 MB = 1,000,000 字节），CSV 保留 bytes/s。');
     }
-    row('帧率与卡顿','沿左轴读蓝色 FPS 折线，沿右轴读同一时间窗的卡顿次数。柱高为 Jank 总数，红色部分是其中的 BigJank。柱宽随时间轴缩放，仅用于区分采样窗口；卡顿持续时间须查看逐帧间隔。零次和缺测都留白，悬停或锁定时分别显示 0 次和 —。FPS 独立显示。只有总数的窗口标为未分级。');
+    row('帧率与卡顿','沿左轴读蓝色 FPS 折线，沿右轴读同一时间窗的卡顿次数。柱高为 Jank 总数，红色部分是其中的 BigJank。柱宽随时间轴缩放，仅用于区分采样窗口；卡顿持续时间须查看逐帧间隔。零次和缺测都留白，读数分别显示 0 次和 —。FPS 独立显示。只有总数的窗口标为未分级。');
     row('帧时间 P95 / 1% Low / 5% Low','顶部 P95 取全程有效逐帧间隔的第 95 百分位；Low 将最慢对应比例间隔的平均耗时折算为 FPS。少于 100 个间隔显示缺测，100～999 个标低置信，跨断档不拼接。');
     row('纵轴刻度','仅帧时间图提供三箭头，少量长帧压低常规波动时可用保零对数。缩放或平移时，刻度随可见帧时间收放。网络下行读左轴，上行读右轴；双向量级相近时同尺，差距较大时在较小方向标明刻度放大倍率。两侧数字和悬停值都是实际 KB/s。其他指标使用线性刻度。');
     row('读数与缺测',mode==='live'?'当前观测随各数据源独立更新。会话累计覆盖开始以来的有效窗口；曲线只绘制最近一段。— 表示缺少有效观测，数值 0 表示实际测得零。':'顶部统计整份报告的有效观测，缩放只改变绘图区间。— 表示缺少有效观测，数值 0 表示实际测得零。');
-    row('图表操作','悬停联动，点击锁定读数；再次点击同一时刻、双击或按 Esc 解锁。点击图例切换曲线，拖动卡片调整顺序。'+(mode==='live'?'':'拖动顶部时间条两端缩放，拖动中间平移。'));
+    row('图表操作',(mode==='live'?'悬停查看当前图表的读数。':'悬停联动，点击锁定读数；再次点击同一时刻、双击或按 Esc 解锁。拖动顶部时间条两端缩放，拖动中间平移。')+'点击图例切换曲线，拖动卡片调整顺序。');
     if(platform==='android' && mode!=='offline'){
       row('报告文件','JSONL 保存原始采样与事件，HTML 可独立查看，CSV 用于表格分析。annotations.json 保存分段，events.jsonl 保存日志与进程事件，crash.log 保存崩溃、ANR 与系统回收诊断。报告备注兼容旧版 remark.txt。');
       if(mode==='history')row('历史操作','列表中的报告图标可打开离线报告，报告信息区可打开目录或下载 ZIP。图中蓝色标记表示日志或进程重启，橙色表示退出，红色表示崩溃、ANR 或回收。');
@@ -4607,6 +4612,7 @@
       .catch(function(){if(!state.disposed){state.labels.classList.remove('label-pending');state.labelNote.textContent='Label 读取失败，请刷新后重试';}});
   }
   function setPin(state, time, clicked) {
+    if (!state.snapshot) return;
     var previous=state.pinTime;
     if(!state.points.length || time<state.points[0].time || time>state.points[state.points.length-1].time)time=null;
     var point=null, distance=Infinity;
@@ -4850,8 +4856,10 @@
         jankKeys.length?'summary harmony-frame-summary':'summary';
       var summary=node('div',summaryClass,null,root);state.summary=summary;
       var timeline = history ? node('div','platform-history-timeline',null,root) : root;
-      state.snapshot=node('div','pin-snapshot platform-pin-snapshot',null,timeline);state.snapshot.hidden=true;
-      if(history)makeSlider(state,timeline);
+      if(history){
+        state.snapshot=node('div','pin-snapshot platform-pin-snapshot',null,timeline);state.snapshot.hidden=true;
+        makeSlider(state,timeline);
+      }
       if(labels&&session)makeLabels(state,timeline,session,history);
       if(history)state.networkTrack=node('div','network-change-track',null,root);
       var help=node('div','platform-chart-help',null,root);
@@ -5002,13 +5010,15 @@
       function drawCard(){
         if(!c.chart){
           c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
-          window.PerfCharts.linkPlatformPointer(state,c.chart);
-          c.chart.getZr().on('click',function(e){var pos=[e.offsetX,e.offsetY];
-            if(!c.chart.containPixel({gridIndex:0},pos))return;
-            var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);
-            value=c.tooltipTime(value);
-            setPin(state,state.origin+value*state.scale,true);});
-          c.chart.getZr().on('dblclick',function(){setPin(state,null);});
+          if(history){
+            window.PerfCharts.linkPlatformPointer(state,c.chart);
+            c.chart.getZr().on('click',function(e){var pos=[e.offsetX,e.offsetY];
+              if(!c.chart.containPixel({gridIndex:0},pos))return;
+              var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);
+              value=c.tooltipTime(value);
+              setPin(state,state.origin+value*state.scale,true);});
+            c.chart.getZr().on('dblclick',function(){setPin(state,null);});
+          }
           c.chart.on('datazoom',function(e){
             var range=e.batch?e.batch[0]:e;
             if(!state.slider||!finite(range.start)||!finite(range.end))return;

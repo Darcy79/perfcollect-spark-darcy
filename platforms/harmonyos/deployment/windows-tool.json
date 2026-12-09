@@ -1,0 +1,7 @@
+{
+  "url": "https://update.dbankcdn.com/download/data/pub_13/HWHOTA_hota_900_9/cd/v3/6-Eg0KmCSpOpkqSEm-c8_w/toolchains-windows-x64-3.2.3.6-Release.zip",
+  "sha256": "77c30a0b96c5a69a08fa69d41879bb2dd30fd1b1f31fd211e1827249d82713ba",
+  "member": "toolchains/hdc.exe",
+  "version": "3.2.3.6",
+  "license_url": "https://developer.huawei.com/consumer/cn/doc/harmonyos-guides-V2/environment_config-0000001052902427-V2/"
+}

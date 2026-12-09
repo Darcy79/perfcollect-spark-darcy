@@ -28,6 +28,13 @@ class TestResolveCaptureTiming(unittest.TestCase):
     def test_defaults_use_half_second_reports(self):
         self.assertEqual(resolve_capture_timing(None, None, {}), (0.5, 0.0))
 
+    def test_legacy_report_interval_is_clamped_and_slower_values_are_preserved(self):
+        config = {"interval_ms": 250}
+        self.assertEqual(resolve_capture_timing(None, None, config), (.5, 0))
+        self.assertEqual(resolve_capture_timing(.25, None, {"interval_ms": 900}), (.5, 0))
+        self.assertEqual(resolve_capture_timing(None, None, {"interval_ms": 900}), (.9, 0))
+        self.assertEqual(config["interval_ms"], 250)
+
     def test_zero_duration_means_manual_stop(self):
         self.assertEqual(resolve_capture_timing(None, None, {"duration_s": 0})[1], 0.0)
 

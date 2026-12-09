@@ -60,7 +60,7 @@ class SDK:
             record('close_lockdown', serial)
         async def developer_mode():
             return not (is_warm and os.environ.get('FAKE_IOS_OPEN_FAIL'))
-        return SimpleNamespace(udid=serial, paired=True, all_values={'Serial':serial},
+        return SimpleNamespace(udid=serial, paired=True, all_values={'Serial':serial,'DeviceClass':'iPhone','ProductVersion':'26.6.1'},
             service=SimpleNamespace(mux_device=SimpleNamespace(connection_type=connection_type, serial=serial),
                 writer=SimpleNamespace(is_closing=lambda: False)),
             get_developer_mode_status=developer_mode, close=close)
@@ -117,7 +117,6 @@ async def capture(dvt, cfg, *, sdk, emit, stop_event, on_selected, on_ready, dia
 sys.path.insert(0, str(Path(worker.__file__).resolve().parents[1] / 'platforms/ios/src'))
 from perfcollectios import dvt_api
 dvt_api.PmdDvtSDK = SDK
-dvt_api.version_route = lambda *args, **kwargs: {'route':'fixture_rsd'}
 dvt_api.validate_rsd = lambda *args, **kwargs: None
 package = ModuleType('perfcollectios')
 package.activity_frame_probe = SimpleNamespace(verify_sdk_contract=lambda: None)

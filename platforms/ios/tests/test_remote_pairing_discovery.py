@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from pymobiledevice3.bonjour import Address, ServiceInstance, encode_name, parse_mdns_message
-from pymobiledevice3.exceptions import PairingError, RemotePairingCompletedError
+from pymobiledevice3.exceptions import ConnectionFailedError, PairingError, RemotePairingCompletedError
 from pymobiledevice3.remote.siphash import compute_auth_tag, validate_auth_tag
 from perfcollectios import remote_pairing_discovery as discovery
 from perfcollectios.pmd_api import classify_error
@@ -244,12 +244,15 @@ class UsbTests(unittest.IsolatedAsyncioTestCase):
         client.close.assert_awaited_once()
 
     async def test_observe_missing_record_is_read_only_and_prepare_reuses_valid_record(self):
-        sdk, _, pcap = self.resources(Wire(mdns_frame()))
+        sdk, client, pcap = self.resources(Wire(mdns_frame()))
+        client.all_values["ProductVersion"] = "18.6"
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         service, create, factory = self.configure_pairing(folder, pcap)
         observed = await dispatch({"operation": "observe_remote_pairing_usb", "device_id": SERIAL}, sdk)
         self.assertEqual(observed["data"], {"endpoints": [], "outcome": "no_matching_pair_records"})
-        sdk.connect.assert_not_called()
+        sdk.connect.assert_awaited_once_with(serial=SERIAL, connection_type="USB", autopair=False, pair_timeout=0)
+        client.close.assert_awaited_once()
+        create.assert_not_called()
         factory.assert_not_called()
         record = folder / f"remote_{SERIAL}.plist"
         contents = plistlib.dumps(rc())
@@ -259,6 +262,48 @@ class UsbTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.read_bytes(), contents)
         create.assert_not_called()
         service.connect.assert_not_called()
+
+    async def test_selected_ipados_15_reports_wireless_unsupported_before_service_or_capture(self):
+        sdk, client, pcap = self.resources(Wire())
+        client.all_values.update(DeviceClass="iPad", ProductType="iPad11,3", ProductVersion="15.7")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service, create, factory = self.configure_pairing(folder, pcap)
+        record = folder / f"remote_{SERIAL}.plist"
+        for paired in (False, True):
+            if paired:
+                record.write_bytes(plistlib.dumps(rc()))
+            for operation in ("observe_remote_pairing_usb", "prepare_remote_pairing_usb"):
+                with self.subTest(paired=paired, operation=operation), self.assertRaises(TransportError) as error:
+                    await dispatch({"operation": operation, "device_id": SERIAL, "connection_type": "USB"}, sdk)
+                self.assertEqual(error.exception.code, "unsupported_version")
+                self.assertEqual(str(error.exception), "当前无线配对流程暂不支持 iOS/iPadOS 15.7。")
+                self.assertEqual(error.exception.evidence["phase"], "usb_remote_pairing_support")
+        self.assertEqual(client.close.await_count, 4)
+        create.assert_not_called()
+        service.connect.assert_not_called()
+        factory.assert_not_called()
+
+    async def test_service_open_failure_on_other_versions_preserves_usb_phase(self):
+        sdk, client, pcap = self.resources(Wire())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        service, create, factory = self.configure_pairing(folder, pcap)
+        create.side_effect = ConnectionFailedError("Connection failed. Result Number: 3")
+        for version in ("18.6", "16.7.12", None):
+            client.all_values["ProductVersion"] = version
+            with self.subTest(version=version), self.assertRaises(TransportError) as error:
+                await dispatch(self.prepare_request(), sdk)
+            failure = error.exception
+            self.assertEqual(failure.code, "service_unavailable")
+            self.assertIn("通过 USB 打开", str(failure))
+            self.assertNotIn("Wi-Fi", str(failure))
+            self.assertEqual(failure.evidence["phase"], "usb_remote_pairing_service_open")
+            self.assertEqual(failure.evidence["product_version"], version)
+            self.assertEqual(failure.evidence["sdk_error_type"], "ConnectionFailedError")
+            self.assertIn("Result Number: 3", failure.evidence["sdk_error_message"])
+        self.assertEqual(create.await_count, 3)
+        self.assertEqual(client.close.await_count, 3)
+        service.connect.assert_not_called()
+        factory.assert_not_called()
 
     async def test_prepare_does_not_replace_existing_unusable_record(self):
         sdk, client, pcap = self.resources(Wire())

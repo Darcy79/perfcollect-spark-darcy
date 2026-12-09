@@ -101,7 +101,7 @@ CSV 和 HTML 继续使用原有统计口径。历史看板不会将旁车列成�
 
 当前回归基线：Python 636 项、JS 320 断言，前端资源 v116。
 
-FPS保持2Hz SurfaceFlinger查询，默认优先使用内置C FPS设备探针；设备不支持、部署失败或流异常时自动回退优化后的专用ADB shell，长连接协议标记使用内置echo；长连接异常再回退逐次查询。`--fps-query-mode persistent`可强制使用长连接，`--fps-query-mode oneshot`可使用原查询方式。CPU默认C探针4Hz，主报告和实时绘图默认约2Hz。
+FPS保持2Hz SurfaceFlinger查询，默认优先使用内置C FPS设备探针；设备不支持、部署失败或流异常时自动回退优化后的专用ADB shell，长连接协议标记使用内置echo；长连接异常再回退逐次查询。`--fps-query-mode persistent`可强制使用长连接，`--fps-query-mode oneshot`可使用原查询方式。CPU默认C探针2Hz，主报告和实时绘图默认约2Hz。
 
 `--fps-query-mode probe`为默认模式，按设备ABI选择内置C FPS设备探针（API26+ ARM64/ARMv7），`--fps-probe PATH`指定自研ARM ELF。它在设备端按FPS配置周期查询原SurfaceFlinger接口，以可逆增量响应减少重复传输；FPS/Jank/帧时间算法不变。不可用或流异常时回退长连接查询，样本的`query_transport`与`query_transport_reason`记录实际方式及原因；CPU与绘图配置独立。探针旁车保存设备查询时间及握手锚点，不能据此将SF时钟与CPU精确对齐。
 
@@ -109,7 +109,7 @@ FPS保持2Hz SurfaceFlinger查询，默认优先使用内置C FPS设备探针；
 页面直接绘制新批次，避免二次等待。采样周期与绘图周期互相独立。缺数区间断线显示，
 主动暂停会单独注明，仍如实计入无值点，且不作为设备断连触发退避。原始CPU/逐帧数据仍保存在旁车中，实时图使用原有报告点口径。
 
-CPU默认按设备ABI启用内置C探针（4Hz），支持API26+的ARM64/ARMv7；
+CPU默认按设备ABI启用内置C探针（2Hz），支持API26+的ARM64/ARMv7；
 C探针无需启动ART。`--probe-interval`控制CPU周期，其他指标和报告周期独立。
 显式关闭探针或探针失败时使用查询后端。
 
@@ -123,7 +123,7 @@ uv run --no-project python main.py --web --sampling-config sampling.json
 ```
 
 未指定的指标沿用默认值：FPS 0.5s、CPU/网络 1s、内存/温度 2s。查询后端允许
-CPU 0.3–60s、FPS 0.5–60s、网络 1–60s、内存/温度 2–60s；配置不写回本机目标文件。
+CPU 0.5–60s、FPS 0.5–60s、网络 1–60s、内存/温度 2–60s；配置不写回本机目标文件。
 低于 1s 的 CPU 查询属于实验性设置，实际周期和采集开销需要按设备测量。
 生效设置保存在两个 JSONL 的 meta；`/api/status` 的 `sampling_runtime` 和旁车
 `capture_end` 保存实际周期/耗时累计值及最大值、样本数、发布数和执行超预算次数。
@@ -131,13 +131,13 @@ CPU 0.3–60s、FPS 0.5–60s、网络 1–60s、内存/温度 2–60s；配置�
 
 ## CPU设备端探针
 
-普通命令和 `PerfCollect.exe` 默认按手机ABI选择内置C探针，周期0.25秒（4Hz）。
+普通命令和 `PerfCollect.exe` 默认按手机ABI选择内置C探针，周期0.5秒（2Hz）。
 支持Android API26+的ARM64/ARMv7；不支持的设备、缺失产物或部署/读取失败自动使用CPU查询，默认周期1秒。
 FPS仍每0.5秒查询，网络每1秒、内存/温度每2秒；主报告和实时看板默认约0.5秒产生新点。显式`--interval`或配置中的周期仍优先生效。
-CPU全部4Hz原始记录保存在采样旁车，不会因看板低频更新而丢弃。
+CPU全部2Hz原始记录保存在采样旁车，不会因看板低频更新而丢弃。
 
 ```powershell
-# 在collector目录运行；默认C探针4Hz
+# 在collector目录运行；默认C探针2Hz
 uv run --no-project python main.py --web
 # 显式关闭探针，使用原CPU查询方式
 uv run --no-project python main.py --web --no-cpu-probe
@@ -164,7 +164,7 @@ C探针以ADB shell身份执行，Java探针通过app_process运行；不安装A
 部署目录为 `/data/local/tmp/perfcollect_cpu_<随机标识>`，仅清理自身产物和目录。
 正常退出或主机输入关闭时停止，心跳失联5秒自退；断连时无法立即确认清理结果。
 设备单调时间、原始计数器和粗略锚点保存在旁车，锚点不代表与帧时间精确同步。
-主力机同场景短测C4Hz探针自身约0.41%单核CPU、0.58MiB PSS；这些不包含其他指标和ADB开销，
+此前主力机同场景短测旧版C4Hz探针自身约0.41%单核CPU、0.58MiB PSS；这些不包含其他指标和ADB开销，
 不代表所有机型或长时间运行的成本。
 
 ## 一键启动（不用记命令）
@@ -257,7 +257,7 @@ uv run --no-project python main.py
 4. **停止**：按 **Ctrl + C** 一次（或在看板点「⏹ 停止采集」）。
 5. **结果文件**：`collector\output\android\<时间戳>\` 文件夹——内含 jsonl 原始数据与自动生成的自包含 HTML 报告；若发生崩溃、ANR、系统回收或进程退出，还会留下 `*.events.jsonl` / `*.crash.log` 诊断旁车；看板历史报告页也可直接打开。
 
-- 默认每 **0.5 秒**落盘一个报告点；CPU C探针原始采样4Hz，FPS C探针2Hz，回退与独立指标周期见上文。jsonl首行为meta事件（核数/进程名/设备信息），事件行不参与统计。
+- 默认每 **0.5 秒**落盘一个报告点；CPU C探针原始采样2Hz，FPS C探针2Hz，回退与独立指标周期见上文。jsonl首行为meta事件（核数/进程名/设备信息），事件行不参与统计。
 
 ## 导出报告（JSONL → HTML / Excel / CSV）
 

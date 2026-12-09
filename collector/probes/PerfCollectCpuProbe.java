@@ -43,7 +43,7 @@ public final class PerfCollectCpuProbe {
         final int interval = Integer.parseInt(args[3]);
         final String directory = args[4];
         if (!token.matches("[0-9a-f]{32}") || pid <= 0 || !expected.matches("(?:[0-9a-f]{2}){1,512}")
-                || interval < 250 || interval > 60000
+                || interval < 500 || interval > 60000
                 || !directory.equals("/data/local/tmp/perfcollect_cpu_" + token))
             throw new IllegalArgumentException("invalid_arguments");
         // Only our exact nonce-owned files, never recursive cleanup or PID kill.

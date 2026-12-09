@@ -27,6 +27,7 @@ class RouteSDK(WorkspaceSDK):
         self.owner = SimpleNamespace(aopen=AsyncMock(return_value=self.rsd), aclose=AsyncMock())
         self.provider = SimpleNamespace(connect=AsyncMock(), close=AsyncMock())
         self.rsd_owner = Mock(return_value=self.owner)
+        self.borrowed_usb_rsd_owner = Mock(return_value=self.owner)
         self.dvt = Mock(return_value=self.provider)
         self.reported_route = None
 
@@ -171,6 +172,58 @@ class OwnedWorkerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(legacy.exception.code, 'unsupported_version')
         sdk.rsd_owner.assert_not_called()
         sdk.dvt.assert_not_called()
+
+    async def test_experimental_usb_routes_use_verified_identity_and_close_each_client(self):
+        for version,new_route in (('17.3.1','windows_usb_rsd_tunneld'),('27.0','windows_usb_rsd_coredevice')):
+            with self.subTest(version=version):
+                sdk=RouteSDK(('USB','Network'))
+                sdk.client.all_values['ProductVersion']=version
+                sdk.rsd.peer_info['Properties']['OSVersion']=version
+                sdk.rsd.is_in_process_tunnel=not version.startswith('17.')
+                sdk.owner.usb_interface_index=12 if version.startswith('17.') else None
+                _,_,route=await self.open(sdk)
+                self.assertEqual(route['route'],new_route)
+                self.assertEqual(route['support_status'],'experimental_device_unverified')
+                if version.startswith('17.'):
+                    sdk.borrowed_usb_rsd_owner.assert_called_once_with(SERIAL)
+                    sdk.rsd_owner.assert_not_called()
+                else:
+                    sdk.borrowed_usb_rsd_owner.assert_not_called()
+                    sdk.rsd_owner.assert_called_once_with(sdk.client)
+                sdk.dvt.assert_called_once_with(sdk.rsd)
+                self.assertEqual(self.cleanup_order,['dvt','rsd','lockdown'])
+                self.assert_calls(sdk,'USB',1)
+
+    async def test_early_17_refuses_unproved_transport_and_wrong_rsd_peer(self):
+        for failure in ('unproved','peer','mux','open'):
+            with self.subTest(failure=failure):
+                sdk=RouteSDK(('USB',))
+                sdk.client.all_values['ProductVersion']='17.0'
+                sdk.rsd.peer_info['Properties']['OSVersion']='17.0'
+                sdk.rsd.is_in_process_tunnel=False
+                sdk.owner.usb_interface_index=None if failure=='unproved' else 12
+                if failure=='peer':
+                    sdk.rsd.peer_info['Properties']['UniqueDeviceID']='different'
+                if failure=='mux':
+                    sdk.client.service.mux_device.serial='different'
+                if failure=='open':
+                    sdk.owner.aopen.side_effect=TimeoutError()
+                with self.assertRaises((TransportError,TimeoutError)):
+                    await self.open(sdk)
+                sdk.dvt.assert_not_called()
+                self.assertEqual(self.cleanup_order,['lockdown'] if failure=='mux' else ['rsd','lockdown'])
+
+    async def test_ios27_missing_dvt_advertisement_has_ddi_hint(self):
+        sdk=RouteSDK(('USB',))
+        sdk.client.all_values['ProductVersion']='27.0'
+        sdk.rsd.peer_info['Properties']['OSVersion']='27.0'
+        sdk.rsd.peer_info['Services'].clear()
+        with self.assertRaises(TransportError) as unavailable:
+            await self.open(sdk)
+        self.assertEqual(unavailable.exception.code,'service_unavailable')
+        self.assertIn('DDI',str(unavailable.exception))
+        sdk.dvt.assert_not_called()
+        self.assertEqual(self.cleanup_order,['rsd','lockdown'])
 
     def test_diagnostic_entry_still_rejects_network_transport(self):
         config = {'execute': True, 'allow_all_process': True, 'review': 'synthetic-route-test',

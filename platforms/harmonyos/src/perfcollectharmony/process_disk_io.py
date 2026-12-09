@@ -11,7 +11,8 @@ from .hdc import (HdcError, PROCESS_DISK_CMDLINE_MAX_BYTES, PROCESS_DISK_PERIOD_
 
 
 _MAX_WINDOW_NS = 6_000_000_000
-_MAX_WALL_CLOCK_SKEW_NS = 250_000_000
+_MAX_FRAME_ASSEMBLY_NS = PROCESS_DISK_PERIOD_S * 1_000_000_000 // 4
+_MAX_WALL_ARRIVAL_DELTA_SKEW_NS = PROCESS_DISK_PERIOD_S * 1_000_000_000 // 4
 _CAPACITY = 4
 _WALL_REJECTION_CAPACITY = 16
 _NAME_TOO_LONG = 'process_disk_expected_name_too_long'
@@ -176,7 +177,7 @@ def _source_timestamp(clock):
 
 def _consistent_wall_delta(device_ns, host_ns):
     return (0 < device_ns <= _MAX_WINDOW_NS and 0 < host_ns <= _MAX_WINDOW_NS
-            and abs(device_ns - host_ns) <= _MAX_WALL_CLOCK_SKEW_NS)
+            and abs(device_ns - host_ns) <= _MAX_WALL_ARRIVAL_DELTA_SKEW_NS)
 
 
 class ProcessDiskIo:
@@ -326,7 +327,7 @@ class ProcessDiskIo:
                 # Arrival bounds corroborate wall-time deltas only when a window has its own timely read.
                 isolated = not coalesced and not (buffer and frames < PROCESS_DISK_SEGMENT_WINDOWS)
                 timely = (type(stamp) is int and type(frame_started_ns) is int
-                          and 0 <= stamp - frame_started_ns <= _MAX_WALL_CLOCK_SKEW_NS)
+                          and 0 <= stamp - frame_started_ns <= _MAX_FRAME_ASSEMBLY_NS)
                 host_arrival_ns = stamp if isolated and timely else None
                 frame_started_ns = stamp if buffer else None
                 with self.lock:

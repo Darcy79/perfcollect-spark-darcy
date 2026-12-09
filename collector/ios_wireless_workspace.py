@@ -229,7 +229,7 @@ class IOSWirelessWorkspace:
                     remember_endpoint(serial, endpoint)
                     found.add(serial)
                     rows.append(dict(serial=self.prefix + serial, identity=serial, state='device',
-                                     transport='wifi', model=device.get('model'),
+                                     transport='wifi', model=device.get('model'), os_version=device.get('os_version'),
                                      market_name=_market_name(device.get('model'))))
             except (OSError, TypeError, ValueError, KeyError, TransportError):
                 for cached_key in tuple(self.checked):
@@ -241,6 +241,21 @@ class IOSWirelessWorkspace:
         if identity and serial != identity:
             raise ValueError('iPhone 设备身份已变化，请重新选择。')
         if not wireless_python().is_file():
+            # The USB runtime is already available at this step. Check only
+            # lockdown identity before asking for the much larger wireless SDK.
+            use_backend_source(platform_root('ios'), 'perfcollectios')
+            from perfcollectios.pmd_transport import BoundedWorkerRunner
+            from perfcollectios.transport import TransportError
+            runner = BoundedWorkerRunner(command=(os.environ.get('PERFCOLLECT_IOS_PYTHON') or sys.executable,
+                                                   '-m', 'perfcollectios.pmd_worker'), connection_type='USB')
+            try:
+                reply = runner.run('trust_status', serial, None, threading.Event(), 8)
+                device = reply['data']['device']
+            except (OSError, TransportError):
+                device = {}
+            version = device.get('os_version')
+            if device.get('device_id') == serial and isinstance(version, str) and version.split('.')[0] == '15':
+                raise ValueError(f'当前无线配对流程暂不支持 iOS/iPadOS {version}。')
             raise ValueError('请先按使用教程运行 prepare-ios-wireless.ps1 准备 iOS 无线环境。')
         cached = known_endpoints().get(serial)
         endpoint = cached if cached and verified_device(serial, cached) else None

@@ -11,6 +11,7 @@ import uuid
 
 from adb_fps import FpsShell, FpsShellError
 from cpu_probe import probe_artifact_kind
+from sampling_config import MIN_ANDROID_INTERVAL_S
 
 
 def select_fps_probe(adb, requested="auto"):
@@ -80,10 +81,10 @@ class FpsDeltaDecoder:
 class FpsProbe(FpsShell):
     MAX_LINE = 65536
 
-    def __init__(self, adb, path, layer, interval=.5):
+    def __init__(self, adb, path, layer, interval=MIN_ANDROID_INTERVAL_S):
         if not isinstance(layer, str) or not layer or len(layer.encode("utf-8")) > 2048 or any(c in layer for c in "\r\n\0"):
             raise FpsShellError("FPS probe invalid layer")
-        if not .25 <= interval <= 60:
+        if not MIN_ANDROID_INTERVAL_S <= interval <= 60:
             raise FpsShellError("FPS probe invalid interval")
         self.adb, self.layer, self.interval = adb, layer, interval
         self.timeout, self.token = 3.0, uuid.uuid4().hex

@@ -11,9 +11,9 @@ from sampling_config import DEFAULT_INTERVALS, MIN_INTERVALS
 class TestAndroidCadenceFixture(unittest.TestCase):
     def test_defaults_keep_cpu_probe_separate_from_query_fallback(self):
         self.assertEqual(DEFAULT_INTERVALS, {"fps": .5, "cpu": 1., "mem": 2., "net": 1., "therm": 2.})
-        self.assertEqual(MIN_INTERVALS["cpu"], .3)
+        self.assertEqual(MIN_INTERVALS["cpu"], .5)
         self.assertEqual(MIN_INTERVALS["fps"], .5)
-        # A 0.25s native CPU producer is not described by query cpu=1s.
+        # The 0.5s native CPU producer is independent from the 1s query fallback.
 
     def test_mixed_fast_slow_producers_do_not_lose_samples_in_report_latest(self):
         m = MetricMailbox(pending_limits={"cpu": 100, "fps": 100, "mem": 100})

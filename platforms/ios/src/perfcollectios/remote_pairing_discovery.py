@@ -359,8 +359,8 @@ async def _owned_connection(close):
         await _close(close)
 
 
-async def _prepare_pair_record(tunnels, client, folder, serial):
-    from pymobiledevice3.exceptions import RemotePairingCompletedError
+async def _prepare_pair_record(tunnels, client, folder, serial, product_version):
+    from pymobiledevice3.exceptions import ConnectionFailedError, RemotePairingCompletedError
 
     record_path = folder / f"remote_{serial}.plist"
     try:
@@ -374,6 +374,13 @@ async def _prepare_pair_record(tunnels, client, folder, serial):
     try:
         async with asyncio.timeout_at(deadline):
             service = await tunnels.RemotePairingLockdownService.create(client)
+    except Exception as exc:
+        code = "service_unavailable" if type(exc) is ConnectionFailedError else classify_error(exc)
+        raise TransportError(code, "无法通过 USB 打开设备的无线配对服务（RemotePairingLockdownService）。",
+            evidence={"phase": "usb_remote_pairing_service_open", "product_version": product_version,
+                      "sdk_error_type": type(exc).__name__, "sdk_error_message": str(exc)[:512],
+                      "phase_timeout_s": USB_PAIRING_WINDOW_S}) from exc
+    try:
         async with _owned_connection(service.close):
             # Another caller may have finished while the service was opening.
             try:
@@ -413,11 +420,6 @@ async def _observe_selected_usb(sdk, serial, *, prepare_pairing, candidate_port)
         raise TransportError("protocol_error", "USB SRV observation requires an explicitly selected UDID")
     folder = _pairing_folder()
     records = _paired_records(folder, serial)
-    if serial not in records and not prepare_pairing:
-        return {"endpoints": [], "outcome": "no_matching_pair_records"}
-    factory = pcapd_sample.preflight()
-    _, tunnels, _, _, _ = load_rsd_bindings()
-    service_type = _existing_service_type(tunnels)
     async with AsyncExitStack() as resources:
         async with asyncio.timeout(8):
             client = await sdk.connect(serial=serial, connection_type="USB", autopair=False, pair_timeout=0)
@@ -426,8 +428,20 @@ async def _observe_selected_usb(sdk, serial, *, prepare_pairing, candidate_port)
         mux = client.service.mux_device
         if getattr(mux, "serial", None) != serial:
             raise TransportError("device_unavailable", "Observed USB mux serial differs from selected UDID")
+        product_version = client.all_values.get("ProductVersion")
+        if not isinstance(product_version, str) or re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?", product_version) is None:
+            product_version = None
+        if product_version is not None and product_version.startswith("15."):
+            raise TransportError("unsupported_version",
+                f"当前无线配对流程暂不支持 iOS/iPadOS {product_version}。",
+                evidence={"phase": "usb_remote_pairing_support", "product_version": product_version})
+        if serial not in records and not prepare_pairing:
+            return {"endpoints": [], "outcome": "no_matching_pair_records"}
+        factory = pcapd_sample.preflight()
+        _, tunnels, _, _, _ = load_rsd_bindings()
+        service_type = _existing_service_type(tunnels)
         if serial not in records:
-            records = await _prepare_pair_record(tunnels, client, folder, serial)
+            records = await _prepare_pair_record(tunnels, client, folder, serial, product_version)
             if serial not in records:
                 return {"endpoints": [], "outcome": "no_matching_pair_records"}
         model = _model(client.all_values.get("ProductType")) or records[serial][1]

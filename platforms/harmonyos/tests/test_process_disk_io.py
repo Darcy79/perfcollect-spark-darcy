@@ -169,14 +169,16 @@ class ProcessDiskTests(unittest.TestCase):
         normal_chunks.assert_called_once_with('stdout', b'window', 202)
         precise.assert_called_once()
 
-    def test_fractional_wall_skew_at_threshold_and_next_adjacent_pair(self):
+    def test_wall_delta_accepts_quarter_period_inclusive_and_recovers_on_next_pair(self):
         worker = self.worker()
         epoch = 1_700_000_000 * NS
-        arrivals = (NS, 3_249_900_000, 5_500_000_000, 7_500_000_000)
+        arrivals = (NS, 3_300_000_000, 5_800_000_000, 8_300_000_001, 10_300_000_001)
 
         def read_disk(*args, on_chunk, **kwargs):
             for index, arrival in enumerate(arrivals):
-                data = wire(snapshot(epoch + 2 * index * NS, 100 * index, 200 * index, storage_pid=123, wall=True))
+                data = wire(snapshot(epoch + 2 * index * NS, 100 * index, 200 * index, storage_pid=123, wall=True,
+                                     process_ticks=(10 * index, 0),
+                                     aggregate_cpu=f'cpu 0 0 0 {100 * index} 0 0 0 0'))
                 self.assertTrue(on_chunk('stdout', data[:-5], arrival - 100_000))
                 self.assertTrue(on_chunk('stdout', data[-5:], arrival))
             return CommandResult(('fake',), 0, '', '')
@@ -184,12 +186,41 @@ class ProcessDiskTests(unittest.TestCase):
         worker.client.stream_process_disk_io.side_effect = read_disk
         with patch.object(worker, '_publish', wraps=worker._publish) as published:
             self.assertEqual('incomplete_transport', worker._segment(APP.encode() + b'\0'))
-        self.assertEqual(('process_disk_first_window', 50, 'process_disk_wall_delta_unverified', 50),
-                         tuple(call.args[0][READ]['reason_code'] or call.args[0][READ]['value']
-                               for call in published.call_args_list))
+        first = 'process_disk_first_window'
+        rejected = 'process_disk_wall_delta_unverified'
+        points = [call.args[0] for call in published.call_args_list]
+        for key, value in ((READ, 50), (WRITE, 100)):
+            self.assertEqual((first, value, value, rejected, value),
+                             tuple(point[key]['reason_code'] or point[key]['value'] for point in points))
+        self.assertEqual([10] * 4, [point[CPU_CAPACITY_KEY]['value'] for point in points[1:]])
         evidence = worker.summary()['wall_delta_rejections']
         self.assertEqual('host_perf_counter_ns', evidence['arrival_clock_domain'])
-        self.assertEqual(250_100_000, evidence['recent'][0]['deviation_ns'])
+        self.assertEqual(1, evidence['count'])
+        self.assertEqual(500_000_001, evidence['recent'][0]['deviation_ns'])
+
+    def test_wall_frame_assembly_accepts_quarter_period_inclusive_and_breaks_baseline_on_overrun(self):
+        worker = self.worker()
+        epoch = 1_700_000_000 * NS
+        assembly_times = (0, 300_000_000, 500_000_000, 500_000_001, 0, 0)
+
+        def read_disk(*args, on_chunk, **kwargs):
+            for index, assembly_ns in enumerate(assembly_times):
+                arrival = (1 + 2 * index) * NS
+                data = wire(snapshot(epoch + arrival, 100 * index, 200 * index, storage_pid=123, wall=True))
+                self.assertTrue(on_chunk('stdout', data[:-5], arrival - assembly_ns))
+                self.assertTrue(on_chunk('stdout', data[-5:], arrival))
+            return CommandResult(('fake',), 0, '', '')
+
+        worker.client.stream_process_disk_io.side_effect = read_disk
+        with patch.object(worker, '_publish', wraps=worker._publish) as published:
+            self.assertEqual('incomplete_transport', worker._segment(APP.encode() + b'\0'))
+        first = 'process_disk_first_window'
+        rejected = 'process_disk_wall_arrival_unverified'
+        points = [call.args[0] for call in published.call_args_list]
+        for key, value in ((READ, 50), (WRITE, 100)):
+            self.assertEqual((first, value, value, rejected, first, value),
+                             tuple(point[key]['reason_code'] or point[key]['value'] for point in points))
+        self.assertEqual(0, worker.summary()['wall_delta_rejections']['count'])
 
     def test_cmdline_read_accepts_long_arguments_and_refuses_matching_prefix(self):
         name = 'org.example.游戏'
@@ -470,7 +501,8 @@ class ProcessDiskTests(unittest.TestCase):
                                              process_ticks=(3 * index, 7 * index),
                                              aggregate_cpu=f'cpu 100 0 30 {300 + 100 * index} 0 0 0 0'))
                         on_chunk('stdout', data[:-4], stamp)
-                        on_chunk('stdout', data[-4:], stamp)
+                        arrival = stamp + (300_000_000 * index if fallback else 0)
+                        on_chunk('stdout', data[-4:], arrival)
                     stop_event.closed.wait(2)
                     return CommandResult(('fake',), -1, '', '', timed_out=True)
 

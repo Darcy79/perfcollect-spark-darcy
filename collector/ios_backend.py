@@ -333,6 +333,10 @@ def _market_name(product_type):
     return next((item.display_name for item in IRECV_DEVICES if item.product_type == product_type), None)
 
 
+class IOSRuntimeRequired(RuntimeError):
+    preparation_action = 'prepare_ios_usb'
+
+
 class IOSBackend:
     """Device preparation shared by the public iOS capture bridge."""
 
@@ -360,6 +364,7 @@ class IOSBackend:
         self.execution = getattr(adapter.transport, 'execution', 'unknown')
         self._device_info = {}
         self._discovery_models = {}
+        self._discovery_versions = {}
 
     def configure_capture_output(self, path):
         self._capture_path = Path(path)
@@ -385,9 +390,9 @@ class IOSBackend:
             details = '；'.join(str(item.get('code', 'unknown')) +
                                (': ' + str(item['name']) if item.get('name') else '') for item in issues[:6])
             executable = (result.get('host') or {}).get('executable', '未获取')
-            raise RuntimeError('iOS运行环境未就绪（不是未检测到手机）：' + details +
+            raise IOSRuntimeRequired('iOS运行环境未就绪（不是未检测到手机）：' + details +
                                '。当前解释器：' + executable +
-                               '。请关闭当前工具，使用项目根目录PerfCollect.exe启动公共工作台及已准备的iOS环境；不要继续使用旧uv进程。')
+                               '。请打开 PerfCollect.exe，在桌面工作台选择 iOS 后点击「准备 iOS 环境」。')
 
     def device_info(self, serial):
         return deepcopy(self._device_info.get(serial))
@@ -412,7 +417,13 @@ class IOSBackend:
                 for d in result['devices']]
         from device_models import populate_models
         populate_models(rows, self._discovery_models, self._discovery_model)
+        online = {row['serial'] for row in rows if row['state'] == 'device'}
+        for serial in self._discovery_versions.keys() - online:
+            del self._discovery_versions[serial]
         for row in rows:
+            version = row.get('os_version') or self._discovery_versions.get(row['serial'])
+            if version:
+                row['os_version'] = version
             if not row.get('market_name'):
                 row['market_name'] = _market_name(row.get('model'))
         return rows
@@ -426,6 +437,7 @@ class IOSBackend:
         reply = runner.run('trust_status', serial, None, threading.Event(), DEVICE_INFO_TIMEOUT_S)
         device = reply['data']['device']
         if device.get('device_id') == serial:
+            self._discovery_versions[serial] = device.get('os_version')
             return device.get('model')
 
     def prepare(self, serial):

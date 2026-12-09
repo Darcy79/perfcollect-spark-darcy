@@ -40,7 +40,9 @@ def run_android_capture(args, on_config_error, _prepared_web=None, _prepared_ser
             raise ValueError("采集配置根节点必须是对象")
         args.interval, args.duration = resolve_capture_timing(args.interval, args.duration, cfg)
         sampler_intervals = load_sampling_intervals(args.sampling_config)
-        validate_probe_options(None if args.cpu_probe == "auto" else args.cpu_probe, args.probe_interval)
+        args.probe_interval = validate_probe_options(
+            None if args.cpu_probe == "auto" else args.cpu_probe, args.probe_interval,
+        )
     except (ValueError, OSError) as e:
         if _prepared_web is not None:
             raise ValueError(f"采集配置错误：{e}") from e

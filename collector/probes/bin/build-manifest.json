@@ -1,17 +1,17 @@
 {
   "source": "perfcollect_cpu_probe.c",
-  "source_sha256": "b12586c790f1d4fe9a3c73634f5169f03d3049da97871dce4db7b18d52f37a4b",
+  "source_sha256": "89b2bcc84e9b80aa3dc6df598264baf5f79687ec29eb8288b7acfa07de0251a9",
   "toolchain": "official Android NDK r30, windows-x86_64",
   "api": 26,
   "test_root": false,
   "artifacts": {
     "perfcollect_cpu_arm64-v8a.elf": {
-      "sha256": "796af3684f16063e3069e406cd41195fdffa1233e2e297ecb0a1e16686c746a1",
-      "bytes": 10816
+      "bytes": 10816,
+      "sha256": "f02db02b22b3ef70d708dc68c722a780fe1b8c9d16277f9dfbbe853573a3d67b"
     },
     "perfcollect_cpu_armeabi-v7a.elf": {
-      "sha256": "de19ac07c6f2a59e2bda1dd17b42a507364a2b714f6372c412d77e32abdbc513",
-      "bytes": 10596
+      "bytes": 10596,
+      "sha256": "a9fe7445623dc06799995c0ab72f628f204cc7d491a8e239bc8cb6549de2d7ed"
     }
   }
 }

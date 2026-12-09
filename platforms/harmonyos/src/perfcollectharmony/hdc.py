@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,12 @@ FAILURE_MARKERS = (
 
 class HdcError(RuntimeError):
     """Raised for local HDC setup or target-selection errors."""
+
+
+class HdcMissingError(HdcError):
+    """No installed tool was found by automatic discovery."""
+
+    preparation_action = 'prepare_harmonyos'
 
 
 @dataclass(frozen=True)
@@ -560,8 +567,25 @@ def _hdc_candidates(environ: Mapping[str, str] | None = None) -> Iterable[Path]:
             yield from sdk_root.glob(pattern)
 
 
-def _validated_hdc(candidates: Iterable[Path]) -> str | None:
+_WINDOWS_TOOL_MANIFEST = Path(__file__).resolve().parents[2] / 'deployment' / 'windows-tool.json'
+
+
+def _managed_hdc_candidates() -> Iterable[Path]:
+    local_app_data = os.environ.get('LOCALAPPDATA')
+    if os.name != 'nt' or not local_app_data:
+        return
+    try:
+        manifest = json.loads(_WINDOWS_TOOL_MANIFEST.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    digest = manifest.get('sha256') if isinstance(manifest, dict) else None
+    if isinstance(digest, str) and re.fullmatch(r'[0-9a-fA-F]{64}', digest):
+        yield Path(local_app_data) / 'PerfCollect' / 'device-tools' / 'harmonyos' / digest.lower() / 'hdc.exe'
+
+
+def _validated_hdc(candidates: Iterable[Path]) -> tuple[str | None, bool]:
     seen: set[str] = set()
+    installed = False
     for candidate in candidates:
         path = candidate.expanduser()
         key = os.path.normcase(os.path.abspath(path))
@@ -570,26 +594,35 @@ def _validated_hdc(candidates: Iterable[Path]) -> str | None:
         seen.add(key)
         if not path.is_file():
             continue
-        result = _default_runner((str(path), "version"), 5.0)
+        installed = True
+        try:
+            result = _default_runner((str(path), "version"), 5.0)
+        except OSError:
+            continue
         if result.ok:
-            return str(path.resolve())
-    return None
+            return str(path.resolve()), installed
+    return None, installed
 
 
 def find_hdc(explicit: str | os.PathLike[str] | None = None) -> str:
-    """Resolve and validate HDC from an argument, PATH or a known SDK layout."""
+    """Resolve HDC from an argument, existing installations or the pinned tool cache."""
     if explicit:
         path = Path(explicit).expanduser()
-        found = _validated_hdc((path,))
+        found, installed = _validated_hdc((path,))
         if found:
             return found
-        if path.is_file():
+        if installed:
             raise HdcError(f"指定的 hdc 无法运行：{path}")
         raise HdcError(f"找不到指定的 hdc：{path}")
-    found = _validated_hdc(_hdc_candidates())
+    found, installed = _validated_hdc(_hdc_candidates())
     if found:
         return found
-    raise HdcError(
+    found, managed_installed = _validated_hdc(_managed_hdc_candidates())
+    if found:
+        return found
+    if installed or managed_installed:
+        raise HdcError("hdc 无法运行：版本探测失败。请检查安装或通过 --hdc 指定可用的 hdc.exe。")
+    raise HdcMissingError(
         "未找到可用的 hdc。请安装 DevEco Studio/Command Line Tools，"
         "或通过 --hdc 指定 hdc.exe。"
     )

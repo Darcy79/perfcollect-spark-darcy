@@ -3,9 +3,19 @@
 import json
 import math
 
-DEFAULT_INTERVALS = {"fps": 0.5, "cpu": 1.0, "mem": 2.0, "net": 1.0, "therm": 2.0}
-# Query backend limits. Faster device-probe modes need their own validation.
-MIN_INTERVALS = {**DEFAULT_INTERVALS, "cpu": 0.3}
+MIN_ANDROID_INTERVAL_S = 0.5
+DEFAULT_INTERVALS = {"fps": MIN_ANDROID_INTERVAL_S, "cpu": 1.0, "mem": 2.0, "net": 1.0, "therm": 2.0}
+# Retain the previous accepted configuration range to migrate legacy CPU JSON at runtime.
+MIN_INTERVALS = {**DEFAULT_INTERVALS, "cpu": MIN_ANDROID_INTERVAL_S}
+_LEGACY_CPU_QUERY_MIN_S = 0.3
+_LEGACY_CPU_PROBE_MIN_S = 0.25
+
+
+def resolve_probe_interval(interval):
+    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or not _LEGACY_CPU_PROBE_MIN_S <= interval <= 60):
+        raise ValueError("探针周期必须在 0.5 到 60 秒之间（兼容旧的 0.25 秒设置）")
+    return max(MIN_ANDROID_INTERVAL_S, float(interval))
 
 
 def resolve_sampling_intervals(overrides=None):
@@ -20,9 +30,10 @@ def resolve_sampling_intervals(overrides=None):
     for key, value in overrides.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{key} 周期必须是数字（秒）")
-        if not MIN_INTERVALS[key] <= value <= 60 or not math.isfinite(value):
+        minimum = _LEGACY_CPU_QUERY_MIN_S if key == "cpu" else MIN_INTERVALS[key]
+        if not minimum <= value <= 60 or not math.isfinite(value):
             raise ValueError(f"{key} 周期必须在 {MIN_INTERVALS[key]} 到 60 秒之间")
-        intervals[key] = float(value)
+        intervals[key] = max(MIN_INTERVALS[key], float(value))
     return intervals
 
 

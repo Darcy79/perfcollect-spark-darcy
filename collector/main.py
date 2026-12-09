@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 from capture_timing import resolve_capture_timing
+from sampling_config import MIN_ANDROID_INTERVAL_S
 
 
 def main(_prepared_web=None, _prepared_serial=None):
@@ -24,7 +25,7 @@ def main(_prepared_web=None, _prepared_serial=None):
     ap.add_argument("--fps-probe", default="auto", help="probe模式的FPS ARM ELF路径，默认auto选择内置产物")
     probe_options.add_argument("--cpu-probe", default="auto", help="CPU 探针 DEX/ARM ELF 路径；默认 auto 按设备ABI选择内置C探针")
     probe_options.add_argument("--no-cpu-probe", dest="cpu_probe", action="store_const", const=None, help="关闭CPU探针，使用ADB查询")
-    ap.add_argument("--probe-interval", type=float, default=0.25, help="设备探针采样周期（秒，默认0.25）")
+    ap.add_argument("--probe-interval", type=float, default=MIN_ANDROID_INTERVAL_S, help="CPU 设备探针采样周期（秒，默认与最快均为0.5）")
     ap.add_argument("--sampling-config", default=None, help="独立指标周期 JSON（秒），不改变报告汇总周期")
     ap.add_argument("--output", default=str(collector_dir / "output"), help="输出目录")
     ap.add_argument("--web", action="store_true", help="启动实时 Web 看板")

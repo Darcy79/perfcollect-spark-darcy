@@ -45,7 +45,7 @@ def smoke(adb, serial, artifact):
             push(folder / "cpu-stat", directory + "/proc/stat")
             def launch():
                 args = ["env", "PERFCOLLECT_PROC_ROOT=" + directory + "/proc", directory + "/probe.elf",
-                        token, "42", "67616d65", "250", directory]
+                        token, "42", "67616d65", "500", directory]
                 command = " ".join("'" + a + "'" for a in args)
                 process = subprocess.Popen(base + ["shell", "-T", command], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",

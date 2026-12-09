@@ -125,18 +125,20 @@ class VersionedDvtProviderFactory(Dvt16ProviderFactory):
                 "timeout_policy": self.timeout_defaults}, cooperative_cancel=True, cooperative_grace_s=4)
 
     def allowed_routes(self):
-        return {"windows_usb_ios16", "windows_usb_rsd_coredevice"}
+        return {"windows_usb_ios16", "windows_usb_rsd_coredevice", "windows_usb_rsd_tunneld"}
 
     def describe(self):
         result = super().describe()
         result.update(production_provider="VersionedDvtProviderFactory", route="windows_usb_versioned",
-                      primary_target="Windows USB iPhone iOS26", rsd_route="owned CoreDeviceProxy userspace TCP; no external daemon",
+                      primary_target="Windows USB iPhone iOS26",
+                      rsd_route="owned CoreDeviceProxy userspace TCP; 17.0-17.3 borrows verified USB from local tunneld",
                       cooperative_grace_s=4, recommended_preflight_timeout_s=30, recommended_read_timeout_s=30,
                       owned_rsd_close_budget_s=2,
-                      external_services_policy="never adopt/stop user tunneld or kernel tunnels",
-                      version_matrix={"16.x": "legacy DVT compatibility", "17.0-17.3.x": "blocked_no_unprivileged_usb_coredevice_route",
+                      external_services_policy="17.0-17.3 USB only: reads local tunneld listing; never starts/stops daemon or tunnel",
+                      version_matrix={"16.x": "legacy DVT compatibility", "17.0-17.3.x": "experimental_verified_local_usb_tunneld",
                           "17.4+": "feature_gated_coredevice_tcp", "18.0-18.1": "feature_gated_coredevice_tcp",
                           "18.2+": "feature_gated_tcp_only_no_quic", "26.x": "primary_feature_gated_coredevice_tcp",
+                          "27.x": "experimental_usb_coredevice_with_ddi_gate",
                           "other_major_or_unknown": "refused"})
         result["native_cpu_probe"] = {"enabled":self.native_cpu_probe, "field":"cpuUsage",
              "availability":"device_schema_and_native_value_unverified", "normalized_metric":False,

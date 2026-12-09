@@ -33,12 +33,18 @@ class VersionRoutingTests(unittest.TestCase):
 
     def test_explicit_version_groups_not_unbounded_major_comparison(self):
         for version, route in (("16.7.10", "windows_usb_ios16"), ("17.4", "windows_usb_rsd_coredevice"),
+                               ("17.0", "windows_usb_rsd_tunneld"), ("17.3.1", "windows_usb_rsd_tunneld"),
                                ("17.7.2", "windows_usb_rsd_coredevice"), ("18.0", "windows_usb_rsd_coredevice"),
                                ("18.2", "windows_usb_rsd_coredevice"), ("26.0", "windows_usb_rsd_coredevice"),
-                               ("26.1", "windows_usb_rsd_coredevice"), ("26.5", "windows_usb_rsd_coredevice")):
+                               ("26.1", "windows_usb_rsd_coredevice"), ("26.5", "windows_usb_rsd_coredevice"),
+                               ("27.0", "windows_usb_rsd_coredevice"), ("27.3.1", "windows_usb_rsd_coredevice")):
             self.assertEqual(version_route({"DeviceClass": "iPhone", "ProductVersion": version})["route"], route)
-        for version in ("17.0", "17.3.1", "19.0", "25.0", "27.0", "26.0 beta", None):
+        for version in ("19.0", "25.0", "28.0", "27.0 beta", "26.0 beta", None):
             with self.assertRaises(TransportError): version_route({"DeviceClass": "iPhone", "ProductVersion": version})
+        for version in ("17.3.1", "27.0"):
+            values = {"DeviceClass": "iPhone", "ProductVersion": version}
+            self.assertEqual(version_route(values)["support_status"], "experimental_device_unverified")
+            with self.assertRaises(TransportError): version_route(values, connection_type="Network")
         with self.assertRaises(TransportError): version_route({"DeviceClass": "iPhone", "ProductVersion": "26.0"}, "ios16")
 
     def test_ios26_end_to_end_api_identity_byte_schema_and_close_order(self):

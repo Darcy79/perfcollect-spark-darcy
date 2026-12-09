@@ -140,7 +140,7 @@ int main(int argc,char **argv) {
     }
     layer[hn/2]=0;
     char *end=NULL; errno=0; long period=strtol(argv[3],&end,10);
-    if(errno || !argv[3][0] || *end || period<250 || period>60000) return 2;
+    if(errno || !argv[3][0] || *end || period<500 || period>60000) return 2;
     signal(SIGINT,stop_signal);signal(SIGTERM,stop_signal);signal(SIGPIPE,SIG_IGN);
     if(fcntl(0,F_SETFL,O_NONBLOCK)<0 || fcntl(1,F_SETFL,O_NONBLOCK)<0) return 3;
     heartbeat=now_ns(); atexit(cleanup);

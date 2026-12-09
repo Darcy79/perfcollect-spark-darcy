@@ -879,6 +879,7 @@ if (typeof computeCompleteness !== 'function') {
   eq((at(big,3)??null)===null,true,'分级缺失没有虚构 BigJank');
   eq(opt.dataZoom.some(z=>[].concat(z.xAxisIndex??0).join(',')==='0'),true,'缩放指向折线和次数柱共同的时间轴');
   eq([normal,big,total].every(s=>at(s,2)===null) && opt.series.every(s=>s.type!=='custom'),true,'缺少卡顿次数的窗口留白');
+  eq([].concat(opt.xAxis).every(axis=>axis.axisPointer.triggerEmphasis===false),true,'帧率图时间指针保留读数并关闭高亮');
   const hover=t=>opt.tooltip.formatter([{axisValue:t}]);
   eq(hover(2).includes('Jank —，其中 BigJank —') && hover(1).includes('Jank 0 次，其中 BigJank 0 次'),true,'空白窗口的气泡区分缺测和有效零次');
   eq(series('frame-fps').data.find(([sec])=>sec===2)[1],60,'同窗卡顿计数缺失时保留独立有效的帧率观测');
@@ -1249,6 +1250,22 @@ const actionChecks = [];
     connect(d, transport ? {serial:'A',transport,state:'device'} : null, mode, pending, platform, caps);
     return d.nodes;
   }
+  for (const [model, os_version, mode, blocked, hint] of [
+    ['iPhone', '17.3.1', 'usb', false, 'USB'],
+    ['iPhone', '17.4', 'usb', false, 'USB'],
+    ['iPhone', '26.6.1', 'usb', false, 'USB'],
+    ['iPhone', '27.0', 'usb', false, 'USB'],
+    ['iPhone', '27.0', 'wifi', false, 'USB'],
+    ['iPhone', '28.0', 'usb', true, '尚未支持'],
+    ['iPad', '27.0', 'usb', true, '尚未支持'],
+  ]) {
+    const deviceDom = dom();
+    deviceDom.getElementById('cp-device').value = 'A';
+    connect(deviceDom, {serial:'A', transport:'usb', state:'device', model, os_version}, mode, false, 'ios');
+    const action = deviceDom.nodes[mode === 'usb' ? 'cp-usb' : 'cp-wifi'];
+    eq([action.disabled, deviceDom.nodes['cp-guide'].textContent.includes(hint)].join(), [blocked, true].join(),
+      model + ' ' + os_version + ' ' + mode + ' 采集入口与提示一致');
+  }
   let nodes = connection('usb','usb');
   eq(nodes['cp-usb'].disabled, false, 'USB可直接继续');
   eq(nodes['cp-wifi'].hidden, true, 'USB未选择无线时隐藏准备动作');
@@ -1462,10 +1479,10 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   const api=window.PerfCharts;
   const original={makeChart:api.makeChart,initSortable:api.initSortable,enableLink:api.enableLink};
   function element(tag) {
-    const e={tag,style:{},children:[],textContent:'',setAttribute(){},replaceChildren(){this.children=[];},appendChild(child){this.children.push(child);child.parentNode=this;return child;}};
+    const e={tag,style:{},classList:{add(){},remove(){},toggle(){}},children:[],textContent:'',setAttribute(){},replaceChildren(){this.children=[];},appendChild(child){this.children.push(child);child.parentNode=this;return child;}};
     nodes.push(e);return e;
   }
-  globalThis.document={createElement:element};
+  globalThis.document={createElement:element,getElementById(){return null;}};
   globalThis.echarts={disconnect(){},registerPostUpdate(){}};
   api.makeChart=id=>{const c={id,options:[],setOption(o){this.options.push(o);},dispatchAction(){},resize(){},dispose(){},getZr(){return {on(){}};},on(event,fn){this[event]=fn;}};charts.push(c);return c;};
   api.initSortable=()=>{};api.enableLink=()=>{};
@@ -1611,8 +1628,8 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     // A live source can temporarily lose all readings or gain a descriptor and
     // rebuild its cards. Restore the preference in the new chart's first draw.
     function latestDisk() { return charts.findLast(c=>c.id.endsWith('io_process_disk_read_bytes_per_second-plot')); }
-    function renderResources(session, descriptors, points) {
-      window.PerfPlatformCards.render(root,descriptors,points,1,'s',[],false,session,'ios');
+    function renderResources(session, descriptors, points, history=false) {
+      window.PerfPlatformCards.render(root,descriptors,points,1,'s',[],history,session,'ios',history);
     }
     const frameKey='frame_time.enqueue_p95_ms', frameMetrics={[frameKey]:{unit:'ms',scope:'process',
       view:{version:1,label:'入列帧时间 P95',group:'帧时间',color:'#abcdef',summary:[]}}};
@@ -1639,23 +1656,26 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     let visibility;
     try {
       globalThis.IntersectionObserver=class {
-        constructor(onChange){visibility=onChange;} observe(){} disconnect(){}
+        constructor(onChange){visibility=onChange;} observe(target){visibility([{target,isIntersecting:true}]);} disconnect(){}
       };
       api.makeChart=id=>{
         const chart=makeTestChart(id),handlers={};
         chart.getZr=()=>({on:(event,callback)=>{handlers[event]=callback;}});
         chart.containPixel=()=>true;
         chart.convertFromPixel=(_,x)=>x;
+        chart.hasLock=()=>!!handlers.click;
         chart.clickAt=x=>handlers.click({offsetX:x,offsetY:0});
         return chart;
       };
       const writeOnly=resourcePoints.map(p=>({...p,values:{...p.values,[readKey]:null}}));
-      renderResources('lazy-pin',resources,writeOnly);
+      renderResources('live-no-pin',resources,writeOnly);
+      eq(latestDisk().hasLock(),false,'实时磁盘卡不注册锁点');
+      renderResources('lazy-pin',resources,writeOnly,true);
       const disk=latestDisk(), card=nodes.findLast(el=>el.id===disk.id.slice(0,-5));
       const snapshot=nodes.findLast(el=>el.className==='pin-snapshot platform-pin-snapshot');
       snapshot.classList={toggle(){}};
       visibility([{target:card,isIntersecting:false}]);
-      renderResources('lazy-pin',resources,resourcePoints);
+      renderResources('lazy-pin',resources,resourcePoints,true);
       charts.findLast(c=>c.id.endsWith('cpu_system_total_pct-plot')).clickAt(2);
       eq(disk.options.at(-1).series.map(s=>s.id).join(','),writeKey,'屏外磁盘图未重绘时仅给已绘的写入序列锁线');
       visibility([{target:card,isIntersecting:true}]);
@@ -1667,7 +1687,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
         {time:2,values:{[readKey]:null,[writeKey]:1500000}},
         {time:2.1,values:{'cpu.system_total_pct':22}}
       ].map(p=>({...p,observation_mode:'metric_update'}));
-      renderResources('lazy-pin',resources,sparse);
+      renderResources('lazy-pin',resources,sparse,true);
       const cpu=charts.findLast(c=>c.id.endsWith('cpu_system_total_pct-plot'));
       cpu.clickAt(.2);
       eq(snapshot.innerHTML.includes('0.5 MB/s')&&snapshot.innerHTML.includes('0 MB/s')&&snapshot.innerHTML.includes('（0 秒）'),true,'锁定异步 CPU 事件时磁盘使用气泡读数并注明观测时刻');

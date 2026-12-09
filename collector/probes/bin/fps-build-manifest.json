@@ -1,17 +1,17 @@
 {
   "source": "perfcollect_fps_probe.c",
-  "source_sha256": "c7d4f126dfe545d7f711943c26e1aae25a23e6a5b02c46ad6bd2a2968274e2af",
+  "source_sha256": "c17c36c808c808827ebb9d9e7b729b1e4511c7447be4380a2df74cd5264de999",
   "toolchain": "official Android NDK r30, windows-x86_64",
   "api": 26,
   "test": false,
   "artifacts": {
     "perfcollect_fps_arm64-v8a.elf": {
       "bytes": 11168,
-      "sha256": "a96bf8c4c8f09c7196c0c5ba2f1ef0663a26da8593e8e82e49b6e97ec650ba66"
+      "sha256": "2fd16a4a5eada952d8e60247efa283230f88065ce34109557a7d7f04f9a221a7"
     },
     "perfcollect_fps_armeabi-v7a.elf": {
       "bytes": 10804,
-      "sha256": "ddf3ede64a3cdc7d7084979c8a5ed0c97de4406391b5a3be79d148643521fc66"
+      "sha256": "c8af9627ad6dda6a9ce2165cdf9d7a3037d0c8d179c2d53a811fedbb061e4d5e"
     }
   }
 }

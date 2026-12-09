@@ -2,8 +2,8 @@
 
 Input/output are bounded JSON, never a shell command; SDK stdout is redirected to stderr.
 Only explicit USB RemotePairing preparation may create a pairing record.
-A selected route may open a worker-owned userspace tunnel.
-No DDI mount, developer-mode change, application launch or external tunnel adoption.
+A selected route may open a worker-owned userspace tunnel or borrow verified USB from local tunneld.
+No DDI mount, developer-mode change, application launch or daemon lifecycle operations.
 """
 import asyncio
 import contextlib

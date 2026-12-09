@@ -8,7 +8,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from perfcollectharmony.hdc import CommandResult, HdcClient, HdcError, find_hdc, parse_targets
+from perfcollectharmony.hdc import CommandResult, HdcClient, HdcError, HdcMissingError, find_hdc, parse_targets
 
 
 class HdcParsingTests(unittest.TestCase):
@@ -106,6 +106,58 @@ class HdcSelectionTests(unittest.TestCase):
 
 
 class HdcDiscoveryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows-only managed tool path')
+    def test_managed_hdc_uses_only_pinned_directory_and_existing_installation_wins(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            digest = 'a' * 64
+            cache = root / 'PerfCollect' / 'device-tools' / 'harmonyos'
+            pinned = cache / digest / 'hdc.exe'
+            unpinned = cache / ('b' * 64) / 'hdc.exe'
+            unpinned.parent.mkdir(parents=True)
+            unpinned.touch()
+            manifest = root / 'windows-tool.json'
+            manifest.write_text('{"sha256":"../elsewhere"}', encoding='utf-8')
+            existing = root / 'existing.exe'
+            with (mock.patch.dict(os.environ, {'LOCALAPPDATA': str(root)}, clear=True),
+                  mock.patch('perfcollectharmony.hdc._WINDOWS_TOOL_MANIFEST', manifest),
+                  mock.patch('perfcollectharmony.hdc._hdc_candidates', return_value=()),
+                  mock.patch('perfcollectharmony.hdc._default_runner',
+                             return_value=CommandResult(('fake',), 0, 'Ver: synthetic', '')) as run):
+                with self.assertRaises(HdcMissingError) as missing:
+                    find_hdc()
+                self.assertEqual('prepare_harmonyos', missing.exception.preparation_action)
+                run.assert_not_called()
+                manifest.write_text(f'{{"sha256":"{digest}"}}', encoding='utf-8')
+                pinned.parent.mkdir()
+                pinned.touch()
+                self.assertEqual(str(pinned.resolve()), find_hdc())
+                run.assert_called_once_with((str(pinned), 'version'), 5.0)
+                existing.touch()
+                run.reset_mock()
+                with mock.patch('perfcollectharmony.hdc._hdc_candidates', return_value=(existing,)):
+                    self.assertEqual(str(existing.resolve()), find_hdc())
+                run.assert_called_once_with((str(existing), 'version'), 5.0)
+
+    def test_explicit_path_never_falls_back_and_unusable_installation_is_not_missing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / 'configured.exe'
+            with (mock.patch('perfcollectharmony.hdc._hdc_candidates', return_value=(path,)) as existing,
+                  mock.patch('perfcollectharmony.hdc._managed_hdc_candidates', return_value=()) as managed,
+                  mock.patch('perfcollectharmony.hdc._default_runner', side_effect=OSError('synthetic invalid binary'))):
+                with self.assertRaisesRegex(HdcError, '找不到指定') as missing:
+                    find_hdc(path)
+                self.assertIsNone(getattr(missing.exception, 'preparation_action', None))
+                path.touch()
+                with self.assertRaisesRegex(HdcError, '指定的 hdc 无法运行') as invalid:
+                    find_hdc(path)
+                self.assertIsNone(getattr(invalid.exception, 'preparation_action', None))
+                existing.assert_not_called()
+                managed.assert_not_called()
+                with self.assertRaisesRegex(HdcError, '版本探测失败') as invalid:
+                    find_hdc()
+                self.assertIsNone(getattr(invalid.exception, 'preparation_action', None))
+
     def test_find_hdc_from_deveco_path_and_validate_version(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             deveco = Path(temp_dir) / "DevEco Studio"

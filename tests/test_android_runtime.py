@@ -71,7 +71,7 @@ class TestAndroidRuntime(unittest.TestCase):
         runtime.start_workers()
         self.assertEqual(fixture.trace[:3], ["log-start", "samplers-start", "cpu-start"])
         self.assertEqual(fixture.scheduler_factory.call_args.args[3], {"fps": .5, "mem": 2, "net": 1, "therm": 2})
-        self.assertEqual(fixture.cpu_factory.call_args.args[4:7], ("cpu.elf", .25, 1))
+        self.assertEqual(fixture.cpu_factory.call_args.args[4:7], ("cpu.elf", .5, 1))
         finalizers = fixture.scheduler_factory.call_args.kwargs["worker_finalizers"]
         self.assertEqual(set(finalizers), {"fps"})
         finalizers["fps"]()

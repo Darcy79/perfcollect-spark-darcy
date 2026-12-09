@@ -48,6 +48,15 @@ class TestSamplingConfig(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 resolve_sampling_intervals({key: value})
 
+    def test_legacy_cpu_override_clamps_without_rewriting_the_config(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sampling.json"
+            content = '{"cpu": 0.3, "fps": 0.75}'
+            path.write_text(content, encoding="utf-8")
+            intervals = load_sampling_intervals(path)
+            self.assertEqual((intervals["cpu"], intervals["fps"]), (.5, .75))
+            self.assertEqual(path.read_text(encoding="utf-8"), content)
+
     def test_read_only_bom_config_and_failures(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "sampling.json"

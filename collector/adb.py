@@ -7,11 +7,15 @@ adb 定位策略：依次探测候选路径，用 `adb version` 验证可用性�
   2) 环境变量 ANDROID_HOME 下的 platform-tools/adb.exe
   3) 当前用户目录下的 platform-tools/adb.exe
   4) PATH 中的 adb
+  5) 当前版本 manifest 锁定的 PerfCollect 托管 ADB
 这样即使 PATH 里的 adb 损坏（如误复制进 System32 导致 DLL 加载失败），
 也能自动切换到可用的那份。
 """
 
+import json
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -19,6 +23,38 @@ import time
 
 class AdbError(Exception):
     """ADB 相关错误，带用户可读的中文信息。"""
+
+
+class AdbToolMissing(AdbError):
+    """No runnable ADB was found during tool discovery."""
+
+    preparation_action = "prepare_android"
+
+    def __init__(self):
+        super().__init__(
+            "未找到可用的 ADB。请在桌面准备页安装 Android 工具，"
+            "或将已解压的 Android SDK Platform-Tools 加入 PATH。"
+        )
+
+
+_WINDOWS_TOOL_MANIFEST = (
+    Path(__file__).resolve().parent.parent / "platforms" / "android" / "deployment" / "windows-tool.json"
+)
+
+
+def _managed_adb_path():
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if os.name != "nt" or not local_app_data:
+        return None
+    try:
+        with _WINDOWS_TOOL_MANIFEST.open(encoding="utf-8") as manifest:
+            data = json.load(manifest)
+    except (OSError, ValueError):
+        return None
+    digest = data.get("sha256") if isinstance(data, dict) else None
+    if not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
+        return None
+    return str(Path(local_app_data) / "PerfCollect" / "device-tools" / "android" / digest / "adb.exe")
 
 
 # 瞬时通道错误特征（对异常文本做小写包含匹配）：adb 链路抖动，重试可能恢复。
@@ -31,16 +67,20 @@ _TRANSIENT_ERRORS = (
 )
 
 
+def _adb_candidates():
+    yield r"C:\platform-tools\adb.exe"
+    android_home = os.environ.get("ANDROID_HOME")
+    if android_home:
+        yield os.path.join(android_home, "platform-tools", "adb.exe")
+    yield os.path.expanduser(r"~\platform-tools\adb.exe")
+    yield shutil.which("adb")
+    yield _managed_adb_path()
+
+
 def _find_adb():
     """返回第一个可用的 adb 绝对路径；全失败返回 None。"""
-    candidates = [
-        r"C:\platform-tools\adb.exe",
-        (os.environ.get("ANDROID_HOME", "") or "") + r"\platform-tools\adb.exe",
-        os.path.expanduser(r"~\platform-tools\adb.exe"),
-        shutil.which("adb") or "",
-    ]
     seen = set()
-    for path in candidates:
+    for path in _adb_candidates():
         if not path or path in seen:
             continue
         seen.add(path)
@@ -62,12 +102,7 @@ class Adb:
     def __init__(self, serial=""):
         self.adb = _find_adb()
         if not self.adb:
-            raise AdbError(
-                "未找到可用的 adb。\n"
-                "请下载 Android SDK Platform-Tools 并解压到 C:\\platform-tools：\n"
-                "https://dl.google.com/android/repository/platform-tools-latest-windows.zip\n"
-                "（或把解压出的 adb.exe 所在目录加入 PATH）"
-            )
+            raise AdbToolMissing()
         self.serial = ""
         self._base = [self.adb]
         if serial:

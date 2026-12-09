@@ -61,7 +61,8 @@ class TestCpuProbeProtocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "classes.dex"
             path.write_bytes(b"dex\n035\x00payload")
-            validate_probe_options(path, .25)
+            self.assertEqual(validate_probe_options(path, .25), .5)
+            self.assertEqual(validate_probe_options(path, .8), .8)
             for interval in (0, .1, float("nan"), float("inf"), 61):
                 with self.assertRaises(ValueError):
                     validate_probe_options(path, interval)

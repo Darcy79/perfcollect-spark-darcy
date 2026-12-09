@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Optional CPU stream backend: owned deployment, bounded transport and fallback."""
 import json
-import math
 from pathlib import Path
 import queue
 import subprocess
@@ -10,6 +9,7 @@ import time
 import uuid
 
 from sampling import sample_metric_once
+from sampling_config import MIN_ANDROID_INTERVAL_S, resolve_probe_interval
 
 
 class ProbeError(RuntimeError):
@@ -17,10 +17,10 @@ class ProbeError(RuntimeError):
 
 
 def validate_probe_options(path, interval):
-    if not math.isfinite(interval) or not .25 <= interval <= 60:
-        raise ValueError("探针周期必须在 0.25 到 60 秒之间")
+    interval = resolve_probe_interval(interval)
     if path:
         probe_artifact_kind(path)
+    return interval
 
 
 def probe_artifact_kind(path):
@@ -138,7 +138,7 @@ class ProbeTransport:
         self.adb, self.artifact_path = adb, str(Path(dex_path).resolve())
         self.implementation = None
         self.remote_filename = "probe.dex"
-        self.pid, self.name, self.interval = pid, name, interval
+        self.pid, self.name, self.interval = pid, name, resolve_probe_interval(interval)
         self.token = uuid.uuid4().hex
         self.directory = "/data/local/tmp/perfcollect_cpu_" + self.token
         self.process = None
@@ -265,12 +265,13 @@ class CpuProbeWorker:
     def __init__(self, session, target_context, mailbox, adb, path, interval,
                  fallback_interval, writer, transport_factory=ProbeTransport):
         self.session, self.context, self.mailbox = session, target_context, mailbox
-        self.adb, self.path, self.interval = adb, path, interval
-        self.fallback_interval, self.writer = fallback_interval, writer
+        self.adb, self.path, self.interval = adb, path, resolve_probe_interval(interval)
+        self.fallback_interval = max(MIN_ANDROID_INTERVAL_S, fallback_interval)
+        self.writer = writer
         self.transport_factory = transport_factory
         self._lock = threading.Lock()
         self._status = {"requested": "device_cpu_probe", "active": "starting", "probe_samples": 0, "query_samples": 0,
-                        "probe_interval_s": interval, "query_interval_s": fallback_interval}
+                        "probe_interval_s": self.interval, "query_interval_s": self.fallback_interval}
         self._fatal = None
 
     def snapshot(self):

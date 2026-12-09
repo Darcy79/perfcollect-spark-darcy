@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 32; i++) if (hex_digit(argv[1][i]) < 0) return 2;
     uint64_t pid_value, period;
     if (!number(argv[2], argv[2] + strlen(argv[2]), &pid_value) || !pid_value || pid_value > INT_MAX
-        || !number(argv[4], argv[4] + strlen(argv[4]), &period) || period < 250 || period > 60000) return 2;
+        || !number(argv[4], argv[4] + strlen(argv[4]), &period) || period < 500 || period > 60000) return 2;
     size_t hex_length = strlen(argv[3]);
     if (!hex_length || hex_length > 1024 || hex_length % 2) return 2;
     unsigned char expected[512];

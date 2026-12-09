@@ -19,6 +19,51 @@ from web import WebServer
 
 
 class DesktopLifecycleTests(unittest.TestCase):
+    def test_prepare_ios_keeps_workstation_until_checked_service_is_ready(self):
+        for success in (False, True):
+            with self.subTest(success=success), tempfile.TemporaryDirectory() as folder:
+                host = Desktop(folder, Path(folder))
+                old = host.capture = Mock(port=8001)
+                host.window = Mock()
+                host.window.get_current_url.return_value = 'http://127.0.0.1:8001/?desktop=1'
+                new = Mock()
+                new.wait_ready.return_value = {'port': 8002}
+                responses = {'/api/status': {'phase':'prepare'}, '/api/preparation': {
+                    'platform':'ios', 'preparation_action':'prepare_ios_usb'},
+                    '/api/platform?platform=ios': {'ok':success}}
+                with patch('desktop.request', side_effect=lambda port, path, **kw: responses[path]), \
+                     patch('desktop.subprocess.run'), patch.dict(os.environ, SystemRoot='C:/Windows'), \
+                     patch('desktop.subprocess.CREATE_NO_WINDOW', 0, create=True), \
+                     patch('desktop.capture_environment', return_value=('python', {'PERFCOLLECT_IOS_PYTHON':'python'})), \
+                     patch.object(host, 'new_capture_service', return_value=new):
+                    self.assertEqual(host.prepare_ios_usb()['ok'], success)
+                self.assertIs(host.capture, new if success else old)
+                (old if success else new).stop.assert_called_once()
+                (new if success else old).stop.assert_not_called()
+
+    def test_ios_usb_device_preparation_is_bound_to_current_usb_selection(self):
+        row = {'serial':'usb-A', 'state':'device', 'transport':'usb'}
+        with tempfile.TemporaryDirectory() as directory:
+            host = Desktop(directory, Path(directory))
+            host.capture = Mock(port=8001)
+            host.window = Mock()
+            host.window.get_current_url.return_value = 'http://127.0.0.1:8001/'
+            snapshot = {'platform':'ios', 'devices':[row]}
+            responses = {'/api/status':{'phase':'prepare'}, '/api/preparation':snapshot}
+            environment = {'PERFCOLLECT_IOS_PYTHON':'selected-python'}
+            with patch('desktop.request', side_effect=lambda port, path, **kw: responses[path]), \
+                 patch('desktop.capture_environment', return_value=('selected-python', environment)), \
+                 patch('desktop.subprocess.run') as run:
+                run.return_value = Mock(returncode=0, stdout='{"ok":true}')
+                self.assertFalse(host.prepare_ios_device('unselected')['ok'])
+                run.assert_not_called()
+                self.assertTrue(host.prepare_ios_device('usb-A')['ok'])
+                args = run.call_args.args[0]
+                self.assertEqual(args[0], 'selected-python')
+                self.assertEqual(args[args.index('--udid') + 1], 'usb-A')
+                run.return_value = Mock(returncode=1, stdout='{"ok":false,"error":"授权已取消"}')
+                self.assertEqual(host.prepare_ios_device('usb-A'), {'ok':False,'error':'授权已取消'})
+
     def test_shutdown_survives_late_capture_callback(self):
         server = WebServer()
         prepare, capture = Mock(), Mock()

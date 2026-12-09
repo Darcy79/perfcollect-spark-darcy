@@ -33,7 +33,11 @@ def configure_sampling(adb, *, cpu_probe, fps_probe, fps_query_mode,
                        probe_interval, sampler_intervals, report_interval, connection):
     """Android 探针选择与回退声明；不启动 worker、不创建输出、不修改 CLI 参数。"""
     from cpu_probe import select_cpu_probe
-    from sampling_config import sampling_descriptor
+    from sampling_config import MIN_ANDROID_INTERVAL_S, resolve_probe_interval, sampling_descriptor
+
+    probe_interval = resolve_probe_interval(probe_interval)
+    sampler_intervals = {key: max(MIN_ANDROID_INTERVAL_S, interval)
+                         for key, interval in sampler_intervals.items()}
 
     probe_selection = select_cpu_probe(adb, cpu_probe)
     cpu_path = probe_selection["path"]

@@ -129,6 +129,8 @@ class Preparation:
                 return False, "请先停止并返回连接准备页"
             self.platform = platform
             self.generation += 1
+            self.state.pop('preparation_action', None)
+            self.state.pop('tool_offer', None)
             self.state.update(devices=[], message="正在检测所选系统的设备…")
             self.platforms[platform].reset()
         self.web.detach_device_services()
@@ -151,6 +153,8 @@ class Preparation:
                 if generation == self.generation and self.accepting and not self.busy:
                     self._scanned_generation = generation
                     self.state["devices"] = devices
+                    self.state.pop('preparation_action', None)
+                    self.state.pop('tool_offer', None)
                     if message is not None:
                         self.state["message"] = message
         except Exception as exc:
@@ -158,6 +162,11 @@ class Preparation:
                 if generation == self.generation and self.accepting and not self.busy:
                     self._scanned_generation = generation
                     self.state["devices"] = []
+                    self.state["preparation_action"] = getattr(exc, 'preparation_action', None)
+                    self.state.pop('tool_offer', None)
+                    if self.state['preparation_action'] == 'prepare_' + platform:
+                        from desktop_device_tools import public_tool_offer
+                        self.state['tool_offer'] = public_tool_offer(platform)
                     self.state["message"] = str(exc)
         finally:
             with self.lock:

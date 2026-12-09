@@ -5,6 +5,8 @@ import re
 from .transport import TransportError
 
 DVT_SERVICE = "com.apple.instruments.dtservicehub"
+IOS27_DDI_HINT = ("iOS 27 实验性 USB 路径缺少可用的 DVT 开发服务。请在兼容的 Xcode 中准备与设备系统匹配的"
+                  "开发者磁盘映像（DDI），再重新连接。")
 
 
 def version_route(values, policy="auto", *, connection_type="USB"):
@@ -28,18 +30,20 @@ def version_route(values, policy="auto", *, connection_type="USB"):
     if policy == "ios16":
         raise TransportError("unsupported_version", "Explicit legacy iOS16 factory cannot open this version; select versioned factory")
     if major == 17 and minor < 4:
-        raise TransportError("unsupported_version", "iOS17.0-17.3.x lacks USB CoreDeviceProxy; Windows privileged/RemotePairing path is not enabled; no automatic setup",
-             evidence={"gate":"unprivileged_usb_route_unavailable", "alternate_route":"privileged_or_remote_pairing_not_enabled",
-                       "administrator_action_taken":False})
+        return {"route": "windows_usb_rsd_tunneld", "version_group": "17.0-17.3_usb_tunneld",
+                "transport_owner": "external_local_tunneld", "protocol": "not_reported_by_daemon",
+                "daemon_setup_protocol": "QUIC",
+                "support_status": "experimental_device_unverified"}
     groups = {17: "17.4+_coredevice_usb", 18: "18.0-18.1_tcp_usb" if minor < 2 else "18.2+_tcp_only_usb",
-              26: "26.x_primary_coredevice_usb"}
+              26: "26.x_primary_coredevice_usb", 27: "27.x_coredevice_usb_experimental"}
     if major not in groups:
-        raise TransportError("unsupported_version", "Unreviewed iOS family; enabled groups are 16.x,17.4+,18.x,26.x with service/identity/schema gates")
+        raise TransportError("unsupported_version", "Unreviewed iOS family; USB route groups are 16.x, 17.x, 18.x, 26.x and experimental 27.x")
     return {"route": "windows_usb_rsd_coredevice", "version_group": groups[major],
-            "transport_owner": "tool_owned_in_process", "protocol": "TCP", "support_status": "feature_gated_device_unverified"}
+            "transport_owner": "tool_owned_in_process", "protocol": "TCP",
+            "support_status": "experimental_device_unverified" if major == 27 else "feature_gated_device_unverified"}
 
 
-def validate_rsd_identity(rsd, serial, connection_type):
+def validate_rsd_identity(rsd, serial, connection_type, *, usb_interface_index=None):
     peer = getattr(rsd, "peer_info", None)
     props = peer.get("Properties") if isinstance(peer, dict) else None
     services = peer.get("Services") if isinstance(peer, dict) else None
@@ -47,22 +51,32 @@ def validate_rsd_identity(rsd, serial, connection_type):
         raise TransportError("protocol_error", "RSD handshake lacks Properties/Services")
     if getattr(rsd, "udid", None) != serial or props.get("UniqueDeviceID") != serial:
         raise TransportError("device_unavailable", f"RSD UDID differs from selected {connection_type} device")
-    if getattr(rsd, "is_in_process_tunnel", False) is not True:
+    if usb_interface_index is not None:
+        if (connection_type != "USB" or type(usb_interface_index) is not int or not 0 < usb_interface_index < 2**32
+                or getattr(rsd, "is_in_process_tunnel", None) is not False):
+            raise TransportError("protocol_error", "Expected an RSD connection on the verified local USB tunneld route")
+    elif getattr(rsd, "is_in_process_tunnel", False) is not True:
         raise TransportError("protocol_error", f"Expected owned in-process {connection_type} userspace tunnel")
     return props, services
 
 
-def validate_rsd(rsd, serial, lockdown_values, *, connection_type="USB"):
-    props, services = validate_rsd_identity(rsd, serial, connection_type)
+def validate_rsd(rsd, serial, lockdown_values, *, connection_type="USB", usb_interface_index=None):
+    props, services = validate_rsd_identity(rsd, serial, connection_type, usb_interface_index=usb_interface_index)
     for remote_key, lockdown_key in (("OSVersion", "ProductVersion"), ("BuildVersion", "BuildVersion"), ("ProductType", "ProductType")):
         actual, expected = props.get(remote_key), lockdown_values.get(lockdown_key)
         if not isinstance(actual, str) or not actual or actual != expected:
             raise TransportError("device_unavailable", f"RSD/{connection_type} version/build/product mismatch or missing: " + remote_key)
+    if connection_type == "USB" and props["OSVersion"].startswith("27.") and DVT_SERVICE not in services:
+        raise TransportError("service_unavailable",
+            IOS27_DDI_HINT,
+            evidence={"phase": "rsd_service", "required_service": DVT_SERVICE, "ddi_mounted": None})
     port = require_dvt_service(services)
     return {"identity_verified": True, "properties": {key: props[key] for key in
             ("UniqueDeviceID", "OSVersion", "BuildVersion", "ProductType")}, "required_service": DVT_SERVICE,
             "port": port, "evidence_scope": "required RSD identity/service projection; not full handshake wire bytes",
-            "ownership": "tool_owned_in_process; no external daemon adopted"}
+            "ownership": ("borrowed_local_usb_tunneld; worker owns only its RSD client" if usb_interface_index is not None
+                          else "tool_owned_in_process; no external daemon adopted"),
+            **({"verified_usb_interface_index": usb_interface_index} if usb_interface_index is not None else {})}
 
 
 def require_dvt_service(services):
@@ -140,11 +154,12 @@ class OwnedUsbRsd(OwnedUserspaceRsd):
 
     async def open_provider(self):
         self.service = await self.client.start_lockdown_service(self.proxy_class.SERVICE_NAME)
-        if self.connection_type == "Network":
+        version = self.client.all_values.get("ProductVersion", "") if hasattr(self.client, "all_values") else ""
+        if self.connection_type == "Network" or (isinstance(version, str) and version.startswith("27.")):
             mux_device = getattr(self.service, "mux_device", None)
             if (getattr(mux_device, "connection_type", None) != self.connection_type
                     or getattr(mux_device, "serial", None) != self.serial):
-                raise TransportError("device_unavailable", "CoreDeviceProxy connection differs from the selected Network device")
+                raise TransportError("device_unavailable", f"CoreDeviceProxy connection differs from the selected {self.connection_type} device")
         return self.proxy_class(self.service, self.serial)
 
 
@@ -186,4 +201,28 @@ def load_owned_rsd(client, budget, *, connection_type="USB"):
     install_rsd_guards(*bindings[:-1], budget)
     owner = OwnedUsbRsd(client, userspace, tunnels.CoreDeviceTunnelProxy, connection_type=connection_type)
     owner.dependencies = dependencies
+    return owner
+
+
+def rsd_handshake_only_type(base):
+    class HandshakeRsd(base):
+        async def connect(self):
+            # The owner registers close() before connect(). Read the peer
+            # advertisement before opening any additional device service.
+            await self.service.connect()
+            await self.service.send_device_handshake(self.handshake_uuid)
+            self.peer_info = await self.service.receive_response()
+            properties = self.peer_info["Properties"]
+            self.udid = properties["UniqueDeviceID"]
+            self.product_type = properties["ProductType"]
+
+    return HandshakeRsd
+
+
+def load_borrowed_usb_rsd(serial, budget):
+    from .tunneld_usb import BorrowedUsbTunneldRsd
+    bindings = load_rsd_bindings()
+    install_rsd_guards(*bindings[:-1], budget)
+    owner = BorrowedUsbTunneldRsd(serial, rsd_handshake_only_type(bindings[3].RemoteServiceDiscoveryService))
+    owner.dependencies = bindings[-1]
     return owner

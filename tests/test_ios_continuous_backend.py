@@ -392,7 +392,7 @@ class ContinuousBackendTests(unittest.TestCase):
                 closed.append(name)
             return close
 
-        device=SimpleNamespace(udid='fixture-device',paired=True,all_values={},
+        device=SimpleNamespace(udid='fixture-device',paired=True,all_values={'DeviceClass':'iPhone','ProductVersion':'26.6.1'},
             service=SimpleNamespace(mux_device=SimpleNamespace(connection_type='USB')),
             get_developer_mode_status=AsyncMock(return_value=True),close=closer('lockdown'))
         rsd=SimpleNamespace(aopen=AsyncMock(return_value=object()),aclose=closer('rsd'))
@@ -429,7 +429,7 @@ class ContinuousBackendTests(unittest.TestCase):
         accepted=Mock(return_value=True)
         with patch.dict(sys.modules,bindings),patch('ios_backend.verify_sources') as verify, \
              patch.object(dvt_api,'PmdDvtSDK',return_value=sdk), \
-             patch.object(dvt_api,'version_route',return_value={'route':'fixture_rsd'}),patch.object(dvt_api,'validate_rsd'):
+             patch.object(dvt_api,'validate_rsd'):
             result=asyncio.run(execute(request,Mock(),self.stop,accepted))
         verify.assert_called_once_with(self.root)
         accepted.assert_called_once_with({'pid':4329})

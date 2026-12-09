@@ -1,6 +1,6 @@
 """Production SDK paths: version-gated Windows USB legacy DVT or owned userspace RSD.
 
-No automatic pairing, DDI mount, privileged tunnel, app launch, escalation or settings.
+No automatic pairing, DDI mount, daemon startup, app launch, escalation or settings.
 SDK objects are created exclusively inside one bounded worker per operation/batch.
 """
 import asyncio
@@ -20,7 +20,7 @@ from .projection import device_info
 from .transport import TransportError
 from .timeouts import bounded_cleanup, host_gate
 from .sdk_contract import verify_sources
-from .rsd_route import version_route, validate_rsd, load_owned_rsd, require_dvt_service
+from .rsd_route import IOS27_DDI_HINT, version_route, validate_rsd, load_owned_rsd, load_borrowed_usb_rsd, require_dvt_service
 from .remote_pairing import CONNECTION_TYPE, load_remote_pairing_owner, open_remote_pairing_rsd
 from .failure_evidence import exception_evidence
 from .sysmon_profiles import validate_profile, schema_names, standard_tap_schema, STANDARD_PROFILES, PACED_PROFILES
@@ -49,7 +49,7 @@ async def open_continuous_dvt(sdk, *, serial, call, resources, set_stage, connec
     set_stage("dvt_open")
     dvt = sdk.dvt(provider)
     resources.append(("dvt", dvt.close))
-    await call(dvt.connect(), "dvt_open")
+    await call(_connect_versioned_dvt(dvt,route), "dvt_open")
     return dvt, client, route
 
 
@@ -71,12 +71,42 @@ async def _open_usbmux_dvt_provider(sdk, *, serial, call, resources, set_stage, 
     provider = client
     if route["route"] != "windows_usb_ios16":
         set_stage("rsd_open")
-        owner = sdk.rsd_owner(client) if connection_type == "USB" else sdk.rsd_owner(client, connection_type=connection_type)
+        owner = _versioned_rsd_owner(sdk, client, route, connection_type)
         resources.append(("rsd", owner.aclose))
         provider = await call(owner.aopen(), "rsd_open")
         set_stage("rsd_identity")
-        validate_rsd(provider, serial, client.all_values, connection_type=connection_type)
+        _validate_versioned_rsd(provider, owner, client, route, connection_type)
     return provider, client, route
+
+
+def _versioned_rsd_owner(sdk, client, route, connection_type):
+    if route["route"] == "windows_usb_rsd_tunneld" or route["version_group"] == "27.x_coredevice_usb_experimental":
+        if getattr(client.service.mux_device, "serial", None) != client.udid:
+            raise TransportError("device_unavailable", "USB mux serial differs from the selected device")
+    if route["route"] == "windows_usb_rsd_tunneld":
+        return sdk.borrowed_usb_rsd_owner(client.udid)
+    return sdk.rsd_owner(client) if connection_type == "USB" else sdk.rsd_owner(client, connection_type=connection_type)
+
+
+def _validate_versioned_rsd(provider, owner, client, route, connection_type):
+    if route["route"] == "windows_usb_rsd_tunneld":
+        interface = getattr(owner, "usb_interface_index", None)
+        if interface is None:
+            raise TransportError("service_unavailable", "USB tunneld interface was not verified")
+        return validate_rsd(provider, client.udid, client.all_values, usb_interface_index=interface)
+    return validate_rsd(provider, client.udid, client.all_values, connection_type=connection_type)
+
+
+async def _connect_versioned_dvt(dvt, route):
+    try:
+        await dvt.connect()
+    except Exception as exc:
+        if (route.get("version_group") == "27.x_coredevice_usb_experimental" and
+                any(cls.__name__ in ("InvalidServiceError", "NotMountedError", "DeveloperDiskImageNotFoundError")
+                    for cls in type(exc).__mro__)):
+            raise TransportError("service_unavailable", IOS27_DDI_HINT,
+                evidence={"phase": "dvt_open", "sdk_error_type": type(exc).__name__}) from exc
+        raise
 
 
 def device_gate(values):
@@ -160,6 +190,9 @@ class PmdDvtSDK(PmdSDK):
 
     def rsd_owner(self, client, *, connection_type="USB"):
         return load_owned_rsd(client, self.budget, connection_type=connection_type)
+
+    def borrowed_usb_rsd_owner(self, serial):
+        return load_borrowed_usb_rsd(serial, self.budget)
 
     def remote_pairing_owner(self, serial, endpoint):
         return load_remote_pairing_owner(serial, endpoint, self.budget)
@@ -254,15 +287,15 @@ async def perform_dvt_operation(request, sdk, *, stream=None):
         device = device_info(serial, client.all_values, "USB")
         service_provider = client
         rsd_evidence = None
-        if route["route"] == "windows_usb_rsd_coredevice":
+        if route["route"] != "windows_usb_ios16":
             stages.enter("rsd")
-            rsd_owner = sdk.rsd_owner(client)
+            rsd_owner = _versioned_rsd_owner(sdk, client, route, "USB")
             service_provider = await guarded(rsd_owner.aopen())
-            rsd_evidence = validate_rsd(service_provider, serial, client.all_values)
+            rsd_evidence = _validate_versioned_rsd(service_provider, rsd_owner, client, route, "USB")
             rsd_evidence["dependencies"] = getattr(rsd_owner, "dependencies", {"reason": "synthetic or unreported dependency metadata"})
         stages.enter("dvt")
         dvt = sdk.dvt(service_provider)
-        await guarded(dvt.connect())  # Existing DDI/DVT service only; no mount/download.
+        await guarded(_connect_versioned_dvt(dvt,route))  # Existing DDI/DVT service only; no mount/download.
         if request["operation"]=="dvt_graphics":
             if stream is None: raise TransportError("protocol_error","Graphics requires controlled stream session")
             result=await budget.guard(stream.run_graphics(dvt))

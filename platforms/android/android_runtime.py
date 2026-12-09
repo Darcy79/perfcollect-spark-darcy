@@ -7,6 +7,7 @@ from cpu_probe import CpuProbeWorker
 from logcat import LogcatMonitor
 from process_lifecycle import ProcessLifecycleTracker
 from sampling import SamplerScheduler
+from sampling_config import MIN_ANDROID_INTERVAL_S, resolve_probe_interval
 from android_sampling import sample_android_metric_once
 from target_monitor import TargetMismatchTracker
 
@@ -16,7 +17,7 @@ MISMATCH_CHECK_INTERVAL = 10.0
 
 class AndroidRuntime:
     def __init__(self, adb, serial, session, target_context, mailbox, intervals,
-                 backend_events, emit_events, *, cpu_path=None, probe_interval=0.25,
+                 backend_events, emit_events, *, cpu_path=None, probe_interval=MIN_ANDROID_INTERVAL_S,
                  chosen_pid=None, set_status=None, log=print, clock=time.time,
                  scheduler_factory=SamplerScheduler, cpu_factory=CpuProbeWorker,
                  monitor_factory=LogcatMonitor):
@@ -25,11 +26,11 @@ class AndroidRuntime:
         self.session = session
         self.context = target_context
         self.mailbox = mailbox
-        self.intervals = dict(intervals)
+        self.intervals = {key: max(MIN_ANDROID_INTERVAL_S, interval) for key, interval in intervals.items()}
         self.backend_events = backend_events
         self.emit_events = emit_events
         self.cpu_path = cpu_path
-        self.probe_interval = probe_interval
+        self.probe_interval = resolve_probe_interval(probe_interval)
         self.chosen_pid = chosen_pid
         self.set_status = set_status
         self.log = log

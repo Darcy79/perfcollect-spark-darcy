@@ -48,7 +48,7 @@ INCLUDE_FILES = [
     "tools/desktop_launcher/perfcollect.ico",
     "tools/start_ios_workspace.ps1",
     "platforms/__init__.py", "platforms/ios/run_ios.py", "platforms/ios/pyproject.toml",
-    "platforms/harmonyos/pyproject.toml", "platforms/harmonyos/README.md",
+    "platforms/harmonyos/deployment/windows-tool.json", "platforms/harmonyos/pyproject.toml", "platforms/harmonyos/README.md",
     "README.md", "使用教程-保姆级.md", "指标说明.md", "devices.md",
 ]
 # 进包时改名（源文件 → 包内路径）
@@ -225,10 +225,11 @@ def version_txt(version, n_files):
         "\n"
         "环境要求\n"
         "--------\n"
-        "- uv（推荐，会自动准备 Python）：pip install uv   或 https://docs.astral.sh/uv/\n"
-        "  没有 uv 也可直接用系统 Python：python collector/main.py --web\n"
+        "- 首次运行 PerfCollect.exe 需要联网，启动器自动准备桌面运行环境。\n"
+        "- iOS：选择 iOS 后按提示准备 USB 环境；电脑需能通过 Apple 设备服务识别手机。\n"
+        "- HarmonyOS：开启设备调试；未安装 HDC 时，在桌面准备页点击准备鸿蒙环境。\n"
         "- 仅「导出 XLSX」需要 openpyxl（桌面环境按锁定依赖准备）\n"
-        "- 采集需要USB调试或Android11+无线调试，建议把adb放到 C:\\platform-tools\\\n"
+        "- Android：开启 USB 调试；未安装 ADB 时，在桌面准备页点击准备 Android 环境。\n"
         "\n"
         "数据位置\n"
         "--------\n"

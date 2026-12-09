@@ -1,4 +1,7 @@
 """Capture timing validation shared by entry points."""
+import math
+
+from sampling_config import MIN_ANDROID_INTERVAL_S
 
 def resolve_capture_timing(cli_interval, cli_duration, config):
     """解析采集节奏：命令行 > config.json > 内置默认值。
@@ -17,9 +20,9 @@ def resolve_capture_timing(cli_interval, cli_duration, config):
         duration = float(raw_duration)
     except (TypeError, ValueError):
         raise ValueError("采集时长必须是数字（--duration 或 config.duration_s，单位秒）")
-    if interval <= 0:
+    if not math.isfinite(interval) or interval <= 0:
         raise ValueError("采样间隔必须大于 0")
     if duration < 0:
         raise ValueError("采集时长不能小于 0（0 表示手动停止）")
-    return interval, duration
+    return max(MIN_ANDROID_INTERVAL_S, interval), duration
 

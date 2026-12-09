@@ -129,7 +129,7 @@ class TestAndroidSamplingConfiguration(unittest.TestCase):
         self.assertEqual(path, "cpu.elf")
         self.assertTrue(info["streaming"])
         self.assertEqual(info["backend"], "per_metric")
-        self.assertEqual(info["cpu_probe"]["interval_s"], .25)
+        self.assertEqual(info["cpu_probe"]["interval_s"], .5)
         self.assertEqual(info["cpu_probe"]["fallback_interval_s"], 1)
         self.assertEqual(adb.fps_probe_interval, .5)
         self.assertEqual(adb.fps_probe_path, "fps.elf")

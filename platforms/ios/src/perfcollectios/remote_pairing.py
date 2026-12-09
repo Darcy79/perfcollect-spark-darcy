@@ -12,7 +12,7 @@ import sys
 from .pmd_api import PmdSDK, _workspace_catalog
 from .timeouts import bounded_cleanup, host_gate
 from .projection import device_info
-from .rsd_route import OwnedUserspaceRsd, install_rsd_guards, load_rsd_bindings, validate_rsd_identity
+from .rsd_route import OwnedUserspaceRsd, install_rsd_guards, load_rsd_bindings, rsd_handshake_only_type, validate_rsd_identity
 from .transport import TransportError
 
 CONNECTION_TYPE = "RemotePairing"
@@ -143,28 +143,13 @@ class OwnedRemotePairingRsd(OwnedUserspaceRsd):
         return service
 
 
-def _preparation_rsd_type(base):
-    class PreparationRsd(base):
-        async def connect(self):
-            # This instance only consumes RSD properties and advertised services.
-            # UserspaceRsdTunnel already owns close() before invoking connect().
-            await self.service.connect()
-            await self.service.send_device_handshake(self.handshake_uuid)
-            self.peer_info = await self.service.receive_response()
-            properties = self.peer_info["Properties"]
-            self.udid = properties["UniqueDeviceID"]
-            self.product_type = properties["ProductType"]
-
-    return PreparationRsd
-
-
 def load_remote_pairing_owner(serial, endpoint, budget, *, identity_only=False):
     host, port = validate_endpoint(serial, endpoint)
     bindings = load_rsd_bindings()
     userspace, tunnels, _, rsd, dependencies = bindings
     _check_runtime(tunnels, dependencies)
     install_rsd_guards(*bindings[:-1], budget)
-    rsd_factory = _preparation_rsd_type(rsd.RemoteServiceDiscoveryService) if identity_only else None
+    rsd_factory = rsd_handshake_only_type(rsd.RemoteServiceDiscoveryService) if identity_only else None
     return OwnedRemotePairingRsd(serial, host, port, userspace, _existing_service_type(tunnels),
                                  rsd_factory=rsd_factory)
 
