@@ -8,7 +8,7 @@
     var back = document.querySelector('#status-bar a[href="/"]');
     if (back) back.closest('#status-bar').remove();
   }).catch(function () {});
-  var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
+  var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, gpu: null, temp: null };
   var selected = null;
   var allRuns = [];
   var lastRunsSig = null;   // 历史列表变化签名（v36：无变化时不重建 DOM，避免每 5s 轮询闪动）
@@ -744,12 +744,13 @@
           charts.cpu = window.PerfCharts.makeChart('chart-cpu', 'report');
           charts.mem = window.PerfCharts.makeChart('chart-mem', 'report');
           charts.net = window.PerfCharts.makeChart('chart-net', 'report');
+          charts.gpu = window.PerfCharts.makeChart('chart-gpu', 'report');
           charts.temp = window.PerfCharts.makeChart('chart-temp', 'report');
           window.PerfCharts.enableLink('report');   // 垂直线贯穿各模块
           window.PerfCharts.enableClickPin('report'); // 点击锁定贯穿线
         }
         window.PerfCharts.renderAll(charts, dataRows, { zoom: true });
-        window.PerfCharts.updateStats(charts, dataRows, {history: true, jankRate: stats.jank_avg, networkTotals:rows[0].android_network_totals});
+        window.PerfCharts.updateStats(charts, dataRows, {history: true, networkTotals:rows[0].android_network_totals});
         window.PerfCharts.renderSummary('report-summary', stats);   // v49：复用上面算好的 stats
         // v61（2026-09-11 事故复盘）：数据完整度——本次缺了多少点、为什么缺、缺在哪一段；
         // 并在 FPS 图上用灰带标出缺数区间（空档位置的直观提示）

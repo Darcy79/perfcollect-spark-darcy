@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=287">
+<link rel="stylesheet" href="/assets/style.css?v=292">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -132,7 +132,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=287" src="/assets/app.js?v=287"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=292" src="/assets/app.js?v=292"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -164,7 +164,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
 })();
 
 (function () {
-  var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null };
+  var charts = { fps: null, frametime: null, cpu: null, mem: null, net: null, gpu:null, temp: null };
   var androidPlotsVisible = false;
   var startedAt = null;
   var rows = [];
@@ -277,8 +277,12 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     "title": "网络流量"
   },
   {
+    "key": "gpu",
+    "title": "整机 GPU"
+  },
+  {
     "key": "temp",
-    "title": "电池温度 / 功率"
+    "title": "电池温度"
   }
 ].forEach(function(spec) {
       window.PerfCharts.createMetricCard(document.querySelector('main'), {title:spec.title, plotId:'chart-'+spec.key, statId:'stat-'+spec.key, networkTotals:spec.key==='net'});
@@ -334,12 +338,10 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   function render() {
     if (!androidPlotsVisible || !rows.length || !window.echarts) return;
     if (!charts.fps) mountAndroidCharts();
-    window.PerfCharts.renderAll(charts, rows);
+    window.PerfCharts.renderAll(charts, rows, {session:latestStatus.run_id});
     renderAndroidOverview();
-    var totals = latestStatus.android_session_jank;
     window.PerfCharts.updateStats(charts, rows, {
-      networkTotals: latestStatus.android_network_totals,
-      jankRate: totals && totals.total > 0 ? 100 * totals.count / totals.total : null
+      networkTotals: latestStatus.android_network_totals
     });
     renderAnnotationState();
     if (startedAt || workspacePhase === 'completed' || workspacePhase === 'saving') {

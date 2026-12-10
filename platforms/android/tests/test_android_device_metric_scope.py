@@ -1,13 +1,18 @@
+import json
 import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
+from platforms.android.android_aggregation import SampleAggregator
 from platforms.android.android_backend import create_process_collectors
 from platforms.android.android_preparation import AndroidConnection, AndroidPreparation
-from platforms.android.android_stop import AndroidTargetContext
+from platforms.android.android_sampling import android_record_sink, sample_android_metric_once
+from platforms.android.android_stop import AndroidCaptureSession, AndroidTargetContext
+from jsonl_writer import JsonlWriter
 from metrics.network import DeviceNetworkCollector
-from metrics.thermal import BatchedThermalCollector, battery_sys_command
+from metrics.thermal import BATTERY_TEMP_COMMAND, DUMPSYS_TEMP_COMMAND, ThermalCollector
+from sample_recording import SampleRecording, finish_sample_recording
 from sampling import MetricMailbox
 from target_switcher import TargetSwitcher
 
@@ -75,7 +80,7 @@ class DeviceNetworkTests(unittest.TestCase):
         context = AndroidTargetContext("old.pkg", "", resolver, None, target.collectors, cutoff_ns=lambda: None)
         old_net, _ = context.capture_sampler("net")
         old_therm, _ = context.capture_sampler("therm")
-        self.assertIsInstance(old_therm, BatchedThermalCollector)
+        self.assertIsInstance(old_therm, ThermalCollector)
         self.assertIsNone(old_net.sample(10)["rx_kbps"])
 
         new_resolver = Mock(pid=44, proc_name="new.pkg")
@@ -99,47 +104,90 @@ class DeviceNetworkTests(unittest.TestCase):
         new_resolver.current_pid.assert_not_called()
 
 
-class BatchedBatteryTests(unittest.TestCase):
-    def test_all_battery_sysfs_fields_take_one_shell_call(self):
+class BatteryTemperatureTests(unittest.TestCase):
+    def test_valid_sysfs_temperature_takes_one_temperature_only_query(self):
         adb = Mock()
-        adb.shell.return_value = "temp=345\ncurrent_now=-500000\nvoltage_now=4000000\n"
-        self.assertEqual(BatchedThermalCollector(adb).sample(1), {
-            "temp_c": 34.5, "current_ma": 500.0, "voltage_v": 4.0, "power_w": 2.0,
-            "temperature_source": "battery_sysfs",
+        adb.shell.return_value = "345\n"
+        self.assertEqual(ThermalCollector(adb).sample(1), {
+            "temp_c": 34.5, "temperature_source": "battery_sysfs",
         })
-        adb.shell.assert_called_once_with(battery_sys_command())
+        adb.shell.assert_called_once_with(list(BATTERY_TEMP_COMMAND))
 
-    def test_partial_fields_use_one_fallback_without_replacing_valid_value(self):
+    def test_out_of_range_uses_only_filtered_fallback_temperature(self):
         adb = Mock()
-        adb.shell.side_effect = [
-            "temp=900\ncurrent_now=NaN\nvoltage_now=\n",
-            "temperature: 360\nvoltage: 4200\n",
-        ]
-        row = BatchedThermalCollector(adb).sample(1)
-        self.assertEqual((row["temp_c"], row["voltage_v"], row["current_ma"]), (90.0, 4.2, None))
-        self.assertEqual(row["temperature_source"], "battery_sysfs")
-        self.assertEqual(adb.shell.call_count, 2)
-
-    def test_voltage_only_node_reprobes_other_fields_without_backoff(self):
-        adb = Mock()
-        adb.shell.side_effect = [
-            "temp=\ncurrent_now=\nvoltage_now=4000000\n",
-            "temperature: 360\nvoltage: 4200",
-            "temp=370\ncurrent_now=1000000\nvoltage_now=4000000\n",
-        ]
-        therm = BatchedThermalCollector(adb)
-        self.assertEqual(therm.sample(1)["voltage_v"], 4.0)
-        self.assertEqual(therm.sample(3)["power_w"], 4.0)
-        self.assertEqual(adb.shell.call_count, 3)
+        adb.shell.side_effect = ["3700\n", "temperature: 360\n"]
+        row = ThermalCollector(adb).sample(1)
+        self.assertEqual(row, {"temp_c": 36.0, "temperature_source": "dumpsys_battery"})
+        self.assertEqual([call.args[0] for call in adb.shell.call_args_list],
+                         [list(BATTERY_TEMP_COMMAND), list(DUMPSYS_TEMP_COMMAND)])
+        self.assertIn("temperature:", DUMPSYS_TEMP_COMMAND[-1])
 
     def test_no_sysfs_retries_after_cooldown(self):
         adb = Mock()
         adb.shell.side_effect = [
-            OSError("transient"), "temperature: 370\nvoltage: 4100",
-            "temperature: 380\nvoltage: 4200", "temp=350\ncurrent_now=500000\nvoltage_now=4000000",
+            OSError("transient"), "temperature: 370\n", "temperature: 380\n", "350\n",
         ]
-        therm = BatchedThermalCollector(adb)
+        therm = ThermalCollector(adb)
         self.assertEqual(therm.sample(0)["temp_c"], 37.0)
         self.assertEqual(therm.sample(2)["temp_c"], 38.0)
-        self.assertEqual(therm.sample(30)["temperature_source"], "battery_sysfs")
-        self.assertEqual(adb.shell.call_args_list[2].args[0], ["dumpsys", "battery"])
+        self.assertEqual(therm.sample(30), {"temp_c": 35.0, "temperature_source": "battery_sysfs"})
+        self.assertEqual(adb.shell.call_args_list[2].args[0], list(DUMPSYS_TEMP_COMMAND))
+
+    def test_temperature_only_samples_survive_real_report_write_and_reopen(self):
+        now = 0
+        network_reads = 0
+        adb = Mock()
+
+        def shell(args):
+            nonlocal network_reads
+            if args == list(BATTERY_TEMP_COMMAND):
+                if now == 2:
+                    raise OSError("temperature node unreadable")
+                return "0" if now == 1 else "356"
+            if args == list(DUMPSYS_TEMP_COMMAND):
+                return "temperature: NaN\n"
+            self.assertEqual(args, ["cat", "/proc/net/dev"])
+            network_reads += 1
+            return counters(wlan0=(network_reads * 1024, 2048))
+
+        adb.shell.side_effect = shell
+        resolver = Mock(pid=12, proc_name="example.app")
+        resolver.resolve.return_value = 12
+        prep = AndroidPreparation(
+            resolver_factory=Mock(return_value=resolver), collectors_factory=Mock(return_value={}),
+        )
+        target = prep.prepare_target(AndroidConnection(adb, {}), "example.app")
+        session = AndroidCaptureSession()
+        context = AndroidTargetContext(
+            target.package, "", resolver, target.pid, target.collectors, cutoff_ns=lambda: session.stop_ns,
+        )
+        mailbox = MetricMailbox()
+        aggregator = SampleAggregator(0)
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder) / "report.jsonl"
+            details = Path(folder) / "details.jsonl"
+            recording = SampleRecording(details).start()
+            context.set_record_sink(android_record_sink(recording.record))
+            with JsonlWriter(report) as writer:
+                try:
+                    for now in (0, 1, 2, 32):
+                        for key in ("therm", "net"):
+                            self.assertTrue(sample_android_metric_once(context, mailbox, key, lambda: now)["published"])
+                        latest, pending, dropped = mailbox.snapshot(("therm", "net"))
+                        writer.write(aggregator.build(now, target.package, latest, pending, dropped))
+                finally:
+                    finish_sample_recording(session, context, recording)
+            rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+            evidence = [json.loads(line) for line in details.read_text(encoding="utf-8").splitlines()]
+        expected = [
+            {"temp_c": 35.6, "temperature_source": "battery_sysfs"},
+            {"temp_c": 0.0, "temperature_source": "battery_sysfs"},
+            {"temp_c": None, "error": "read_fail"},
+            {"temp_c": 35.6, "temperature_source": "battery_sysfs"},
+        ]
+        self.assertEqual([row["therm"] for row in rows], expected)
+        self.assertEqual([row["net"]["rx_kbps"] for row in rows], [None, 1.0, 1.0, 0.03])
+        self.assertEqual([row["metric"] for row in evidence[1:-1]], ["therm", "net"] * 4)
+        self.assertEqual([row["seq"] for row in evidence[1:-1]], list(range(1, 9)))
+        self.assertEqual([row["data"] for row in evidence[1:-1] if row["metric"] == "therm"], expected)
+        self.assertEqual((evidence[-1]["event"], evidence[-1]["samples"]), ("capture_end", 8))

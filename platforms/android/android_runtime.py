@@ -83,10 +83,23 @@ class AndroidRuntime:
         try:
             scheduled = {key: value for key, value in self.intervals.items()
                          if not (self.cpu_path and key == "cpu")}
+            finalizers = {}
+            if "fps" in scheduled:
+                finalizers["fps"] = self.adb.close_fps_shell
+            if "gpu" in scheduled:
+                try:
+                    gpu, _ = self.context.capture_sampler("gpu")
+                except KeyError:
+                    gpu = None
+                close_gpu = getattr(gpu, "close", None)
+                if callable(getattr(gpu, "sample", None)) and callable(close_gpu):
+                    finalizers["gpu"] = close_gpu
+                else:
+                    scheduled.pop("gpu")
             self.scheduler = self.scheduler_factory(
                 self.session, self.context, self.mailbox, scheduled,
                 sample_once=sample_android_metric_once,
-                worker_finalizers={"fps": self.adb.close_fps_shell} if "fps" in scheduled else {})
+                worker_finalizers=finalizers)
             self.scheduler.start()
             if self.cpu_path and not self.session.is_stopping:
                 self.cpu_backend = self.cpu_factory(

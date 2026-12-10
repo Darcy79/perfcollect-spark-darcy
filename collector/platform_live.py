@@ -28,6 +28,13 @@ def chart_timestamp(sample):
     return stamp
 
 
+def with_harmony_frame_times(sample):
+    from platform_paths import import_builtin_module
+    frame = import_builtin_module('harmonyos.src.perfcollectharmony.frame_jank')
+    metrics = frame.harmony_frame_time_metrics(sample)
+    return {**sample, 'metrics': {**sample['metrics'], **metrics}} if metrics else sample
+
+
 class LiveSeriesWindow:
     """Immutable-by-publication arrival window shared with the HTTP status snapshot."""
 
@@ -50,7 +57,8 @@ class LiveSeriesWindow:
 
 
 class LiveBatchProjection:
-    def __init__(self, limit=1200):
+    def __init__(self, limit=1200, *, platform=None):
+        self.platform = platform
         if type(limit) is not int or limit < 1:
             raise ValueError('positive point limit required')
         self.points = deque(maxlen=limit)
@@ -83,6 +91,8 @@ class LiveBatchProjection:
                readonly_status=False):
         updated_intervals = set()
         for sample in samples:
+            if self.platform == 'harmonyos':
+                sample = with_harmony_frame_times(sample)
             network_windows = self.network_traffic.add(sample)
             intervals = sample.get('frame_intervals_ns') if 'frame_intervals_ns' in sample else (sample.get('payload') or {}).get('frame_intervals_ns')
             self.frame_tails.add(intervals)

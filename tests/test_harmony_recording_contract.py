@@ -72,6 +72,17 @@ class HarmonyRecordingContractTests(unittest.TestCase):
                 metrics = sample['metrics']
                 self.assertEqual(metrics['cpu_process_pct']['value'], 12)
                 self.assertEqual(metrics['mem_pss_kb']['value'], 500)
+            from platform_export import chart_sample
+            from platform_live import LiveBatchProjection
+            keys = ('frame_time.p50_ms', 'frame_time.p95_ms', 'frame_time.max_ms')
+            live = LiveBatchProjection(platform='harmonyos').accept(samples, 1)['platform_series']
+            for sample, point, expected_times in zip(samples, live, [
+                    (None, None, None), (16, 16, 16), (None, None, None),
+                    (None, None, None), (None, None, None), (100, 300, 300)]):
+                self.assertTrue(set(keys).isdisjoint(sample['metrics']))
+                history = chart_sample(sample, 'harmonyos')['metrics']
+                self.assertEqual(tuple(history.get(k, {}).get('value') for k in keys), expected_times)
+                self.assertEqual(tuple(point['values'].get(k) for k in keys), expected_times)
             self.assertTrue({'fps', *GAME_JANK_KEYS}.isdisjoint(samples[0]['metrics']))
 
             expected = [(1, 0, 0, None), (0, None, None, 'game_fps_zero_frames'),

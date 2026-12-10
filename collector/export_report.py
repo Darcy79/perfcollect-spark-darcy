@@ -47,8 +47,7 @@ COLUMNS = [
     ("cpu_total_pct", "CPU整机%"), ("cpu_proc_pct", "CPU进程%"),
     ("pss_mb", "PSS内存MB"), ("rss_mb", "RSS内存MB"),
     ("rx_kbps", "下行KB/s"), ("tx_kbps", "上行KB/s"),
-    ("temp_c", "电池温度C"), ("power_w", "功率W"),
-    ("current_ma", "电流mA"), ("voltage_v", "电压V"),
+    ("temp_c", "电池温度C"),
     # v79：每个指标的真实采样时刻/年龄/序号/复用标记，便于外部分析去重。
     *[(f"{metric}_{field}", f"{metric.upper()} {label}")
       for metric in ("fps", "cpu", "mem", "net", "therm")
@@ -58,6 +57,9 @@ COLUMNS = [
     # 低置信"的点说明主段帧数过少或算出值超物理上限，应剔除或降权后再统计。
     # 追加在末尾，不改动原有列序（按列名取值/按表头读取的下游不受影响）。
     ("fps_clamped", "FPS已钳制"), ("fps_warn", "FPS低置信"),
+    ("gpu_load_pct", "整机GPU负载%"), ("gpu_freq_mhz", "整机GPU频率MHz"),
+    ("gpu_sampled_at_ms", "GPU 采样时刻ms"), ("gpu_age_ms", "GPU 数据年龄ms"),
+    ("gpu_seq", "GPU 采样序号"), ("gpu_is_reused", "GPU 是否复用"),
 ]
 
 
@@ -140,11 +142,13 @@ def flatten(row):
     out["rss_mb"] = round(m["vmrss_kb"] / 1024, 2) if m.get("vmrss_kb") is not None else None
     n = row.get("net") or {}
     out.update({"rx_kbps": n.get("rx_kbps"), "tx_kbps": n.get("tx_kbps")})
+    gpu = row.get("gpu") or {}
+    out["gpu_load_pct"] = gpu.get("load_pct")
+    out["gpu_freq_mhz"] = gpu.get("freq_mhz")
     t = row.get("therm") or {}
-    out.update({"temp_c": t.get("temp_c"), "power_w": t.get("power_w"),
-                "current_ma": t.get("current_ma"), "voltage_v": t.get("voltage_v")})
+    out["temp_c"] = t.get("temp_c")
     metric_meta = row.get("metric_meta") or {}
-    for metric in ("fps", "cpu", "mem", "net", "therm"):
+    for metric in ("fps", "cpu", "mem", "net", "therm", "gpu"):
         meta = metric_meta.get(metric) or {}
         for field in ("sampled_at_ms", "age_ms", "seq", "is_reused"):
             out[f"{metric}_{field}"] = meta.get(field)
@@ -325,7 +329,8 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
   <section class="chart-card"><div class="chart-head"><h2>CPU 占用</h2><div id="stat-cpu" class="stat-line"></div></div><div id="chart-cpu" class="chart"></div></section>
   <section class="chart-card"><div class="chart-head"><h2>内存 (PSS/RSS)</h2><div id="stat-mem" class="stat-line"></div></div><div id="chart-mem" class="chart"></div></section>
   <section class="chart-card"><div class="chart-head"><div class="network-heading"><h2>网络流量</h2><div id="net-totals" class="network-totals"><span></span><span></span></div></div><div id="stat-net" class="stat-line"></div></div><div id="chart-net" class="chart"></div></section>
-  <section class="chart-card"><div class="chart-head"><h2>电池温度 / 功率</h2><div id="stat-temp" class="stat-line"></div></div><div id="chart-temp" class="chart"></div></section>
+  <section class="chart-card"><div class="chart-head"><h2>整机 GPU</h2></div><div id="chart-gpu" class="chart"></div></section>
+  <section class="chart-card"><div class="chart-head"><h2>电池温度</h2><div id="stat-temp" class="stat-line"></div></div><div id="chart-temp" class="chart"></div></section>
 </main>
 <footer><span>自研 PerfCollect · 数据仅存本地，不传云端</span></footer>
 <script>{echarts}</script>
@@ -333,7 +338,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
 <script data-report-actions="zip-token-v1">{actionsjs}</script>
 <script>
 (function () {{
-  var charts = {{ fps: null, frametime: null, cpu: null, mem: null, net: null, temp: null }};
+  var charts = {{ fps: null, frametime: null, cpu: null, mem: null, net: null, gpu: null, temp: null }};
   Object.keys(charts).forEach(function(key) {{
     charts[key] = window.PerfCharts.makeChart('chart-' + key, 'report');
   }});
@@ -344,7 +349,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
   if (CORES) window.PerfCharts.setCores(CORES);
   window.PerfCharts.renderAll(charts, ROWS, {{ zoom: true }});
   var stats = window.PerfCharts.computeStats(ROWS, {script_safe_json(target_switched)});
-  window.PerfCharts.updateStats(charts, ROWS, {{jankRate: stats.jank_avg, networkTotals:{script_safe_json(traffic)}}});
+  window.PerfCharts.updateStats(charts, ROWS, {{networkTotals:{script_safe_json(traffic)}}});
   window.PerfCharts.renderSummary('report-summary', stats);
   var COMP = window.PerfCharts.computeCompleteness(ROWS);
   window.PerfCharts.renderCompleteness('report-completeness', COMP);

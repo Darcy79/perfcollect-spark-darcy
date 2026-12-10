@@ -10,7 +10,7 @@ from sampling_config import DEFAULT_INTERVALS, MIN_INTERVALS
 
 class TestAndroidCadenceFixture(unittest.TestCase):
     def test_defaults_keep_cpu_probe_separate_from_query_fallback(self):
-        self.assertEqual(DEFAULT_INTERVALS, {"fps": .5, "cpu": 1., "mem": 2., "net": 1., "therm": 2.})
+        self.assertEqual(DEFAULT_INTERVALS, {"fps": .5, "cpu": 1., "mem": 2., "net": 1., "therm": 2., "gpu": 1.})
         self.assertEqual(MIN_INTERVALS["cpu"], .5)
         self.assertEqual(MIN_INTERVALS["fps"], .5)
         # The 0.5s native CPU producer is independent from the 1s query fallback.

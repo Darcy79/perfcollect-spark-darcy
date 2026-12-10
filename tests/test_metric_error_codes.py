@@ -146,8 +146,6 @@ class TestThermalErrorCodes(unittest.TestCase):
     def test_normal_path_has_no_error_code(self):
         adb = MockAdb({
             "/battery/temp": "280",              # 0.1°C
-            "/battery/current_now": "500000",
-            "/battery/voltage_now": "4300000",
         })
         c = ThermalCollector(adb)
         r = c.sample(1.0)
@@ -156,7 +154,7 @@ class TestThermalErrorCodes(unittest.TestCase):
 
     def test_out_of_range_keeps_its_own_code(self):
         # 温度超量程仍报自己的码（不被 read_fail 覆盖）
-        adb = MockAdb({"/battery/temp": "99999", "/battery/voltage_now": "4300000"})
+        adb = MockAdb({"/battery/temp": "99999"})
         c = ThermalCollector(adb)
         r = c.sample(1.0)
         self.assertIsNone(r["temp_c"])

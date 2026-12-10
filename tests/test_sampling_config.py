@@ -28,7 +28,7 @@ class Session:
 class TestSamplingConfig(unittest.TestCase):
     def test_baseline_is_independent(self):
         values = load_sampling_intervals()
-        self.assertEqual(values, {"fps": .5, "cpu": 1, "mem": 2, "net": 1, "therm": 2})
+        self.assertEqual(values, {"fps": .5, "cpu": 1, "mem": 2, "net": 1, "therm": 2, "gpu": 1})
         values["cpu"] = 50
         self.assertEqual(DEFAULT_INTERVALS["cpu"], 1)
 

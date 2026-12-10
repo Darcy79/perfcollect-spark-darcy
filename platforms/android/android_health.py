@@ -6,7 +6,7 @@ from runtime_health import RuntimeHealthTracker
 
 def row_has_any_value(row):
     """判断采样行是否已有至少一个有效指标或错误信息。"""
-    for key in ("fps", "cpu", "mem", "net", "therm"):
+    for key in ("fps", "cpu", "mem", "net", "therm", "gpu"):
         value = row.get(key)
         if not isinstance(value, dict):
             continue
@@ -14,7 +14,7 @@ def row_has_any_value(row):
             return True
         for field in (
             "fps", "cpu_total_pct", "cpu_proc_pct", "pss_kb", "vmrss_kb",
-            "rx_kbps", "tx_kbps", "temp_c", "power_w", "voltage_v",
+            "rx_kbps", "tx_kbps", "temp_c", "load_pct", "freq_mhz",
         ):
             if value.get(field) is not None:
                 return True
@@ -23,4 +23,6 @@ def row_has_any_value(row):
 
 class AndroidRuntimeHealthTracker(RuntimeHealthTracker):
     def __init__(self, metric_keys, health_check=check_rows_live):
-        super().__init__(metric_keys, health_check=health_check, is_paused=metric_is_paused)
+        # GPU permission and transport failures are local to this optional observation.
+        super().__init__((key for key in metric_keys if key != "gpu"),
+                         health_check=health_check, is_paused=metric_is_paused)

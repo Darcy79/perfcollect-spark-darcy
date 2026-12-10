@@ -775,7 +775,6 @@ class TestThermalValidation(unittest.TestCase):
     def test_dumpsys_3700_is_not_reinterpreted_as_37c(self):
         adb = MockAdb({
             "/sys/class/power_supply/battery/temp": "not-a-number\n",
-            "/sys/class/power_supply/battery/current_now": "not-a-number\n",
             "dumpsys battery": "temperature: 3700\nvoltage: 4100\n",
         })
         t = ThermalCollector(adb)
@@ -786,7 +785,6 @@ class TestThermalValidation(unittest.TestCase):
     def test_absurd_temp_becomes_none(self):
         adb = MockAdb({
             "/sys/class/power_supply/battery/temp": "not-a-number\n",
-            "/sys/class/power_supply/battery/current_now": "not-a-number\n",
             "dumpsys battery": "temperature: 50000\nvoltage: 4100\n",   # 5000°C 两口径都荒谬
         })
         t = ThermalCollector(adb)
@@ -797,7 +795,6 @@ class TestThermalValidation(unittest.TestCase):
     def test_normal_temp_unchanged(self):
         adb = MockAdb({
             "/sys/class/power_supply/battery/temp": "not-a-number\n",
-            "/sys/class/power_supply/battery/current_now": "not-a-number\n",
             "dumpsys battery": "temperature: 430\nvoltage: 4100\n",    # 43.0°C 正常
         })
         t = ThermalCollector(adb)
@@ -818,10 +815,6 @@ class TestThermalValidation(unittest.TestCase):
                         raise RuntimeError("temporary adb failure")
                     if joined.endswith("/temp"):
                         return "320\n"
-                    if joined.endswith("/current_now"):
-                        return "500000\n"
-                    if joined.endswith("/voltage_now"):
-                        return "4000000\n"
                 if "dumpsys battery" in joined:
                     return "temperature: 350\nvoltage: 4100\n"
                 raise AssertionError(f"未预期的 adb 调用: {args}")
@@ -838,8 +831,7 @@ class TestThermalValidation(unittest.TestCase):
 
         r = t.sample(30.0)                                # 到期重试并恢复
         self.assertEqual(r["temp_c"], 32.0)
-        self.assertEqual(r["power_w"], 2.0)
-        self.assertFalse(t.sys_unavailable)
+        self.assertEqual(r, {"temp_c": 32.0, "temperature_source": "battery_sysfs"})
 
 
 class TestPidResolverParsing(unittest.TestCase):
@@ -1470,6 +1462,10 @@ class TestRowHasAnyValue(unittest.TestCase):
         # 各指标线程尚未产出首份快照的全空行 → False（首点门槛跳过它）
         self.assertFalse(row_has_any_value(
             {"ts": 1.0, "t_ms": 400.0, "target": "com.tencent.mm"}))
+
+    def test_temperature_counts_as_value_but_old_electrical_fields_do_not(self):
+        self.assertTrue(row_has_any_value({"therm": {"temp_c": 0}}))
+        self.assertFalse(row_has_any_value({"therm": {"power_w": 2, "voltage_v": 4, "current_ma": 500}}))
 
     def test_error_row_counts_as_value(self):
         # error 也是信息（链路抖动首批 probe_fail 必须留痕，不能丢）

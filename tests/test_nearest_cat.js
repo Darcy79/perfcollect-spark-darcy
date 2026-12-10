@@ -35,6 +35,21 @@ function eq(actual, expected, name) {
   failures.push(`${name}: 期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
 }
 
+// Android live, history and offline reports share this chart header.
+{
+  const header = {};
+  const original = globalThis.document;
+  try {
+    globalThis.document = {getElementById: id => id === 'stat-fps' ? header : null};
+    window.PerfCharts.updateStats({}, [{fps:{fps:57.3}}], {history:true, jankRate:3.76});
+    eq(header.textContent.includes('57.3') && !header.textContent.includes('卡顿率'), true,
+      'Android 帧率图保留 FPS，旧调用方提供按次数的卡顿率也不展示');
+  } finally {
+    if (original === undefined) delete globalThis.document;
+    else globalThis.document = original;
+  }
+}
+
 // 采样点：0s / 1s / 2s / 3.5s（t_ms），类目轴取值 = ms/1000 保留 1 位小数
 const T = [0, 1000, 2000, 3500];
 
@@ -655,6 +670,17 @@ if (typeof computeCompleteness !== 'function') {
   eq(cards['chart-frametime'].parentElement.style.display, 'none', '全缺帧时间：隐藏帧时间卡片');
   eq(charts.fps.setOptionCalls, 0, '全缺 FPS：不对 0×0 隐藏图调用 setOption');
   eq(charts.frametime.setOptionCalls, 0, '全缺帧时间：不对 0×0 隐藏图调用 setOption');
+  cards['chart-gpu']={parentElement:{style:{}}};
+  charts.gpu=fakeChart();
+  const paintGpu = data => window.PerfCharts.renderAll(charts,data.map((gpu,i)=>({t_ms:i*1000,gpu})),{zoom:true});
+  paintGpu([{load_pct:0,freq_mhz:320,max_freq_mhz:900},{load_pct:null,freq_mhz:480}]);
+  eq(charts.gpu.option.yAxis.map(a=>a.position+':'+a.max).join(','),'left:100,right:900','Android GPU 双轴分别使用百分比和实测硬件上限');
+  eq(JSON.stringify(charts.gpu.option.series[0].data),'[0,null]','Android GPU 保留负载零和缺测');
+  paintGpu([{freq_mhz:279}]);
+  eq(charts.gpu.option.series.length,1,'单项 GPU 仅绘出可用指标');
+  eq(charts.gpu.option.yAxis[0].position,'right','只有频率时仍读右轴');
+  paintGpu([null]);
+  eq(cards['chart-gpu'].parentElement.style.display,'none','旧 Android 报告无 GPU 图卡');
   eq(charts.fps.resizeCalls, 0, '全缺 FPS：不 resize 隐藏图');
   eq(charts.frametime.resizeCalls, 0, '全缺帧时间：不 resize 隐藏图');
   eq(charts.cpu.setOptionCalls > 0, true, 'FPS 全缺时 CPU 仍正常渲染');
@@ -842,14 +868,14 @@ if (typeof computeCompleteness !== 'function') {
   longRows[47]={...longRows[47],therm:{temp_c:35,power_w:80}};
   window.PerfCharts.renderAll(charts,longRows,{zoom:true});
   const thermal=charts.temp.options.filter(o=>o.yAxis).at(-1);
-  eq(thermal.yAxis.map(axis=>axis.name).join('/'),'°C/W','负温度与有尖峰的功率均使用物理刻度');
-  eq(thermal.yAxis[0].min<=-3 && thermal.series[0].data[thermal.xAxis.data.indexOf(1.5)]===-3,true,'温度抽稀保留原始负谷');
-  eq(thermal.tooltip.formatter([{dataIndex:thermal.xAxis.data.indexOf(23.5)}]).includes('80'),true,'功率抽稀保留单窗尖峰的原始时刻和读数');
+  eq(thermal.yAxis.name,'°C','历史温度图只使用摄氏度轴');
+  eq(thermal.yAxis.min<=-3 && thermal.series[0].data[thermal.xAxis.data.indexOf(1.5)]===-3,true,'温度抽稀保留原始负谷');
+  eq(thermal.series.map(s=>s.name).join(','),'温度°C','旧报告带功率字段时也只绘制温度');
   eq(Object.entries(charts).every(([key,c])=>key==='frametime' ? window.PerfCharts.getAxisScale(c)?.mode==='auto' :
     window.PerfCharts.getAxisScale(c)===null && window.PerfCharts.setAxisScale(c,'symlog')===null),true,'Android 真实报告入口仅帧时间图开放自动和手动刻度');
+  const previousThermalUpdates=charts.temp.options.length;
   window.PerfCharts.renderAll(charts,[{t_ms:1000,therm:{temp_c:null,power_w:-2}}],{zoom:true});
-  const powerOnly=charts.temp.options.filter(o=>o.yAxis).at(-1);
-  eq(powerOnly.series[1].data[0]===-2 && powerOnly.yAxis[1].min===null,true,'仅有负功率的报告也显示实际线性读数');
+  eq(charts.temp.options.length,previousThermalUpdates,'旧报告仅含功率时不绘制温度卡');
   globalThis.document = oldDocument;
 }
 
@@ -1546,6 +1572,16 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(network.yAxis.name,'bytes','小额网络累计量不缩为看似零的MiB');
     eq(network.series[0].data[0][1],512,'网络累计字节原值绘图不生成速率');
 
+    for (const history of [false,true]) {
+      window.PerfPlatformCards.dispose(root);
+      const d={gpu_load:{unit:'%',scope:'device'},gpu_cur_freq:{unit:'Hz',source:'SP_daemon.gpuFrequency',scope:'device'}};
+      const p=[{time:0,values:{gpu_load:0,gpu_cur_freq:279000000}},{time:1,values:{gpu_load:50,gpu_cur_freq:null}}];
+      window.PerfPlatformCards.render(root,d,p,0,'s',[],history,'gpu-'+history,'harmonyos');
+      const gpu=charts.at(-1).options.find(o=>o.tooltip);
+      eq(gpu.series.map(s=>s.name).join(','),'GPU 负载,GPU 频率','鸿蒙实时及历史共用一张 GPU 图');
+      eq(gpu.series[1].data[0][1],279,'鸿蒙 GPU 频率 Hz 转 MHz');
+      eq(gpu.yAxis.map(a=>a.position+':'+a.name).join(','),'left:%,right:MHz','鸿蒙 GPU 负载与频率双轴');
+    }
     const totals={children:[{style:{}},{style:{}}]}, paintTotals=window.PerfCharts.updateNetworkTotals;
     paintTotals(totals,{up:0,down:1250000},true,'按有效速率窗估算');
     eq(totals.children.map(node=>node.textContent).join('|'),'上行总计 约 0 MB|下行总计 约 1.25 MB','网络标题从上到下独立显示双向整场估算，保留有效零');
@@ -1566,6 +1602,19 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       eq(series[2].data.at(-1)[1],0,'鸿蒙独立窗口的进程占整机容量保留有效零');
     }
     window.PerfPlatformCards.dispose(root);
+    const frameTimeKeys=['frame_time.p50_ms','frame_time.p95_ms','frame_time.max_ms'];
+    const frameTimeMetrics=Object.fromEntries(frameTimeKeys.map((key,i)=>[key,{
+      unit:'ms', scope:'game_render_layer',view:{version:1,label:['P50','P95','Max'][i],
+        group:'帧时间',color:['#80deea','#ffab40','#ef5350'][i],summary:[]}}]));
+    for (const history of [false,true]) {
+      const points=[16,null,32].map((value,i)=>({time:i+1,
+        values:Object.fromEntries(frameTimeKeys.map(key=>[key,value]))}));
+      window.PerfPlatformCards.render(root,frameTimeMetrics,points,0,'s',[],history,'harmony-frame','harmonyos');
+      const frame=option('frame_time_p50_ms');
+      eq(frame.series.map(s=>s.name).join('/'),'P50/P95/Max','鸿蒙帧时间三条曲线共用一图');
+      eq(frame.series[0].data[1][1],null,'无帧间隔的窗口保持缺口');
+      window.PerfPlatformCards.dispose(root);
+    }
     const resources={
       [readKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},
       [writeKey]:{unit:'bytes/s',scope:'process',statistic:'counter_rate'},

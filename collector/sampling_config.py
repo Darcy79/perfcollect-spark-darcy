@@ -4,7 +4,7 @@ import json
 import math
 
 MIN_ANDROID_INTERVAL_S = 0.5
-DEFAULT_INTERVALS = {"fps": MIN_ANDROID_INTERVAL_S, "cpu": 1.0, "mem": 2.0, "net": 1.0, "therm": 2.0}
+DEFAULT_INTERVALS = {"fps": MIN_ANDROID_INTERVAL_S, "cpu": 1.0, "mem": 2.0, "net": 1.0, "therm": 2.0, "gpu": 1.0}
 # Retain the previous accepted configuration range to migrate legacy CPU JSON at runtime.
 MIN_INTERVALS = {**DEFAULT_INTERVALS, "cpu": MIN_ANDROID_INTERVAL_S}
 _LEGACY_CPU_QUERY_MIN_S = 0.3

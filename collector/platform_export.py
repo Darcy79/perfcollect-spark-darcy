@@ -240,7 +240,7 @@ def write_platform_csv(rows, stream):
     _csv_header(writer, has_scope_reason)
     for sample in model['samples']:
         if model['meta'].get('platform') == 'harmonyos':
-            sample = _with_game_frame_jank(sample)
+            sample = _with_harmony_frame_metrics(sample)
         _csv_sample(writer, sample, has_scope_reason)
 
 
@@ -290,8 +290,10 @@ def export_model(rows):
                                   if isinstance(r.get('payload'), dict) and r['payload'].get('hosted_target')), None)}
 
 
-def _with_game_frame_jank(sample):
-    """Older Harmony captures archived verified frame intervals before publishing counts."""
+def _with_harmony_frame_metrics(sample):
+    """Derive window frame times and backfill legacy game Jank from recorded intervals."""
+    from platform_live import with_harmony_frame_times
+    sample = with_harmony_frame_times(sample)
     metrics = sample['metrics']
     if (metrics.get('fps', {}).get('source') != 'RenderService.wagame_buffer'
             or ('jank.game_frame_intervals' in metrics and 'jank.game_frame_intervals_big' in metrics)):
@@ -305,7 +307,7 @@ def _with_game_frame_jank(sample):
 def chart_sample(sample, platform=None, traffic=None):
     """Fields used by the live-style charts, scope checks and historical quality table."""
     if platform == 'harmonyos':
-        sample = _with_game_frame_jank(sample)
+        sample = _with_harmony_frame_metrics(sample)
     projected = {k: sample[k] for k in ('sample_id', 'source_timestamp', 'observation_mode',
                  'observation_source', 'frame_intervals_ns', 'frame_interval_observation') if k in sample}
     projected['source_timestamp'] = chart_timestamp(sample)

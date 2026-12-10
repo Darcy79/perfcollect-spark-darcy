@@ -270,7 +270,7 @@ uv run --no-project python export_report.py --input output/20260812_164653/perfc
 uv run --with openpyxl python export_report.py --input output/20260812_164653/perfcollect_20260812_164653.jsonl --format xlsx # Excel
 ```
 
-> xlsx 需要 openpyxl，用 `uv run --with openpyxl` 即可（零安装）。导出列：时间/FPS/Jank/帧时间P50·P95·Max/刷新率/CPU整机·进程/PSS·RSS/上下行速率/温度/功率/电流/电压；v76 新数据另含短窗聚合列，v79 为每类指标追加采样时刻、年龄、序号和复用标记，旧列保持不变。
+> xlsx 需要 openpyxl，用 `uv run --with openpyxl` 即可（零安装）。导出列：时间/FPS/Jank/帧时间P50·P95·Max/刷新率/CPU整机·进程/PSS·RSS/上下行速率/电池温度；v76 新数据另含短窗聚合列，v79 为每类指标追加采样时刻、年龄、序号和复用标记。
 
 ## 常用参数
 
@@ -363,7 +363,7 @@ python main.py --package com.example.game --process-pattern "" --web
 采集数据位于 `output/android/<时间戳>/perfcollect_<时间戳>.jsonl`，每行一个采样点（JSON）：
 
 ```json
-{"ts": 1723412345.678, "t_ms": 1234.5, "fps": {"total_frames": 126, "fps": 59.86, "jank_rate": 0.0, "frame_p50_ms": 16.7, "frame_p95_ms": 16.8, "frame_max_ms": 17.0, "refresh_hz": 60.0}, "cpu": {"pid": 12345, "cpu_total_pct": 12.3, "cpu_proc_pct": 8.5}, "mem": {"pid": 12345, "pss_kb": 234567, "vmrss_kb": 345678}, "net": {"rx_kbps": 7.8, "tx_kbps": 1.7}, "therm": {"temp_c": 36.0, "current_ma": null, "voltage_v": 4.12, "power_w": null}}
+{"ts": 1723412345.678, "t_ms": 1234.5, "fps": {"total_frames": 126, "fps": 59.86, "jank_rate": 0.0, "frame_p50_ms": 16.7, "frame_p95_ms": 16.8, "frame_max_ms": 17.0, "refresh_hz": 60.0}, "cpu": {"pid": 12345, "cpu_total_pct": 12.3, "cpu_proc_pct": 8.5}, "mem": {"pid": 12345, "pss_kb": 234567, "vmrss_kb": 345678}, "net": {"rx_kbps": 7.8, "tx_kbps": 1.7}, "therm": {"temp_c": 36.0}}
 ```
 
 | 键 | 含义 |
@@ -373,7 +373,7 @@ python main.py --package com.example.game --process-pattern "" --web
 | `cpu.cpu_total_pct` | 整机 CPU 占用%；`cpu_proc_pct` = 目标进程 CPU（**单核折算，多核满载可 >100%**） |
 | `mem.pss_kb` / `vmrss_kb` | PSS 内存（与 PerfDog 同口径）/ RSS 驻留内存（同源解析，恒满足 RSS ≥ PSS） |
 | `net.rx_kbps` / `tx_kbps` | **整机网络流量（除 lo）**，非进程级（免 root 免 profileable 方案的固有口径，PerfDog 官方免 root 同理） |
-| `therm.temp_c` / `current_ma` / `voltage_v` / `power_w` | 电池温度 / 电流 / 电压 / 功率（**温度是电池温度 ≠ SoC 温度**；机型无权限时为 null） |
+| `therm.temp_c` | 电池温度（**温度是电池温度 ≠ SoC 温度**；机型无权限时为 null） |
 
 > 完整指标口径详解见 `指标说明.md`。
 
@@ -395,7 +395,7 @@ python main.py --package com.example.game --process-pattern "" --web
 - **FPS 一直为 `-`/0**：微信小游戏的 WebGL 渲染走 SurfaceView，`dumpsys gfxinfo` 采不到帧（已实测确认），采集器改用 **SurfaceFlinger 帧统计**（`--latency` 按渲染层读取，PerfDog 同思路）。**静止画面 FPS=0 是正常的**（画面没变化就不提交新帧）；游戏操作/战斗时才有帧率。若一直 0，确认游戏真的在渲染画面。
 - **FPS 上限 / 高刷新率**：采集器支持 90/120/144Hz；为防极少帧样本算出非物理高值，会按“有效刷新率×1.5”做保护性钳制（刷新率异常时兜底 240FPS），并落盘 `fps_clamped=true`。正常游戏上屏帧率上限 = 手机当前屏幕刷新率；看板 FPS 图会自动放缩。
 - **Jank 率口径**：帧间隔超过 **2×实际呈现节奏×1.1** 算卡顿帧（节奏 = 帧间隔中位数吸附标准档 60/90/120/144Hz；游戏锁 60fps → 阈值 36.7ms）。旧版按面板刷新周期判定，高刷面板 + 锁帧游戏会误报 70~100% 假 Jank，已修复（详见 `指标说明.md`「一、2」）。
-- **温度/功耗显示为空**：部分机型电池节点需 root（部分设备的 `/sys` 节点即如此），工具已自动降级 `dumpsys battery` 读温度/电压；电流节点多数机型读不到，属正常。看板会隐藏无数据的图表。
+- **温度显示为空**：设备的电池温度节点和备用来源 `dumpsys battery` 均未返回有效温度时，看板隐藏温度图。
 - **CPU 进程占用为 0**：首次采样为基准点（差值算法需两个点），下一轮即有值。
 - **命令行 `adb` 报"找不到 adbwinapi.dll"**：多半是 adb 文件被复制进 `C:\Windows\System32` 后无法加载（System32 为 64 位目录，DLL 加载不匹配）。**采集器已自动绕过**（优先用 `C:\platform-tools\adb.exe`），不影响使用；想彻底修好可手动清掉 System32 里的坏文件（以管理员身份开命令提示符）：
   ```bat

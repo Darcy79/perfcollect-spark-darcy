@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=287">
+<link rel="stylesheet" href="/assets/style.css?v=292">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -101,7 +101,11 @@
         <div id="chart-net" class="chart"></div>
       </section>
       <section class="chart-card">
-        <div class="chart-head"><h2>电池温度 / 功率</h2><div id="stat-temp" class="stat-line"></div></div>
+        <div class="chart-head"><h2>整机 GPU</h2></div>
+        <div id="chart-gpu" class="chart"></div>
+      </section>
+      <section class="chart-card">
+        <div class="chart-head"><h2>电池温度</h2><div id="stat-temp" class="stat-line"></div></div>
         <div id="chart-temp" class="chart"></div>
       </section>
     </div>
@@ -126,9 +130,9 @@
 </dialog>
 <div class="pd-toast" id="pd-toast" role="status"></div>
 
-<script src="/assets/echarts.min.js?v=287"></script>
-<script src="/assets/app.js?v=287"></script>
-<script src="/assets/report_actions.js?v=287"></script>
-<script src="/assets/report.js?v=287"></script>
+<script src="/assets/echarts.min.js?v=292"></script>
+<script src="/assets/app.js?v=292"></script>
+<script src="/assets/report_actions.js?v=292"></script>
+<script src="/assets/report.js?v=292"></script>
 </body>
 </html>

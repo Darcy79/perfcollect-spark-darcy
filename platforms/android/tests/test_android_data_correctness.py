@@ -83,8 +83,10 @@ class AndroidDataCorrectnessTests(unittest.TestCase):
         sys_temp = "605"
 
         def query(args):
-            return {"temp": sys_temp, "voltage_now": "4100000", "current_now": "1000",
-                    "battery": "temperature: 430\nvoltage: 4000"}[args[-1].rsplit("/", 1)[-1]]
+            if args[0] == "cat" and args[-1].endswith("/battery/temp"):
+                return sys_temp
+            self.assertIn("dumpsys battery", args[-1])
+            return "temperature: 430"
 
         adb = SimpleNamespace(shell=query)
         reading = ThermalCollector(adb).sample(0)

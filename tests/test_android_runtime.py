@@ -326,7 +326,7 @@ class TestMainAndroidRuntimeCleanup(unittest.TestCase):
             preparation.connect.return_value = SimpleNamespace(
                 adb=Mock(serial="USB"), info={"label":"USB", "network_note":None}, close=Mock())
             preparation.prepare_target.return_value = SimpleNamespace(resolver=resolver, pid=42,
-                collectors={key:Mock() for key in ("fps","cpu","mem","net","therm")})
+                collectors={key:Mock() for key in ("fps","cpu","mem","net","therm","gpu")})
             if callback_ui is not None:
                 def prepare_after_label_abort(*args, **kwargs):
                     callback_ui.abort_label_resolve.assert_called_once_with()

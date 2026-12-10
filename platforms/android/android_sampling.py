@@ -8,6 +8,8 @@ SF_FRAMES = "_sf_frames"
 
 def project_android_recording(key, value, recording):
     frames = value.pop("_raw_frames", None)
+    if key == "gpu":
+        recording["backend"] = "adb_gpu_shell"
     if key == "fps":
         probe_recording = value.pop("_fps_probe_recording", None)
         if probe_recording is not None:

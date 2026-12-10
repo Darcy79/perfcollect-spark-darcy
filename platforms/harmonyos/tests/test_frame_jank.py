@@ -1,4 +1,4 @@
-"""Boundary and malformed-input regressions for Harmony frame counts."""
+"""Boundary and malformed-input regressions for Harmony frame statistics."""
 from copy import deepcopy
 from pathlib import Path
 import sys
@@ -7,7 +7,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from perfcollectharmony.frame_jank import (
-    GAME_JANK_KEYS, JANK_KEYS, frame_interval_fields, frame_jank_metrics, game_frame_jank_metrics,
+    FRAME_TIME_KEYS, GAME_JANK_KEYS, JANK_KEYS, frame_interval_fields, frame_jank_metrics,
+    game_frame_jank_metrics, harmony_frame_time_metrics,
 )
 from perfcollectharmony.metrics import map_round
 
@@ -85,6 +86,9 @@ class FrameJankTests(unittest.TestCase):
         derived = game_frame_jank_metrics(sample)
         self.assertEqual([(None, reason)] * 2,
                          [(derived[key]['value'], derived[key]['reason_code']) for key in GAME_JANK_KEYS])
+        frame_time = harmony_frame_time_metrics(sample)
+        self.assertEqual([(None, reason)] * 3,
+                         [(frame_time[key]['value'], frame_time[key]['reason_code']) for key in FRAME_TIME_KEYS])
 
     def test_game_projection_preserves_existing_metrics_and_ignores_non_game_rows(self):
         sample = self.game_sample(100_000_000, 300_000_000)
@@ -105,6 +109,7 @@ class FrameJankTests(unittest.TestCase):
         del sample['frame_intervals_ns']
         del sample['frame_interval_observation']
         self.assertEqual({}, game_frame_jank_metrics(sample))
+        self.assertEqual({}, harmony_frame_time_metrics(sample))
         sample['metrics']['fps']['reason_code'] = 'timing_query_failed'
         self.assert_game_missing(sample, 'game_fps_observation_missing')
 
@@ -152,3 +157,67 @@ class FrameJankTests(unittest.TestCase):
                                                                'source', 'algorithm_version')))
             self.assertEqual((1, label, '卡顿', ['sum']),
                              tuple(metric['view'][field] for field in ('version', 'label', 'group', 'summary')))
+
+    def test_frame_time_projects_nearest_rank_with_native_source_and_view(self):
+        values = [index * 1_000_000 + 500_000 for index in range(20, 0, -1)]
+        ordinary = {'metrics': map_round({'fpsJitters': ';;'.join(map(str, values))}, round_index=0,
+                                         package='org.example.app', include_fps=True)['metrics']}
+        game = self.game_sample(*values)
+        for sample, source, scope in ((ordinary, 'SP_daemon.fpsJitters', 'unknown'),
+                                      (game, 'RenderService.wagame_buffer.presentTime', 'game_render_layer')):
+            with self.subTest(source=source):
+                before = deepcopy(sample)
+                metrics = harmony_frame_time_metrics(sample)
+                self.assertEqual(before, sample)
+                self.assertEqual((10.5, 19.5, 20.5), tuple(metrics[key]['value'] for key in FRAME_TIME_KEYS))
+                colors = ('#80deea', '#ffab40', '#ef5350')
+                for key, label, color in zip(FRAME_TIME_KEYS, ('P50', 'P95', 'Max'), colors):
+                    metric = metrics[key]
+                    self.assertEqual(('ms', scope, source, None), tuple(metric[field] for field in (
+                        'unit', 'scope', 'source', 'reason_code')))
+                    self.assertEqual({'version': 1, 'label': label, 'group': '帧时间', 'color': color, 'summary': []},
+                                     metric['view'])
+                sample['metrics'][FRAME_TIME_KEYS[0]] = {'value': 7}
+                self.assertEqual(FRAME_TIME_KEYS[1:], tuple(harmony_frame_time_metrics(sample)))
+                sample['metrics'].update(metrics)
+                self.assertEqual({}, harmony_frame_time_metrics(sample))
+
+        self.assertEqual({'duration_ns': 1_000_000_000, 'end_host_monotonic_ns': 5_000_000_000},
+                         game['metrics'][FRAME_TIME_KEYS[0]]['native_window'])
+        self.assertEqual('one_native_fpsJitters_round', ordinary['metrics'][FRAME_TIME_KEYS[0]]['window']['reason'])
+        self.assertEqual([0.000001] * 3, [item['value'] for item in harmony_frame_time_metrics(self.game_sample(1)).values()])
+
+    def test_frame_time_requires_matching_complete_smartperf_evidence(self):
+        native = {'scope': 'unknown', 'source': 'SP_daemon.fpsJitters', 'unit': 'ns',
+                  'raw': '16000000;;32000000', 'value': [16_000_000, 32_000_000]}
+        self.assertEqual({}, harmony_frame_time_metrics({'metrics': {'fps': {'value': 60}}}))
+        sample = {'metrics': {'frame_intervals_ns': native}, 'frame_intervals_ns': [16_000_000, 33_000_000]}
+        self.assertEqual({'invalid_frame_intervals'},
+                         {metric['reason_code'] for metric in harmony_frame_time_metrics(sample).values()})
+        sample.pop('frame_intervals_ns')
+        for changes, reason in (({'raw': None, 'reason_code': 'missing_field'}, 'missing_field'),
+                                ({'raw': '16000000;;'}, 'invalid_frame_intervals'),
+                                ({'value': [16_000_000, 31_000_000]}, 'invalid_frame_intervals'),
+                                ({'value': [16_000_000, True]}, 'invalid_frame_intervals'),
+                                ({'raw': float('nan')}, 'invalid_frame_intervals'),
+                                ({'raw': str(1 << 63), 'value': [1 << 63]}, 'invalid_frame_intervals')):
+            with self.subTest(changes=changes):
+                sample['metrics']['frame_intervals_ns'] = {**native, **changes}
+                derived = harmony_frame_time_metrics(sample)
+                self.assertEqual([(None, reason)] * 3,
+                                 [(metric['value'], metric['reason_code']) for metric in derived.values()])
+        sample['metrics']['frame_intervals_ns'] = native
+        sample['metrics']['fps'] = {'source': 'other_source', 'value': 60}
+        self.assertEqual({}, harmony_frame_time_metrics(sample))
+
+    def test_frame_time_retains_saved_game_rejection_after_invalid_evidence_is_removed(self):
+        sample = self.game_sample(16_000_000)
+        sample['frame_interval_observation']['source_timestamp']['value'] = float('nan')
+        sample['metrics'].update(game_frame_jank_metrics(sample))
+        del sample['frame_intervals_ns'], sample['frame_interval_observation']
+        derived = harmony_frame_time_metrics(sample)
+        self.assertEqual({'game_frame_device_timestamp_invalid'},
+                         {metric['reason_code'] for metric in derived.values()})
+        del sample['metrics'][GAME_JANK_KEYS[1]]
+        derived = harmony_frame_time_metrics(sample)
+        self.assertEqual({'game_frame_intervals_missing'}, {metric['reason_code'] for metric in derived.values()})

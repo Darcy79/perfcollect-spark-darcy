@@ -33,7 +33,7 @@ def _sample(index, offset=0):
         "cpu": {"cpu_total_pct": 25 + index, "cpu_proc_pct": 7 + index / 2},
         "mem": {"pss_kb": 300_000 + index * 2_000, "vmrss_kb": 320_000 + index * 2_000},
         "net": {"rx_kbps": 10 + index * 2, "tx_kbps": 3 + index},
-        "therm": {"temp_c": 35 + index / 5, "power_w": 2.5 + index / 20},
+        "therm": {"temp_c": 35 + index / 5},
     }
 
 

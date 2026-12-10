@@ -90,7 +90,10 @@ class TestExportQualityColumns(unittest.TestCase):
 
     def test_columns_appended_at_end(self):
         keys = [k for k, _ in COLUMNS]
-        self.assertEqual(keys[-2:], ["fps_clamped", "fps_warn"])
+        self.assertEqual(keys[keys.index("therm_is_reused")+1:], [
+            "fps_clamped", "fps_warn", "gpu_load_pct", "gpu_freq_mhz",
+            "gpu_sampled_at_ms", "gpu_age_ms", "gpu_seq", "gpu_is_reused",
+        ])
         self.assertIn("fps_source", keys)          # 原有列仍在
         self.assertEqual(keys[0], "t_ms")
 

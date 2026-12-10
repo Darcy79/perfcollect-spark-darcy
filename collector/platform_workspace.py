@@ -32,7 +32,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
     if execution not in ('device_capture', 'synthetic', 'offline_replay', 'unknown'):
         raise ValueError('Backend execution is unavailable or invalid')
     stop = threading.Event()
-    live = LiveBatchProjection()
+    live = LiveBatchProjection(platform=platform)
     def request_stop():
         stop.set()
         web.set_status(phase="saving", running=False, message="已请求停止，等待当前设备命令结束并保存…")

@@ -9,7 +9,8 @@ from android_backend import create_process_collectors, create_resolver
 from device_info import probe_device_info
 from metrics.cpu import CpuCollector
 from metrics.network import DeviceNetworkCollector
-from metrics.thermal import BatchedThermalCollector
+from metrics.thermal import ThermalCollector
+from .android_gpu import GpuCollector
 from .android_network_state import snapshot_network_state
 
 
@@ -57,13 +58,14 @@ class AndroidDeviceMetadata:
 class AndroidPreparation:
     def __init__(self, *, adb_factory=Adb, connection_reader=describe_connection,
                  resolver_factory=create_resolver, collectors_factory=create_process_collectors,
-                 thermal_factory=BatchedThermalCollector, cores_reader=CpuCollector.probe_cores,
-                 device_reader=probe_device_info):
+                 thermal_factory=ThermalCollector, cores_reader=CpuCollector.probe_cores,
+                 device_reader=probe_device_info, gpu_factory=GpuCollector):
         self.adb_factory = adb_factory
         self.connection_reader = connection_reader
         self.resolver_factory = resolver_factory
         self.collectors_factory = collectors_factory
         self.thermal_factory = thermal_factory
+        self.gpu_factory = gpu_factory
         self.cores_reader = cores_reader
         self.device_reader = device_reader
 
@@ -126,6 +128,7 @@ class AndroidPreparation:
             self._checkpoint(cancelled, "after_collectors", connection)
             collectors["net"] = DeviceNetworkCollector(connection.adb)
             collectors["therm"] = self.thermal_factory(connection.adb)
+            collectors["gpu"] = self.gpu_factory(connection.adb)
             self._checkpoint(cancelled, "after_thermal", connection)
             return PreparedAndroidTarget(package, process_pattern, resolver, pid, collectors)
         except BaseException as error:

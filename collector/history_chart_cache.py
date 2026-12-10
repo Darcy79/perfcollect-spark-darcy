@@ -13,7 +13,7 @@ MAX_CACHE = 64 * 1024 * 1024
 
 
 def projection_digest():
-    return hashlib.sha256(b'platform-charts-v5-report-ram\0')
+    return hashlib.sha256(b'platform-charts-v6-harmony-frame-time\0')
 
 
 def report_key(path):
