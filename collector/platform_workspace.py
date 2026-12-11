@@ -205,6 +205,7 @@ def _run_platform_capture(web, serial, backend, *, platform, policy: Application
                     web.set_status(platform_samples=receiver.count,
                                    **live.accept(event["payload"]["samples"], time.time(),
                                                  received_monotonic_ns=received_ns,
+                                                 transport_received_ns=event["payload"].get("host_received_monotonic_ns"),
                                                  readonly_status=True,
                                                  persist_ms=(persisted_ns - received_ns) / 1000000))
                 return ack

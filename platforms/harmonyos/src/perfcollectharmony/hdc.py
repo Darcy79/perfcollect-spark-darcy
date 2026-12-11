@@ -902,6 +902,12 @@ class HdcClient:
     def render_service_surfaces(self, connect_key, *, stop_event=None, timeout_s=3):
         return self._render_query(connect_key, 'hidumper -s RenderService -a surface', stop_event, timeout_s=timeout_s)
 
+    def app_ability_dump(self, connect_key, *, stop_event, timeout_s):
+        """Read current ability state with a separate small deadline and output cap."""
+        if not 0 < timeout_s <= 0.45:
+            raise ValueError('ability observation timeout must be >0 and <=0.45 seconds')
+        return self._render_query(connect_key, 'aa dump -l', stop_event, timeout_s=timeout_s, output_budget_bytes=65536)
+
     def render_service_surface_timing(self, connect_key, name, *, stop_event=None, timeout_s=3):
         from .render_surface import validate_game_surface_name
         validate_game_surface_name(name)

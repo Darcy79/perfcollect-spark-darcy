@@ -14,7 +14,7 @@ from itertools import chain
 from contextlib import ExitStack
 from metric_registry import event_samples
 from network_traffic import NetworkTraffic
-from platform_live import chart_timestamp
+from platform_live import chart_instance, chart_timestamp
 
 
 def ensure_report_exports(report):
@@ -304,13 +304,20 @@ def _with_harmony_frame_metrics(sample):
     return {**sample, 'metrics': {**metrics, **derived}} if derived else sample
 
 
-def chart_sample(sample, platform=None, traffic=None):
+def chart_sample(sample, platform=None, traffic=None, timing=None, host_ns=None):
     """Fields used by the live-style charts, scope checks and historical quality table."""
     if platform == 'harmonyos':
         sample = _with_harmony_frame_metrics(sample)
     projected = {k: sample[k] for k in ('sample_id', 'source_timestamp', 'observation_mode',
                  'observation_source', 'frame_intervals_ns', 'frame_interval_observation') if k in sample}
     projected['source_timestamp'] = chart_timestamp(sample)
+    instance = chart_instance(sample)
+    if instance is not None:
+        projected['instance'] = instance
+    if timing is not None:
+        gap = timing.observe(sample, host_ns)
+        if gap:
+            projected['round_gap'] = gap
     windows = traffic.add(sample) if traffic is not None else None
     if windows:
         projected['network_windows'] = windows
@@ -393,6 +400,8 @@ def _chart_rows(rows, compact):
     if meta.get('format') != 'perfcollect-platform-v1':
         yield from chain([meta], stream)
         return
+    from platform_live import HarmonyRoundTiming
+    timing = HarmonyRoundTiming() if meta.get("platform") == "harmonyos" else None
     packer = ChartMetricPacker() if compact else None
     traffic = NetworkTraffic()
     meta = {**meta, 'network_totals': traffic.totals}
@@ -413,7 +422,7 @@ def _chart_rows(rows, compact):
                 device = harmony_cpu_device(meta.get('device_info'), samples)
                 if device is not None:
                     meta['device_info'] = device
-            projected = (chart_sample(s, meta.get('platform'), traffic) for s in samples)
+            projected = (chart_sample(s, meta.get('platform'), traffic, timing, payload.get('host_received_monotonic_ns')) for s in samples)
             body = {'samples': [packer.pack(s) for s in projected] if packer else list(projected)}
             if kind == 'diagnostic':
                 body['kind'] = payload['kind']
@@ -438,8 +447,13 @@ def render_platform_html(rows, assets_dir=None):
     packer = ChartMetricPacker()
     traffic = NetworkTraffic()
     packed = []
-    for sample in model['samples']:
-        packed.append(packer.pack(chart_sample(sample, model['meta'].get('platform'), traffic)))
+    from platform_live import HarmonyRoundTiming
+    platform = model['meta'].get('platform')
+    timing = HarmonyRoundTiming() if platform == 'harmonyos' else None
+    for row in rows:
+        for sample in event_samples(row):
+            projected = chart_sample(sample, platform, traffic, timing, row['payload'].get('host_received_monotonic_ns'))
+            packed.append(packer.pack(projected))
     model['meta'] = {**model['meta'], 'network_totals': traffic.totals}
     model['samples'] = packed
     return _platform_html(model, packer.templates, assets_dir)

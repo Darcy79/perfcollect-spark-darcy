@@ -78,8 +78,12 @@ def _game_interval_reason(sample, fps, intervals):
     if fps.get('scope') != _GAME_SCOPE:
         return 'game_frame_identity_unverified'
     value = fps.get('value')
+    reported_reason = fps.get('frame_interval_reason')
+    if (intervals is not None or sample.get('frame_interval_observation') is not None
+            or not isinstance(reported_reason, str) or not re.fullmatch(r'[a-z_]{1,64}', reported_reason)):
+        reported_reason = None
     if value is None or fps.get('reason_code'):
-        return 'game_fps_observation_missing'
+        return reported_reason or 'game_fps_observation_missing'
     if type(value) not in (int, float) or value < 0 or (type(value) is float and not isfinite(value)):
         return 'game_fps_value_invalid'
     if value == 0:
@@ -88,7 +92,7 @@ def _game_interval_reason(sample, fps, intervals):
     if observation is not None and not isinstance(observation, Mapping):
         return 'game_frame_observation_invalid'
     if intervals is None:
-        return 'game_frame_intervals_missing'
+        return reported_reason or 'game_frame_intervals_missing'
     if not isinstance(intervals, (list, tuple)) or any(type(item) is not int or item <= 0 for item in intervals):
         return 'game_frame_intervals_invalid'
     if not intervals:

@@ -676,6 +676,11 @@ if (typeof computeCompleteness !== 'function') {
   paintGpu([{load_pct:0,freq_mhz:320,max_freq_mhz:900},{load_pct:null,freq_mhz:480}]);
   eq(charts.gpu.option.yAxis.map(a=>a.position+':'+a.max).join(','),'left:100,right:900','Android GPU 双轴分别使用百分比和实测硬件上限');
   eq(JSON.stringify(charts.gpu.option.series[0].data),'[0,null]','Android GPU 保留负载零和缺测');
+  const androidRows=[0,null,null,50].map((v,i)=>({t_ms:i*500,cpu:{cpu_proc_pct:10,pid:1},gpu:{load_pct:v}}));
+  window.PerfCharts.renderAll(charts,androidRows,{zoom:true});
+  eq(charts.gpu.option.series[0].data[1]?.held,true,'安卓半秒窗沿用真实零值');
+  eq(charts.gpu.option.series[0].data[2],null,'安卓连续第二次缺测留空');
+  eq(androidRows[1].gpu.load_pct,null,'绘图沿用不修改安卓原始观测');
   paintGpu([{freq_mhz:279}]);
   eq(charts.gpu.option.series.length,1,'单项 GPU 仅绘出可用指标');
   eq(charts.gpu.option.yAxis[0].position,'right','只有频率时仍读右轴');
@@ -860,7 +865,7 @@ if (typeof computeCompleteness !== 'function') {
   window.PerfCharts.renderAll(charts,longRows,{zoom:true});
   eq(charts.net.__rangeSource.lines(0,1).at(-1),'下行小计 约 1 MB　上行小计 约 0 MB　合计 约 1 MB','Android 选区按实际采样窗口去重并换算字节');
   eq(netOption.xAxis.data,peakOption.xAxis.data,'长报告的上下行与帧时间共用同一组抽稀时刻');
-  eq(netOption.yAxis.map(axis=>axis.name).join('/'),'下行 KB/s/上行 KB/s · 刻度放大 ×1000','长报告按全量峰值计算弱方倍率');
+  eq(netOption.yAxis.map(axis=>axis.name).join('/'),'下行 KB/s/上行 KB/s','长报告两侧轴名仅展示方向与物理单位');
   eq(netOption.yAxis[0].max/netOption.yAxis[1].max,1000,'长报告网络纵轴在同一零线上保持标注的比例');
   eq(netOption.tooltip.formatter([{dataIndex:netOption.xAxis.data.indexOf(7.5)}]).includes('17517.51'),true,'抽稀前的独立下行峰保留正确时间和原值');
   eq(netOption.series[1].data[netOption.xAxis.data.indexOf(24.5)],5,'线性上行也保留其独立峰值');
@@ -1549,7 +1554,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(option('mem_gpu_kb').series[0].name,'进程 GPU 内存','GPU内存不冒充GPU负载');
     eq(option('therm_shell_front_c').series[0].data[0][1],34.3,'设备正面温度已接公共图表');
     eq(mem.series[0].data[0][1],100,'实际图卡bytes转换MiB后交给公共绘图');
-    eq(mem.series[0].data[1][1],null,'实际图卡缺数仍断线');
+    eq(mem.series[0].data[1][1],100,'内存图可沿用上一窗的观测值');
     eq(mem.yAxis.name,'MiB','实际图卡保持footprint显示单位');
     eq(mem.series[0].name,'进程物理占用','实际图卡不冒称PSS');
     eq(mem.series[0].sampling,'lttb','实际图卡使用共同系列默认值');
@@ -1575,10 +1580,15 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     for (const history of [false,true]) {
       window.PerfPlatformCards.dispose(root);
       const d={gpu_load:{unit:'%',scope:'device'},gpu_cur_freq:{unit:'Hz',source:'SP_daemon.gpuFrequency',scope:'device'}};
-      const p=[{time:0,values:{gpu_load:0,gpu_cur_freq:279000000}},{time:1,values:{gpu_load:50,gpu_cur_freq:null}}];
+      const p=[{time:0,values:{cpu_process_pct:12,gpu_load:0,gpu_cur_freq:279000000}},{time:1,values:{cpu_process_pct:11,gpu_load:50,gpu_cur_freq:null}},{time:2,values:{cpu_process_pct:10,gpu_load:40,gpu_cur_freq:null}}];
       window.PerfPlatformCards.render(root,d,p,0,'s',[],history,'gpu-'+history,'harmonyos');
       const gpu=charts.at(-1).options.find(o=>o.tooltip);
+      eq(gpu.legend.right >= gpu.grid.right+25,true,'GPU 图例避开右侧 MHz 单位');
       eq(gpu.series.map(s=>s.name).join(','),'GPU 负载,GPU 频率','鸿蒙实时及历史共用一张 GPU 图');
+      eq(gpu.series[1].data[1][1],279,'有独立进程观测时允许沿用一窗');
+      eq(gpu.series[1].data[2][1],null,'连续缺测不可再次沿用');
+      eq(gpu.tooltip.formatter([{dataIndex:1,value:[1,50],axisValue:1}]).includes('沿用上一窗'),true,'沿用值的气泡可追溯');
+      eq(gpu.yAxis[1].nameTextStyle.align,'center','右轴标题以轴线为中心');
       eq(gpu.series[1].data[0][1],279,'鸿蒙 GPU 频率 Hz 转 MHz');
       eq(gpu.yAxis.map(a=>a.position+':'+a.name).join(','),'left:%,right:MHz','鸿蒙 GPU 负载与频率双轴');
     }
@@ -1741,7 +1751,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       cpu.clickAt(.2);
       eq(snapshot.innerHTML.includes('0.5 MB/s')&&snapshot.innerHTML.includes('0 MB/s')&&snapshot.innerHTML.includes('（0 秒）'),true,'锁定异步 CPU 事件时磁盘使用气泡读数并注明观测时刻');
       cpu.clickAt(1.1);
-      eq(snapshot.innerHTML.includes('—')&&snapshot.innerHTML.includes('1.5 MB/s')&&!snapshot.innerHTML.includes('0.5 MB/s'),true,'磁盘明确缺测时不回填先前的有效读数');
+      eq(snapshot.innerHTML.includes('沿用上一窗')&&snapshot.innerHTML.includes('1.5 MB/s')&&snapshot.innerHTML.includes('0.5 MB/s'),true,'iOS 锁点显示一次沿用值并标注，与同窗真实速率并列');
     } finally {
       api.makeChart=makeTestChart;
       if(oldObserver===undefined)delete globalThis.IntersectionObserver;
@@ -1998,6 +2008,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       unit:'fps',source:'RenderService.wagame_buffer',reason_code:reason},mem_pss_kb:{unit:'kB',value:i}}
   }));
   const gameModel=window.PerfReportModel.fromSamples(gamePolls,{platform:'harmonyos'});
+  eq(gameModel.points.map(p=>p.fps_reason||'').join(','),',,layer_not_observed,','图层缺测原因只属于本次实际观测');
   eq(JSON.stringify(cards.data(gameModel.points,'fps',0,'s')),JSON.stringify([[0,60],[2,null],[3,60]]),'旧小游戏报告跳过资源轮询，图层消失仍保留真实缺口');
   eq(cards.data(gameModel.points,'mem_pss_kb',0,'s').length,4,'FPS等待不删除同轮PSS');
   eq(wxModel.changed.length===0 && wxModel.descriptors.mem_pss_kb.attribution_varied,true,'同进程绑定失效保持曲线并提示归属变化');
@@ -2188,7 +2199,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       {name:'下行',rateDirection:'下行',color:'#4cd',data:down}]});
   }
   const network=networkOption([0,7000],[0,3]);
-  eq(JSON.stringify(network.yAxis.map(a=>[a.name,a.position,a.axisLabel.color])),JSON.stringify([['下行 KB/s','left','#4cd'],['上行 KB/s · 刻度放大 ×500','right','#f62']]),'双轴颜色和方向固定，仅弱侧名称标明实际倍率');
+  eq(JSON.stringify(network.yAxis.map(a=>[a.name,a.position,a.axisLabel.color])),JSON.stringify([['下行 KB/s','left','#4cd'],['上行 KB/s','right','#f62']]),'双轴颜色和方向固定，轴名保持简洁');
   eq(JSON.stringify(network.grid), JSON.stringify(window.PerfCharts.metricOption({series:[]}).grid), '网络双轴与单轴图共用绘图区');
   eq(network.series.map(s=>s.yAxisIndex).join(','),'1,0','按方向绑定左右轴，不依赖图例顺序');
   for (const [down,up,ratio] of [[79,10,1],[80,10,2],[150,10,5],[299,10,5],[300,10,10],[3,7000,1/500]]) {

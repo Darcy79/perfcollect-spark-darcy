@@ -6,6 +6,39 @@ import re
 from .hdc import HdcError
 from .sampling import PACKAGE_RE
 
+_ABILITY_START = 'AbilityRecord ID #'
+_ABILITY_BUNDLE = re.compile(r'bundle name \[([^\]]+)\]')
+_ABILITY_STATE = re.compile(r'(app )?state #([^\s]+)(?:\s+.*)?')
+_KNOWN_ABILITY_STATES = {'FOREGROUND', 'BACKGROUND', 'INITIAL', 'INACTIVE', 'ACTIVATING', 'TERMINATING'}
+
+
+def _ability_records(abilities):
+    bundles, states, app_states = [], [], []
+    has_header = False
+    for line in map(str.strip, abilities.splitlines()):
+        if line.startswith(_ABILITY_START):
+            yield has_header, bundles, states, app_states
+            bundles, states, app_states = [], [], []
+            has_header = True
+        if match := _ABILITY_BUNDLE.fullmatch(line):
+            bundles.append(match[1])
+        if match := _ABILITY_STATE.fullmatch(line):
+            (app_states if match[1] else states).append(match[2])
+    yield has_header, bundles, states, app_states
+
+
+def target_ability_is_background(abilities, package):
+    """Confirm a package only from consistent, explicit AbilityRecord states."""
+    found = False
+    for has_header, bundles, states, app_states in _ability_records(abilities):
+        if package not in bundles:
+            continue
+        if (not has_header or bundles != [package] or states != ['BACKGROUND']
+                or any(state != 'BACKGROUND' for state in app_states)):
+            return False
+        found = True
+    return found
+
 
 def _evidence(result):
     return {'stdout': result.stdout, 'stderr': result.stderr,
@@ -27,21 +60,11 @@ def parse_running_apps(processes: str, abilities: str) -> list[dict]:
         if PACKAGE_RE.fullmatch(package):
             packages.setdefault(package, set()).add(int(fields[1]))
     states = {}
-    bundle = state = None
-    def flush():
-        if bundle is not None and state is not None:
-            states.setdefault(bundle, set()).add(state)
-    for line in abilities.splitlines():
-        line = line.strip()
-        if line.startswith('AbilityRecord ID #'):
-            flush(); bundle = state = None
-        match = re.fullmatch(r'bundle name \[([^\]]+)\]', line)
-        if match:
-            bundle = match.group(1)
-        match = re.fullmatch(r'state #(FOREGROUND|BACKGROUND|INITIAL|INACTIVE|ACTIVATING|TERMINATING)(?:\s+.*)?', line)
-        if match:
-            state = match.group(1)
-    flush()
+    for _, bundles, observed, _ in _ability_records(abilities):
+        if bundles:
+            state = next((state for state in reversed(observed) if state in _KNOWN_ABILITY_STATES), None)
+            if state is not None:
+                states.setdefault(bundles[-1], set()).add(state)
     apps = [{'package': package, 'pids': sorted(pids),
              'foreground': ('FOREGROUND' in states[package]) if package in states else None,
              'source': 'ps -ef + aa dump -l'} for package, pids in packages.items()]

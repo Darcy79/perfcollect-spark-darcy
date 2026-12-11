@@ -11,6 +11,9 @@ _SURFACE_ROW = re.compile(r'\s*surface \[(' + _GAME_SURFACE + r')\]\s+'
 _GAME_HEADER = re.compile(r'^[ \t]*surface\s*\[[ \t]*wagame-', re.M | re.I)
 _VISIBLE_NUM = re.compile(r'\bvisibleNum\s*=\s*([0-9]{1,10})(?=\s*(?:,|$))')
 _PAIR = re.compile(r'([0-9]{1,20})[ \t]*:[ \t]*([0-9]{1,20})')
+_LINK_INTERRUPTED = re.compile(
+    r'^[ \t]*(?:\[(?:fail|error)\][ \t]*)?(?:device disconnected|target is disconnected)\b',
+    re.I | re.M)
 
 
 def validate_game_surface_name(name):
@@ -135,12 +138,15 @@ def _read_timestamps(client, connect_key, layer_name, *, stop_event, deadline_s,
         return {'status': 'cancelled'}
     if timing is None:
         return {'status': 'recheck_deadline_elapsed'}
+    if _LINK_INTERRUPTED.match(timing.stdout) or _LINK_INTERRUPTED.search(timing.stderr):
+        return {'status': 'render_link_interrupted'}
     if not timing.ok:
         return {'status': 'timing_query_failed'}
     found, pairs, frame_records, complete = _timestamp_pairs(timing.stdout, layer_name)
+    status = ('ambiguous_layer_section' if pairs and frame_records is None else
+              'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing')
     return {'timestamp_pairs': pairs, 'read_host_monotonic_ns': timing.received_host_monotonic_ns,
-            'frame_records': frame_records, 'frame_records_complete': complete,
-            'status': 'observed' if pairs else 'no_timestamp_pairs' if found else 'layer_section_missing'}
+            'frame_records': frame_records, 'frame_records_complete': complete, 'status': status}
 
 
 def read_wagame_surface_timestamps(client, connect_key, layer_name, *, stop_event, deadline_s):
@@ -153,8 +159,6 @@ def read_wagame_surface_timestamps(client, connect_key, layer_name, *, stop_even
         return {'status': 'cancelled', 'command_durations_ns': durations}
     result = _read_timestamps(client, connect_key, layer_name, stop_event=stop_event,
                               deadline_s=deadline_s, durations=durations)
-    if result['status'] == 'observed' and result['frame_records'] is None:
-        result = {'status': 'ambiguous_layer_section'}
     return {**result, 'command_durations_ns': durations}
 
 
@@ -179,6 +183,8 @@ def observe_wagame_surface(client, connect_key, *, layer_name=None, previous=Non
         return result
     if surfaces is None:
         return {**result, 'status': 'recheck_deadline_elapsed'}
+    if _LINK_INTERRUPTED.match(surfaces.stdout) or _LINK_INTERRUPTED.search(surfaces.stderr):
+        return {**result, 'status': 'render_link_interrupted'}
     if not surfaces.ok:
         return {**result, 'status': 'surface_query_failed'}
 

@@ -15,6 +15,14 @@ _DISK_RATE_KEYS = {'io.process_disk_read_bytes_per_second', 'io.process_disk_wri
 _DISK_WINDOW_OBSERVATIONS = {'reason', 'value', 'clock_domain', 'clock_validation', 'counter_source'}
 
 
+def chart_instance(sample):
+    target = sample.get('target') or {}
+    native = target.get('process_instance')
+    instance = target.get('recording_process_instance') or (native.get('value') if isinstance(native, dict) else native)
+    return json.dumps([target.get('app_id'), target.get('process_id'), target.get('target_generation'), instance],
+                      separators=(',', ':')) if target else None
+
+
 def chart_timestamp(sample):
     """Locate a delayed Sysmon settlement on its original process window."""
     stamp = sample['source_timestamp']
@@ -33,6 +41,29 @@ def with_harmony_frame_times(sample):
     frame = import_builtin_module('harmonyos.src.perfcollectharmony.frame_jank')
     metrics = frame.harmony_frame_time_metrics(sample)
     return {**sample, 'metrics': {**sample['metrics'], **metrics}} if metrics else sample
+
+
+class HarmonyRoundTiming:
+    """Compare deltas, never absolute times, of the one-second SmartPerf stream."""
+    def __init__(self):
+        self.previous = None
+
+    def observe(self, sample, host_ns):
+        stamp = sample.get('source_timestamp') or {}
+        tick = stamp.get('value')
+        if (stamp.get('unit') != 'ms' or stamp.get('clock_domain') != 'SP_daemon_timestamp_epoch_unverified'
+                or type(tick) is not int or type(host_ns) is not int):
+            self.previous = None
+            return None
+        previous, self.previous = self.previous, (tick, host_ns)
+        if previous is None:
+            return None
+        device_ms = tick - previous[0]
+        arrival_ms = (host_ns - previous[1]) / 1_000_000
+        if device_ms <= 0 or arrival_ms < 0 or max(device_ms, arrival_ms) <= 3000:
+            return None
+        # A delay may include HDC, host scheduling or buffering. Neither clock proves RF loss.
+        return {'device_ms': device_ms, 'arrival_ms': round(arrival_ms)}
 
 
 class LiveSeriesWindow:
@@ -59,6 +90,7 @@ class LiveSeriesWindow:
 class LiveBatchProjection:
     def __init__(self, limit=1200, *, platform=None):
         self.platform = platform
+        self.harmony_round_timing = HarmonyRoundTiming() if platform == "harmonyos" else None
         if type(limit) is not int or limit < 1:
             raise ValueError('positive point limit required')
         self.points = deque(maxlen=limit)
@@ -88,7 +120,7 @@ class LiveBatchProjection:
         self.process_target = None
 
     def accept(self, samples, received_at, *, received_monotonic_ns=None, persist_ms=None,
-               readonly_status=False):
+               readonly_status=False, transport_received_ns=None):
         updated_intervals = set()
         for sample in samples:
             if self.platform == 'harmonyos':
@@ -153,6 +185,17 @@ class LiveBatchProjection:
             for key,value in values.items():
                 self.numeric_counts[key]=self.numeric_counts.get(key,0)+(value is not None)
             point={'time':display_stamp['value'], 'values':values}
+            instance = chart_instance(sample)
+            if instance is not None:
+                point['instance'] = instance
+            if self.harmony_round_timing:
+                gap = self.harmony_round_timing.observe(sample, transport_received_ns)
+                if gap:
+                    point['round_gap'] = gap
+                for key, field in [('fps','fps_reason'), ('frame_time.p50_ms','interval_reason')]:
+                    metric = sample['metrics'].get(key) or {}
+                    if metric.get('value') is None and metric.get('reason_code') not in (None, 'waiting_for_window'):
+                        point[field] = metric['reason_code']
             if network_windows:
                 point['network_windows'] = network_windows
             if type(point['time']) is int and abs(point['time']) > (1 << 53) - 1:

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from perfcollectharmony.adapter import HarmonyAdapter
-from perfcollectharmony.frame_jank import GAME_JANK_KEYS, JANK_KEYS, game_frame_jank_metrics
+from perfcollectharmony.frame_jank import GAME_JANK_KEYS, JANK_KEYS, game_frame_jank_metrics, harmony_frame_time_metrics
 from perfcollectharmony.hdc import CommandResult
 from perfcollectharmony.wechat_game_fps import WECHAT_PACKAGE, WechatGameFps, _fps_metric, _present_intervals, _window
 from test_app_recording import APP, LocalRecording, row
@@ -50,9 +50,9 @@ def read(pairs, stamp=NS, *, name=LAYER, node=1, layer=2, status='observed'):
 
 
 class WechatGameFpsTests(unittest.TestCase):
-    def _drive_rechecks(self, observations, *, stop_during_wait=False, loop_overshoot_s=0):
+    def _drive_rechecks(self, observations, *, stop_during_wait=False, loop_overshoot_s=0, client=None):
         user_stop = threading.Event()
-        worker = WechatGameFps(None, 'SYNTHETIC', threading.Event(), user_stop)
+        worker = WechatGameFps(client, 'SYNTHETIC', threading.Event(), user_stop)
         now = 100.0
         calls = []
         receipt_stream = iter(observations)
@@ -119,12 +119,15 @@ class WechatGameFpsTests(unittest.TestCase):
                 read_interval = round((calls[2][0] - calls[0][0]) * NS)
                 self.assertAlmostEqual(read_interval, recovered['native_window']['duration_ns'], delta=1)
                 self.assertAlmostEqual(NS / read_interval, recovered['value'])
-                self.assertNotIn('frame_interval_observation', recovered)
-                if reason == 'no_game_surface':
-                    self.assertEqual(1, regular['native_window']['new_records'])
-                    self.assertNotIn('frame_interval_observation', regular)
-                else:
-                    self.assertEqual([100], regular['frame_interval_observation']['intervals'])
+                self.assert_frame_window(recovered, [100])
+                self.assertEqual(1, regular['native_window']['new_records'])
+                self.assert_frame_window(regular, [100])
+
+    def assert_frame_window(self, metric, expected):
+        frame, window = metric['frame_interval_observation'], metric['native_window']
+        self.assertEqual(expected, frame['intervals'])
+        self.assertEqual(window['duration_ns'], frame['window_duration_ns'])
+        self.assertEqual(window['end_host_monotonic_ns'], frame['window_end_host_monotonic_ns'])
 
     def test_direct_recheck_rejects_lookalike_history_and_faults_without_another_lookup(self):
         baseline = self._ring(20, 10)
@@ -152,10 +155,10 @@ class WechatGameFpsTests(unittest.TestCase):
             self._ring(20, 10), read([], status='no_game_surface'), resumed, resumed, self._ring(40, 30, 20)))
         self.assertEqual(5, len(calls))
         self.assertEqual(1, direct['native_window']['new_records'])
-        self.assertNotIn('frame_interval_observation', direct)
+        self.assert_frame_window(direct, [100])
         self.assertEqual('no_new_records', baseline['reason_code'])
         self.assertEqual(1, regular['native_window']['new_records'])
-        self.assertNotIn('frame_interval_observation', regular)
+        self.assert_frame_window(regular, [100])
 
     def test_consecutive_missing_enumerations_use_latest_direct_window_without_double_count(self):
         gap = read([], status='no_game_surface')
@@ -166,17 +169,22 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertEqual([False, False, True, False, True, False, True, False, False],
                          [deadline is not None for _, deadline in calls])
         self.assertEqual([1] * 5, [metric['native_window']['new_records'] for metric in metrics[1:]])
-        self.assertTrue(all('frame_interval_observation' not in metric for metric in metrics[1:5]))
-        self.assertEqual([100], metrics[-1]['frame_interval_observation']['intervals'])
+        self.assertTrue(all(metric['frame_interval_reason'] == 'direct_read_queue_unverified'
+                            for metric in metrics[1:3]))
+        for metric in metrics[3:]:
+            self.assert_frame_window(metric, [100])
 
-    def test_direct_rechecks_are_capped_and_do_not_extend_identity_expiry(self):
+    def test_direct_rechecks_continue_beyond_three_but_never_renew_identity_expiry(self):
         gap = read([], status='no_game_surface')
         base = self._ring(20, 10)
-        summary, calls, metrics = self._drive_rechecks((
-            base, gap, self._ring(30, 20), gap, self._ring(40, 30), gap, self._ring(50, 40), gap, gap))
-        self.assertEqual(3, sum(deadline is not None for _, deadline in calls))
-        self.assertEqual(2, summary['counts']['no_game_surface']['skipped_direct_limit'])
-        self.assertIsNone([metric for metric in metrics if metric is not None][-1]['value'])
+        readings = tuple(item for newest in range(30, 100, 10) for item in (gap, self._ring(newest, newest - 10)))
+        with patch('perfcollectharmony.wechat_game_fps._MAX_AGE_NS', 16 * NS):
+            summary, calls, metrics = self._drive_rechecks((base, *readings, gap, gap))
+        self.assertEqual(7, sum(deadline is not None for _, deadline in calls))
+        self.assertEqual(7, summary['counts']['no_game_surface']['recovered'])
+        self.assertGreaterEqual(summary['counts']['no_game_surface']['skipped_no_baseline'], 1)
+        self.assertIsNone(metrics[-1]['value'])
+        self.assertTrue(all(end is None or end <= 108.025 for _, end in calls))
         summary, calls, metrics = self._drive_rechecks((
             base, gap, self._ring(30, 20), {**gap, 'delay': 7.1}, self._ring(60, 30)))
         self.assertEqual(1, sum(deadline is not None for _, deadline in calls))
@@ -217,6 +225,94 @@ class WechatGameFpsTests(unittest.TestCase):
                 rejected = [point for point in points if point is not None][-1]
                 self.assertEqual(reason, rejected['reason_code'])
                 self.assertIsNone(rejected['value'])
+                for point in points:
+                    if point is not None and point['value'] is not None:
+                        self.assertEqual('direct_read_queue_unverified', point['frame_interval_reason'])
+
+    def test_hidden_original_layer_and_explicit_link_break_never_reconfirm_name_only_cursor(self):
+        base = self._ring(20, 10)
+        gap = read([], status='no_game_surface')
+        hidden = {'status': 'surface_selection_required', 'layers': [{**base['layer'], 'visible': False}]}
+        broken = {'status': 'render_link_interrupted'}
+        for failure, reason, link in ((hidden, 'layer_not_visible', 'unknown'),
+                                      (broken, 'render_link_interrupted', 'interrupted')):
+            with self.subTest(reason=reason), patch('perfcollectharmony.wechat_game_fps._MAX_AGE_NS', 8 * NS):
+                _, calls, (_, direct, missing, fresh, regular) = self._drive_rechecks(
+                    (base, gap, self._ring(30, 20), failure, self._ring(40, 30), self._ring(50, 40)))
+                self.assertEqual(1, sum(deadline is not None for _, deadline in calls))
+                self.assertEqual('direct_read_queue_unverified', direct['frame_interval_reason'])
+                self.assertEqual(reason, missing['reason_code'])
+                self.assertEqual(reason, missing['frame_interval_reason'])
+                self.assertEqual('unknown', missing['app_foreground_status'])
+                self.assertEqual(link, missing['link_status'])
+                self.assertEqual('first_window', fresh['reason_code'])
+                self.assert_frame_window(regular, [100])
+                for window in (direct, missing):
+                    self.assertEqual({window['frame_interval_reason']},
+                                     {item['reason_code'] for item in harmony_frame_time_metrics(
+                                         {'metrics': {'fps': window}}).values()})
+
+    def test_late_reconfirmation_cannot_modify_already_delivered_fps(self):
+        worker = WechatGameFps(None, 'SYNTHETIC', threading.Event(), None)
+        worker.thread = object()
+        worker._enqueue((None, NS, NS, 1), frame_reason='direct_read_queue_unverified')
+        worker.direct_confirmation = (NS, {'intervals': [100]})
+        with patch('perfcollectharmony.wechat_game_fps.time.monotonic_ns', return_value=2 * NS):
+            self.assertIsNone(worker.next_metric())
+        with patch('perfcollectharmony.wechat_game_fps.time.monotonic_ns', return_value=2_500_000_000):
+            metric = worker.next_metric()
+        self.assertEqual(1, metric['value'])
+        self.assertEqual('direct_read_queue_unverified', metric['frame_interval_reason'])
+        worker._resolve_direct_confirmation(True, 2_600_000_000)
+        self.assertNotIn('frame_interval_observation', metric)
+        self.assertEqual(1, worker.window_summary()['delivered'])
+
+    def test_consecutive_gaps_check_current_ability_state_once_and_never_guess_background(self):
+        from dataclasses import replace
+        from perfcollectharmony import wechat_game_fps
+
+        base = self._ring(20, 10)
+        missing = {'status': 'surface_query_failed'}
+
+        def ability(state, package=WECHAT_PACKAGE, index=1):
+            return f'AbilityRecord ID #{index}\nbundle name [{package}]\n{state}\n'
+
+        background = ability('state #BACKGROUND') + ability('state #FOREGROUND', 'com.example.other', 2)
+        for response, lag, expected in (
+                (CommandResult(('fake',), 0, background, ''), 0, 'target_background'),
+                (CommandResult(('fake',), 0, background + ability('state #FOREGROUND', index=3), ''), 0,
+                 'surface_query_failed'),
+                (CommandResult(('fake',), 0, background + ability('state #ACTIVATING', index=3), ''), 0,
+                 'surface_query_failed'),
+                (CommandResult(('fake',), 0, background + ability('app state #FOREGROUND', index=3), ''), 0,
+                 'surface_query_failed'),
+                (CommandResult(('fake',), 0, background, '', output_limited=True), 0, 'surface_query_failed'),
+                (CommandResult(('fake',), 0, background, ''), -2 * NS, 'surface_query_failed'),
+                (CommandResult(('fake',), 0, ability('state #BACKGROUND', 'com.tencent.wechat.other'), ''), 0,
+                 'surface_query_failed')):
+            with self.subTest(expected=expected, response=response):
+                def read_ability(key, *, stop_event, timeout_s):
+                    self.assertEqual('SYNTHETIC', key)
+                    self.assertFalse(stop_event.is_set())
+                    self.assertLessEqual(timeout_s, .45)
+                    return replace(response, received_host_monotonic_ns=wechat_game_fps.time.monotonic_ns() + lag)
+
+                client = Mock()
+                client.app_ability_dump.side_effect = read_ability
+                _, calls, (_, first, second, third, fourth, resumed) = self._drive_rechecks(
+                    (base, missing, missing, missing, missing, self._ring(30, 20)), client=client)
+                client.app_ability_dump.assert_called_once()
+                self.assertEqual([None] * 6, [deadline for _, deadline in calls])
+                self.assertEqual(['surface_query_failed'] * 3,
+                                 [point['reason_code'] for point in (first, second, fourth)])
+                self.assertEqual(expected, third['reason_code'])
+                if expected == 'target_background':
+                    self.assertEqual('background', third['app_foreground_status'])
+                    self.assertEqual('aa dump -l:AbilityRecord.state', third['background_evidence_source'])
+                    self.assertEqual('first_window', resumed['reason_code'])
+                else:
+                    self.assertEqual('unknown', third['app_foreground_status'])
+                    self.assert_frame_window(resumed, [100])
 
     def test_persistent_no_new_records_back_off_and_keep_gaps(self):
         baseline = self._ring(20, 10, complete=False)
@@ -282,8 +378,8 @@ class WechatGameFpsTests(unittest.TestCase):
         interval, normal = metrics[-2:]
         self.assertEqual(5 * NS, interval['native_window']['duration_ns'])
         self.assertEqual(1, interval['native_window']['new_records'])
-        self.assertNotIn('frame_interval_observation', interval)
-        self.assertEqual([100], normal['frame_interval_observation']['intervals'])
+        self.assert_frame_window(interval, [100])
+        self.assert_frame_window(normal, [100])
         self.assertIs(summary['recent_gaps'][0]['initial']['empty_output'], True)
         self.assertEqual(3, summary['counts']['no_game_surface']['skipped_backoff'])
 
@@ -313,8 +409,8 @@ class WechatGameFpsTests(unittest.TestCase):
                           None, None], [metric['reason_code'] for metric in metrics])
         self.assertEqual([None] * 6, [deadline for _, deadline in calls])
         self.assertAlmostEqual(4 * NS, metrics[-2]['native_window']['duration_ns'], delta=1)
-        self.assertNotIn('frame_interval_observation', metrics[-2])
-        self.assertEqual([100], metrics[-1]['frame_interval_observation']['intervals'])
+        self.assert_frame_window(metrics[-2], [100])
+        self.assert_frame_window(metrics[-1], [100])
         self.assertEqual(3, len(summary['recent_gaps']))
 
         for failure, current, reason in (
@@ -454,7 +550,7 @@ class WechatGameFpsTests(unittest.TestCase):
                 (read([[4, 8], [3, 7]], 2 * NS), 'no_new_records'),
                 (read([[6, 10], [5, 9]], 2 * NS), 'no_buffer_overlap'),
                 (read([[6, 10], [3, 7], [2, 6]], 2 * NS), 'buffer_discontinuity'),
-                (read([[6, 10], [4, 8], [5, 9]], 2 * NS), 'buffer_discontinuity'),
+                (read([[6, 10], [4, 8], [5, 9]], 2 * NS), 'frame_ring_unordered'),
                 (read([[6, 10], [4, 8]], 9 * NS + 1), 'invalid_window_length'),
                 (read([[6, 10], [4, 8]], 2 * NS, name=LAYER + '2'), 'layer_changed'),
                 (read([[6, 10], [4, 8]], 2 * NS, node=3), 'layer_changed'),
@@ -541,7 +637,10 @@ class WechatGameFpsTests(unittest.TestCase):
         worker._enqueue(('no_game_surface', stamp, None, None))
         for count in range(1, 9):
             worker._enqueue((None, stamp, NS, count), frame)
-        self.assertEqual(1, worker.next_metric()['value'])
+        first = worker.next_metric()
+        self.assertEqual(1, first['value'])
+        self.assertEqual('frame_window_queue_overwritten', first['frame_interval_reason'])
+        self.assertEqual({'overwritten': 1, 'expired': 0}, first['queue_window_losses'])
         fps = worker.next_metric()
         self.assertEqual(2, fps['value'])
         self.assertIn('frame_interval_observation', fps)
@@ -555,6 +654,28 @@ class WechatGameFpsTests(unittest.TestCase):
         self.assertEqual({'capacity': 8, 'produced': 11, 'delivered': 9, 'overwritten': 1,
                           'expired': 0, 'unconsumed_at_stop': 1, 'frame_windows_suppressed': 1},
                          worker.window_summary())
+
+    def test_expired_queue_window_marks_next_fps_only_with_exact_loss_reason(self):
+        worker = WechatGameFps(None, 'SYNTHETIC', threading.Event(), None)
+        worker.closed.set()
+        worker._enqueue((None, NS, NS, 1), {'intervals': [16]})
+        worker._enqueue((None, 4 * NS, NS, 2), {'intervals': [16]})
+        with patch('perfcollectharmony.wechat_game_fps.time.monotonic_ns', return_value=4 * NS):
+            fps = worker.next_metric()
+        self.assertEqual(2, fps['value'])
+        self.assertNotIn('frame_interval_observation', fps)
+        self.assertEqual('frame_window_queue_expired', fps['frame_interval_reason'])
+        self.assertEqual({'overwritten': 0, 'expired': 1}, fps['queue_window_losses'])
+
+    def test_unordered_positive_ring_can_never_be_used_for_frame_time(self):
+        base = self._ring(20, 10)
+        pairs = [(30, 190), (20, 200), (10, 100)]
+        unordered = {**self._ring(30, 20, 10), 'timestamp_pairs': pairs, 'frame_records': pairs}
+        _, _, (_, fps) = self._drive_rechecks((base, unordered))
+        self.assertIsNone(fps['value'])
+        self.assertEqual('frame_ring_unordered', fps['reason_code'])
+        self.assertEqual('frame_ring_unordered', fps['frame_interval_reason'])
+        self.assertNotIn('frame_interval_observation', fps)
 
     def test_present_intervals_cross_real_read_boundary_and_collapse_equal_present(self):
         before = {'frame_records': [(2, 100), (1, 88)], 'buffer_queue_id': '17'}
@@ -702,7 +823,7 @@ class WechatGameFpsTests(unittest.TestCase):
             self.assertTrue(set(JANK_KEYS).isdisjoint(metrics))
         for sample in (first, tail):
             self.assertTrue(set(GAME_JANK_KEYS).isdisjoint(sample['metrics']))
-        self.assertTrue(all(baseline['metrics'][key]['reason_code'] == 'game_fps_observation_missing'
+        self.assertTrue(all(baseline['metrics'][key]['reason_code'] == 'first_window'
                             for key in GAME_JANK_KEYS))
         self.assertEqual((2, 1), tuple(current['metrics'][key]['value'] for key in GAME_JANK_KEYS))
         legacy = {**current, 'metrics': {key: metric for key, metric in current['metrics'].items()

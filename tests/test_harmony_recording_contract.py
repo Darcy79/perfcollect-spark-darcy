@@ -56,6 +56,20 @@ def record_rows(directory, harness, points, **options):
 
 
 class HarmonyRecordingContractTests(unittest.TestCase):
+    def test_round_gap_compares_source_and_host_deltas_independently(self):
+        from platform_live import HarmonyRoundTiming
+        timing = HarmonyRoundTiming()
+        def point(device_ms, host_ms):
+            return timing.observe({'source_timestamp': {'unit': 'ms', 'value': device_ms,
+                'clock_domain': 'SP_daemon_timestamp_epoch_unverified'}}, host_ms * 1_000_000)
+        self.assertIsNone(point(500, 9000))
+        self.assertIsNone(point(1500, 10000))
+        self.assertEqual(point(2500, 15000), {'device_ms': 1000, 'arrival_ms': 5000})
+        self.assertEqual(point(7000, 16000), {'device_ms': 4500, 'arrival_ms': 1000})
+        self.assertIsNone(point(1000, 17000))
+        self.assertIsNone(timing.observe({}, 18000))
+        self.assertIsNone(point(15000, 20000))
+
     def test_game_jank_failure_is_local_and_following_sample_survives_stop_and_readback(self):
         bad_clock = game_window(4, [16_000_000])
         bad_clock['frame_interval_observation']['source_timestamp']['value'] = float('nan')
@@ -152,12 +166,13 @@ class HarmonyRecordingContractTests(unittest.TestCase):
             with (patch.object(client, 'render_service_surfaces', side_effect=enumerate_layers),
                   patch.object(client, 'render_service_surface_timing', side_effect=timestamps),
                   patch.object(WechatGameFps, '_enqueue', publish)):
-                records = record_rows(directory, harness, len(listings) + 1, on_sample=next_resource_sample)
+                records = record_rows(directory, harness, len(listings) + 2, on_sample=next_resource_sample)
 
         samples = [s for event in records for s in event.get('payload', {}).get('samples', [])]
-        self.assertEqual([s['seq'] for s in samples], list(range(len(listings) + 1)))
+        self.assertEqual([s['seq'] for s in samples], list(range(len(listings) + 2)))
         self.assertNotIn('fps', samples[0]['metrics'])
-        windows = [s['metrics']['fps'] for s in samples[1:]]
+        frame_samples = [s for s in samples if 'fps' in s['metrics']]
+        windows = [s['metrics']['fps'] for s in frame_samples]
         self.assertEqual([w['reason_code'] for w in windows],
                          ['first_window', None, None, None, None, 'surface_query_failed', None, None])
         for window, new_frames in zip(windows, (None, 1, 1, 1, 0, None, 1, 1), strict=True):
@@ -169,10 +184,12 @@ class HarmonyRecordingContractTests(unittest.TestCase):
         for sample in samples:
             self.assertEqual(sample['metrics']['cpu_process_pct']['value'], 12)
             self.assertEqual(sample['metrics']['mem_pss_kb']['value'], 500)
-        for sample in samples[1:-1]:
-            self.assertNotIn('frame_intervals_ns', sample)
-            for key in GAME_JANK_KEYS:
-                self.assertIsNone(sample['metrics'][key]['value'])
+        for i, sample in enumerate(frame_samples):
+            with self.subTest(window=i):
+                intervals = sample.get('frame_intervals_ns')
+                self.assertEqual(intervals, [16_000_000] if i in (2, 3, 7) else None)
+                for key in GAME_JANK_KEYS:
+                    self.assertEqual(sample['metrics'][key]['value'], 0 if intervals else None)
         self.assertEqual(samples[-1]['frame_intervals_ns'], [16_000_000])
         self.assertEqual([samples[-1]['metrics'][key]['value'] for key in GAME_JANK_KEYS], [0, 0])
         self.assertEqual(records[-1]['event'], 'session_end')

@@ -662,7 +662,7 @@ class WebServer:
                         status['platform_series'] = [
                             {'time': p['time'], 'values': {k: p['values'].get(k) for k in selected
                                 if p.get('observation_mode') != 'metric_update' or k in p['values']},
-                             **{k:p[k] for k in ('observation_mode','observation_source') if k in p},
+                             **{k:p[k] for k in ('observation_mode','observation_source','round_gap','fps_reason','interval_reason','instance') if k in p},
                              **({'weights':{k:v for k,v in p['weights'].items() if k in selected}} if 'weights' in p else {})}
                             for p in status.get('platform_series', [])]
                         status['platform_series_metric'] = key

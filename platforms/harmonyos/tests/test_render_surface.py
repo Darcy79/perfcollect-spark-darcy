@@ -117,7 +117,18 @@ class RenderSurfaceTests(unittest.TestCase):
         self.assertEqual({'enumeration': 15, 'timestamps': 45}, snapshot['command_durations_ns'])
         self.assertEqual(2, len(calls))
 
-    def test_queries_only_visible_exact_layer_and_deduplicates_pairs(self):
+    def test_explicit_disconnect_is_distinct_from_a_source_failure(self):
+        disconnect = CommandResult(('synthetic',), 0, '[Fail] device disconnected', '')
+        unavailable = CommandResult(('synthetic',), 1, '', 'Permission denied')
+        for surfaces, clock, status in ((disconnect, '', 'render_link_interrupted'),
+                                         (surface(GAME), disconnect, 'render_link_interrupted'),
+                                         (unavailable, '', 'surface_query_failed'),
+                                         (surface(GAME), unavailable, 'timing_query_failed')):
+            with self.subTest(status=status):
+                adapter, _ = adapter_for(surfaces, clock)
+                self.assertEqual(status, observe_wagame_surface(adapter.client, 'PHONE')['status'])
+
+    def test_ambiguous_exact_sections_keep_diagnostic_pairs_but_cannot_be_sampled(self):
         output = (timing(OTHER, '999:998\n')
                   + timing(GAME, '90:91\n80:82\n90:91\n80:83\n')
                   + '\n70:71\n-----RSProcessDump-----\n'
@@ -125,7 +136,7 @@ class RenderSurfaceTests(unittest.TestCase):
                   + 'surface [composer]:\n31:32\n')
         adapter, calls = adapter_for(surface(GAME) + surface(OTHER, visible=0), output)
         snapshot = adapter.observe_wagame_surface('PHONE')
-        self.assertEqual('observed', snapshot['status'])
+        self.assertEqual('ambiguous_layer_section', snapshot['status'])
         self.assertEqual('initial', snapshot['boundary'])
         self.assertEqual({'name': GAME, 'node_id': 501, 'layer_id': 701, 'visible_num': 1, 'visible': True,
                           'submitter_pid': None, 'submitter_name': None, 'submitter_reason': 'queue_not_reported'},
