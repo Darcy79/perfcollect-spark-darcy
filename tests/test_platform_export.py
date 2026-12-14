@@ -17,6 +17,16 @@ def report():
 
 
 class PlatformExportTests(unittest.TestCase):
+    def test_ios_temperature_is_plotted_without_inflating_primary_count(self):
+        rows = report()
+        rows[0]['platform'] = 'ios'
+        rows[1:1] = [
+            {'event':'sample_batch', 'payload':{'samples':[{}, {}]}},
+            {'event':'diagnostic', 'payload':{'kind':'ios_temperature_point_v1','samples':[{}]}},
+        ]
+        model = export_model(rows)
+        self.assertEqual((model['sample_count'], len(model['samples'])), (2, 3))
+
     def test_legacy_game_frame_jank_reuses_evidence_across_chart_and_exports(self):
         import csv
         import io
@@ -60,6 +70,68 @@ class PlatformExportTests(unittest.TestCase):
         self.assertNotIn('evidence', json.dumps(projected))
         self.assertEqual(sample['native'], 'evidence')
 
+    def test_compact_metrics_follow_projection_even_on_source_change(self):
+        rows = report()
+        samples = []
+        for source in ('SP_daemon.fpsJitters', 'other', 'SP_daemon.fpsJitters'):
+            samples.append({'source_timestamp':{'value':len(samples),'unit':'ms'},'metrics':{
+                'frame_intervals_ns':{'value':[10,20], 'raw':'10;;20', 'source':source},
+                'some':{'value':0, 'aggregation':{'count':1}, 'raw':'native', 'native_observation':'native',
+                        'scope':'process', 'source':source, 'sampling':{'requested_interval_ms':2000}}}})
+        rows.insert(1, {'event':'sample_batch','payload':{'samples':samples}})
+        compact = chart_report_rows(rows, compact=True)
+        templates = compact[0]['chart_metric_templates']
+        projected = chart_report_rows(rows)[1]['payload']['samples']
+        for src, packed in zip(projected, compact[1]['payload']['samples'], strict=True):
+            metrics = {key:{**templates[index], **values} for key, (index,values) in packed['metrics'].items()}
+            self.assertEqual(metrics, src['metrics'])
+        self.assertNotIn('native', json.dumps(compact))
+
+    def test_streamed_ios_matches_compact_reader_with_late_cpu_and_temperature(self):
+        from platform_capture import (encoded, storage_record, STORAGE_ENCODING, IOS_CONTINUOUS_PROFILE,
+                                      read_report_rows, read_events)
+        from platform_export import history_chart_body
+        import hashlib
+        rows = report()
+        rows[0].update(platform='ios', storage_encoding=STORAGE_ENCODING,
+                       event_capacity_profile=IOS_CONTINUOUS_PROFILE, device_info={'fields':{}})
+        def point(t, key, **metric):
+            return {'sample_id':str(t), 'source_timestamp':{'value':t,'unit':'ms'},
+                    'metrics':{key:{'value':10, **metric}}, 'native':'x'*900}
+        cpu = point(2000, 'cpu.process_percent_of_device_capacity',
+                    cpu_count=6, cpu_count_source='pymobiledevice3.sysmontap.CPUCount')
+        rows[1:1] = [
+            {'event':'session_info','payload':{'capture_mode':'app_recording'}},
+            {'event':'sample_batch','payload':{'samples':[point(0, 'fps')]}},
+            {'event':'diagnostic','payload':{'kind':'ios_temperature_point_v1',
+                                             'samples':[point(1000, 'temperature.battery_c')]}},
+            {'event':'sample_batch','payload':{'samples':[cpu]}},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / 'capture.jsonl'
+            for selected, expected_end in ((rows[:-1], False), (rows, True)):
+                data = b''.join(storage_record(row, encoded(row)) + b'\n' for row in selected)
+                self.assertIn(b'compressed_event', data)
+                p.write_bytes(data)
+                digest = hashlib.sha256()
+                body, complete = history_chart_body(read_events(p, digest=digest))
+                self.assertEqual(digest.digest(), hashlib.sha256(data).digest())
+                self.assertEqual(complete, expected_end)
+                result = json.loads(body)
+                self.assertEqual(result, read_report_rows(p, verify_evidence=False, chart_view='compact'))
+                self.assertEqual(result[0]['device_info']['cpu_count'], 6)
+                if complete:
+                    self.assertEqual(export_model(result)['sample_count'], 2)
+                else:
+                    with self.assertRaisesRegex(ValueError, '尚未收尾'):
+                        export_model(result)
+                self.assertEqual(result[3]['payload']['kind'], 'ios_temperature_point_v1')
+            p.write_bytes(data[:-1])
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                history_chart_body(read_events(p))
+        history_chart_body(iter(rows))
+        self.assertEqual(rows[0]['device_info'], {'fields':{}})
+
     def test_history_cache_follows_finished_report_content(self):
         from unittest.mock import patch
         from history_chart_cache import lookup, publish, report_key
@@ -73,11 +145,11 @@ class PlatformExportTests(unittest.TestCase):
             payload = publish(first, rows)
             self.assertEqual(json.loads(payload), rows)
             self.assertEqual(lookup(first), payload)
-            from platform_export import harmony_history_body
+            from platform_export import history_chart_body
             from platform_evidence import pending_chart_verification
             rows.insert(1, {'event':'session_info','payload':{'capture_mode':'app_recording'}})
             for events, completed in ((rows, True), (rows[:-1], False)):
-                stream_body, terminal = harmony_history_body(iter(events))
+                stream_body, terminal = history_chart_body(iter(events))
                 expected = chart_report_rows(events, compact=True)
                 expected[0]['evidence_status'] = pending_chart_verification()
                 self.assertEqual(json.loads(stream_body), expected)
@@ -154,6 +226,9 @@ class PlatformExportTests(unittest.TestCase):
         rows.insert(1,{'event':'diagnostic','payload':{'raw_evidence':'MUST_NOT_EMBED_RAW'}})
         html=render_platform_html(rows)
         self.assertNotIn(attack,html)
+        self.assertIn('window.PerfMetricContract=',html)
+        self.assertIn('window.PerfChartViewport=',html)
+        self.assertIn('window.PerfReportModel=',html)
         self.assertNotIn('MUST_NOT_EMBED_RAW',html)
         self.assertIn('target mismatch',html)
         self.assertIn('PerfPlatformCards.render',html)
@@ -188,12 +263,15 @@ class PlatformExportTests(unittest.TestCase):
                     self.assertIn(b'target mismatch',response.read())
                 with self.assertRaises(HTTPError) as error:
                     urlopen(f'http://127.0.0.1:{port}/api/platform-html?name=../outside.jsonl')
-                self.assertEqual(error.exception.code,400)
+                with error.exception as response:
+                    self.assertEqual(response.code,400)
                 with urlopen(f'http://127.0.0.1:{port}/api/platform-csv?name=fixture.jsonl') as response:
                     self.assertIn('text/csv',response.headers['Content-Type'])
                     self.assertIn('clock_domain',response.read().decode('utf-8-sig'))
-                with self.assertRaises(HTTPError):
+                with self.assertRaises(HTTPError) as error:
                     urlopen(f'http://127.0.0.1:{port}/api/platform-csv?name=../outside.jsonl')
+                with error.exception as response:
+                    self.assertEqual(response.code,400)
                 self.assertEqual(path.read_text(encoding='utf-8'),content)
                 self.assertEqual(len(list(Path(root).iterdir())),1)
             finally:server.stop()

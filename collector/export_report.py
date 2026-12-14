@@ -21,9 +21,11 @@ import json
 import os
 import sys
 import tempfile
+import re
 from datetime import datetime
 from html import escape
 
+from dashboard_assets import dashboard_script
 from capture_storage import report_detail_path
 from network_traffic import android_network_totals
 from data_health import scan_rows, health_summary
@@ -57,7 +59,7 @@ COLUMNS = [
     # 低置信"的点说明主段帧数过少或算出值超物理上限，应剔除或降权后再统计。
     # 追加在末尾，不改动原有列序（按列名取值/按表头读取的下游不受影响）。
     ("fps_clamped", "FPS已钳制"), ("fps_warn", "FPS低置信"),
-    ("gpu_load_pct", "整机GPU负载%"), ("gpu_freq_mhz", "整机GPU频率MHz"),
+    ("gpu_load_pct", "整机GPU负载%"),
     ("gpu_sampled_at_ms", "GPU 采样时刻ms"), ("gpu_age_ms", "GPU 数据年龄ms"),
     ("gpu_seq", "GPU 采样序号"), ("gpu_is_reused", "GPU 是否复用"),
 ]
@@ -144,7 +146,6 @@ def flatten(row):
     out.update({"rx_kbps": n.get("rx_kbps"), "tx_kbps": n.get("tx_kbps")})
     gpu = row.get("gpu") or {}
     out["gpu_load_pct"] = gpu.get("load_pct")
-    out["gpu_freq_mhz"] = gpu.get("freq_mhz")
     t = row.get("therm") or {}
     out["temp_c"] = t.get("temp_c")
     metric_meta = row.get("metric_meta") or {}
@@ -267,7 +268,7 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
             '</div>'
         )
     echarts = read(os.path.join(ASSETS_DIR, "echarts.min.js"))
-    appjs = read(os.path.join(ASSETS_DIR, "app.js"))
+    appjs = re.sub(r'</script', r'<\\/script', dashboard_script(ASSETS_DIR), flags=re.I)
     actionsjs = read(os.path.join(ASSETS_DIR, "report_actions.js"))
     motionjs = read(os.path.join(ASSETS_DIR, "report_page_motion.js"))
     style = read(os.path.join(ASSETS_DIR, "style.css"))

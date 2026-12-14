@@ -1,0 +1,8 @@
+[
+  "metric_contract.js",
+  "chart_viewport.js",
+  "app.js",
+  "dashboard_controls.js",
+  "platform_charts.js",
+  "report_model.js"
+]

@@ -1,4 +1,4 @@
-"""Disposable local history projections. The report content identifies the cache entry."""
+"""Disposable local history projections. Keep display overrides out of evidence digests."""
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +23,13 @@ def report_key(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
         return digest.digest()
+
+
+def harmony_chart_key(report_digest, device):
+    # An old capture can acquire a session-specific nominal RAM value locally.
+    # Version the empty case too, so a pre-split entry cannot outlive a correction.
+    ram = [device.get("ram_nominal_gb"), device.get("ram_nominal_source")]
+    return hashlib.sha256(b"harmony-ram-v1\0" + report_digest + json.dumps(ram).encode()).digest()
 
 
 def _connect():

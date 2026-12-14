@@ -19,7 +19,7 @@ if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
 from android_web_services import attach_android_services
-from web import RING_SIZE, WebServer, report_run_id  # noqa: E402
+from web import RING_SIZE, WebServer, WEB_DIR, report_run_id  # noqa: E402
 from run_lock import CaptureRunLock  # noqa: E402
 
 
@@ -65,7 +65,11 @@ class TestWebHttp(unittest.TestCase):
         self.assertNotIn("android_network_totals", self.request_json("GET", "/api/report?" + urlencode({"name":name}))[1][0])
         exported = report.with_suffix(".html")
         export_html(rows, str(exported))
-        self.assertIn("networkTotals:" + script_safe_json(expected), exported.read_text(encoding="utf-8"))
+        html = exported.read_text(encoding="utf-8")
+        self.assertIn("networkTotals:" + script_safe_json(expected), html)
+        self.assertIn("window.PerfMetricContract=", html)
+        self.assertIn("window.PerfChartViewport=", html)
+        self.assertIn("window.PerfReportModel=", html)
         self.server.set_status(phase="initializing")
         self.assertNotIn("android_network_totals", self.request_json("GET", "/api/status")[1])
         report.write_text(json.dumps(header) + '\n{"t_ms":0,"net":{"rx_kbps":1,"tx_kbps":2}}\n',
@@ -110,11 +114,37 @@ class TestWebHttp(unittest.TestCase):
                                            "view": "charts", "compact": "1"})
         with patch("history_chart_cache.MIN_REPORT", 1), patch(
                 "history_chart_cache.tempfile.gettempdir", return_value=self.tempdir.name), patch(
-                "platform_export.harmony_history_body", wraps=platform_export.harmony_history_body) as build:
+                "platform_export.history_chart_body", wraps=platform_export.history_chart_body) as build:
             first = self.request_json("GET", url)
             self.assertIsInstance(first[1], list)
             self.assertEqual(self.request_json("GET", url), first)
             self.assertEqual(build.call_count, 1)
+
+    def test_history_projection_tracks_nominal_ram_without_rewriting_capture(self):
+        from pathlib import Path
+        from history_chart_cache import report_key
+        from owned_evidence_fixture import write_owned_report
+        import platform_export
+        path, _ = write_owned_report(Path(self.tempdir.name) / "ram-case")
+        path = Path(path)
+        head, rest = path.read_bytes().split(b"\n", 1)
+        meta = dict(json.loads(head), device_info={"model": "test-model"})
+        path.write_bytes(json.dumps(meta).encode() + b"\n" + rest)
+        original = report_key(path)
+        url = "/api/report?" + urlencode({"name": "ram-case/" + path.name, "view": "charts", "compact": "1"})
+        catalogue = {}
+        with patch("history_chart_cache.MIN_REPORT", 1), patch(
+                "history_chart_cache.tempfile.gettempdir", return_value=self.tempdir.name), patch(
+                "device_specs._read", return_value=catalogue), patch(
+                "platform_export.history_chart_body", wraps=platform_export.history_chart_body) as build:
+            for size in (None, 12, 12, 16, None):
+                catalogue["report:" + meta["session_id"]] = {
+                    "model": "test-model", "ram_gb": size, "source": "confirmed"}
+                status, rows = self.request_json("GET", url)
+                self.assertEqual(status, 200)
+                self.assertEqual(rows[0]["device_info"].get("ram_nominal_gb"), size)
+                self.assertEqual(report_key(path), original)
+            self.assertEqual(build.call_count, 3)
 
     def test_prepared_zip_download_consumes_verified_file_once(self):
         name, _ = self.make_timestamp_run("20261201_101010")
@@ -166,6 +196,50 @@ class TestWebHttp(unittest.TestCase):
         self.assertTrue((root / "keep.html").exists())
         self.assertEqual(self.request_json("POST", "/api/delete-report?name=../keep.jsonl")[0], 400)
 
+    def test_android_chart_bytes_accounted_and_released_on_rename_and_delete(self):
+        from pathlib import Path
+        name, filename = self.make_timestamp_run('20261214_110000', 'android/20261214_110000')
+        meta = {'event':'meta', 'schema_version':3, 'platform':'android',
+                'frame_interval_mode':'surfaceflinger_observed'}
+        rows = [meta, {'t_ms':0, 'sample':'测试'}]
+        Path(filename).write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+        cache = self.server._report_cache
+        def fetch_bytes(report):
+            query = urlencode({'name':report,'view':'charts','compact':'1'})
+            status, _, body = self.request('GET', '/api/report?' + query)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), rows)
+            return sys.getsizeof(body)
+        with patch('history_chart_cache.MIN_REPORT', 1):
+            size = fetch_bytes(name)
+            self.assertEqual((cache.bytes_used, cache.points), (size, len(rows)))
+            status, info = self.rename_run(name, '新名称')
+            self.assertEqual(status, 200)
+            self.assertEqual((cache.bytes_used, cache.points), (0, 0))
+            name = info['name']
+            cache.max_bytes = size - 1
+            self.assertEqual(fetch_bytes(name), size)
+            self.assertEqual(cache.bytes_used, 0)
+            cache.max_bytes = size
+            self.assertEqual(fetch_bytes(name), size)
+            self.assertEqual(cache.bytes_used, size)
+            self.assertEqual(self.request_json('POST', '/api/delete-report?' + urlencode({'name':name}))[0], 200)
+            self.assertEqual((cache.bytes_used, cache.points), (0, 0))
+
+    def test_raw_cache_counts_nested_content_and_bypasses_large_documents(self):
+        from pathlib import Path
+        name, filename = self.make_timestamp_run('20261214_110500')
+        url = '/api/report?' + urlencode({'name':name})
+        cache = self.server._report_cache
+        for length in (512, 300000):
+            row = {'extra':[{'description':'x'*length}]}
+            Path(filename).write_text(json.dumps(row) + '\n', encoding='utf-8')
+            self.assertEqual(self.request_json('GET', url), (200,[row]))
+            if length < 1024:
+                self.assertGreater(cache.bytes_used, sys.getsizeof(row) + length)
+            else:
+                self.assertEqual((cache.bytes_used, cache.points), (0,0))
+
     def test_compact_history_reuses_only_self_contained_legacy_rows(self):
         from pathlib import Path
         from platform_capture import read_report_rows
@@ -191,7 +265,8 @@ class TestWebHttp(unittest.TestCase):
                                report_name='a', run_id='a')
         def publish(*times):
             samples = [{'observation_source': 'sysmon', 'source_timestamp': {'unit':'ms','value':t},
-                        'metrics': {'cpu': {'value': None if t == 2 else t, 'unit': '%'}}} for t in times]
+                        'metrics': {'cpu': {'value': None if t == 2 else t, 'unit': '%', 'reason_code':'reset'},
+                                    'other': {'value': None, 'unit': '%', 'reason':'other_gap'}}} for t in times]
             self.server.set_status(**live.accept(samples, 0, readonly_status=True))
         def fetch(cursor=''):
             return self.request_json('GET', '/api/status?series_since=' + cursor)[1]
@@ -200,6 +275,10 @@ class TestWebHttp(unittest.TestCase):
         self.assertIsNone(base['platform_series_base'])
         self.assertEqual([p['time'] for p in base['platform_series_arrivals']], [5, 2])
         self.assertIsNone(base['platform_series_arrivals'][1]['values']['cpu'])
+        self.assertEqual(base['platform_series_arrivals'][1]['missingReasons'],
+                         {'cpu':'reset', 'other':'other_gap'})
+        filtered = self.request_json('GET', '/api/status?live_metric=cpu')[1]['platform_series']
+        self.assertEqual(next(p for p in filtered if p['time']==2)['missingReasons'], {'cpu':'reset'})
         self.assertNotIn('platform_series', base)
         _, legacy = self.request_json('GET', '/api/status')
         self.assertEqual([p['time'] for p in legacy['platform_series']], [2, 5])
@@ -366,7 +445,7 @@ class TestWebHttp(unittest.TestCase):
         code, rows = self.request_json('GET','/api/report?'+urlencode({'name':name}))
         self.assertEqual(code,200)
         self.assertEqual(len(rows[2]['payload']['raw']),MAX_BYTES//2+100)
-        self.assertNotIn(name,self.server._report_cache)
+        self.assertFalse(self.server._report_cache.entries)
         code, _, body = self.request('GET','/api/platform-html?'+urlencode({'name':name}))
         self.assertEqual(code,200)
         self.assertIn('离线性能报告',body.decode('utf-8'))
@@ -603,6 +682,56 @@ class TestWebHttp(unittest.TestCase):
         self.assertEqual(failed, 500)
         self.assertIn("压缩失败", body.decode("utf-8"))
 
+    def test_batch_shortcut_reuses_saved_html_without_rereading_report(self):
+        from pathlib import Path
+        for platform in ("ios", "harmonyos"):
+            with self.subTest(platform=platform):
+                name, path = self.make_timestamp_run("20261214_090000", platform + "/大厅 & 联调_20261214_090000")
+                html = Path(path).with_suffix(".html")
+                saved = "<html><head><title>原档</title></head><body><main>已保存的图表</main></body></html>"
+                html.write_text(saved, encoding="utf-8")
+                url = "/api/raw?" + urlencode({"name":name.removesuffix(".jsonl") + ".html", "batch":"1"})
+                with patch("report_view.read_report_facts") as facts, patch.object(self.server._report_cache, "read") as read:
+                    code, kind, body = self.request("GET", url)
+                self.assertEqual(code, 200)
+                self.assertIn("text/html", kind)
+                page = body.decode("utf-8")
+                self.assertIn("已保存的图表", page)
+                self.assertIn("perfcollect·大厅 &amp; 联调", page)
+                self.assertEqual(page.count('id="open-report-folder"'), 1)
+                self.assertEqual(page.count('id="download-report-zip"'), 1)
+                self.assertIn("report_page_motion.js", page)
+                facts.assert_not_called()
+                read.assert_not_called()
+                self.assertEqual(html.read_text(encoding="utf-8"), saved)
+
+    def test_batch_shortcut_renders_only_completed_reports_without_writing(self):
+        from pathlib import Path
+        for platform in ("ios", "harmonyos"):
+            with self.subTest(platform=platform):
+                name, path = self.make_timestamp_run("20261214_090000", platform)
+                primary = Path(path)
+                html = primary.with_suffix(".html")
+                url = "/api/raw?" + urlencode({"name":name.removesuffix(".jsonl") + ".html"})
+                meta = {"event":"meta", "format":"perfcollect-platform-v1", "platform":platform,
+                        "session_id":"fixture", "execution":"synthetic"}
+                primary.write_text(json.dumps(meta)+"\n", encoding="utf-8")
+                self.assertEqual(self.request("GET", url+"&batch=1")[0], 400)
+                end = {"event":"session_end", "payload":{"status":"complete","reason":"finished-fixture"}}
+                saved = json.dumps(meta)+"\n"+json.dumps(end)+"\n"
+                primary.write_text(saved, encoding="utf-8")
+                self.assertEqual(self.request("GET", url)[0], 404)
+                code, kind, body = self.request("GET", url+"&batch=1")
+                self.assertEqual(code, 200)
+                self.assertIn("text/html", kind)
+                self.assertIn(b"finished-fixture", body)
+                self.assertIn(b'id="report-data"', body)
+                self.assertIn(b'id="open-report-folder"', body)
+                self.assertIn(b'id="download-report-zip"', body)
+                self.assertFalse(html.exists())
+                self.assertEqual(primary.read_text(encoding="utf-8"), saved)
+        self.assertEqual(self.request("GET", "/api/raw?name=../outside.html&batch=1")[0], 400)
+
     def test_open_old_report_tab_enhances_response_without_rewriting_file(self):
         run_id = "20260918_143847"
         name, jsonl_path = self.make_timestamp_run(run_id)
@@ -794,9 +923,18 @@ class TestWebHttp(unittest.TestCase):
         self.assertIn("image/svg+xml", icon_type)
         self.assertIn(b"<!DOCTYPE html", index)
         self.assertIn(b"<!DOCTYPE html", report)
-        self.assertTrue(asset)
+        from dashboard_assets import dashboard_script
+        self.assertEqual(asset, dashboard_script(os.path.join(WEB_DIR, 'assets')).encode('utf-8'))
+        self.assertIn(b"window.PerfMetricContract", asset)
+        self.assertIn(b"window.PerfReportModel", asset)
         self.assertIn(b"PerfCollect", report_js)
         self.assertIn(b"<svg", icon)
+
+    def test_broken_script_package_only_fails_the_asset_request(self):
+        with patch("web.dashboard_script", side_effect=FileNotFoundError("missing module")):
+            self.assertEqual(self.request("GET", "/assets/app.js")[0], 500)
+            self.assertEqual(self.request("GET", "/api/status")[0], 200)
+        self.assertEqual(self.request("GET", "/assets/app.js")[0], 200)
 
     def test_stop_and_shutdown_callbacks_are_reached_over_http(self):
         stopped = threading.Event()

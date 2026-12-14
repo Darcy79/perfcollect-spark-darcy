@@ -16,14 +16,14 @@ import os
 import sys
 import tempfile
 import unittest
-from collections import OrderedDict
 
 # 注入 collector 目录到 sys.path（main.py 以 collector 为运行根）
 _COLLECTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "collector")
 if _COLLECTOR not in sys.path:
     sys.path.insert(0, _COLLECTOR)
 
-from web import same_origin_ok, trim_report_cache
+from web import same_origin_ok
+from history_report_cache import ReportCache
 from runtime_health import backoff_sleep, FAIL_ALERT_STREAK, BACKOFF_MAX_S
 from export_report import COLUMNS, flatten, export_csv
 
@@ -91,7 +91,7 @@ class TestExportQualityColumns(unittest.TestCase):
     def test_columns_appended_at_end(self):
         keys = [k for k, _ in COLUMNS]
         self.assertEqual(keys[keys.index("therm_is_reused")+1:], [
-            "fps_clamped", "fps_warn", "gpu_load_pct", "gpu_freq_mhz",
+            "fps_clamped", "fps_warn", "gpu_load_pct",
             "gpu_sampled_at_ms", "gpu_age_ms", "gpu_seq", "gpu_is_reused",
         ])
         self.assertIn("fps_source", keys)          # 原有列仍在
@@ -127,49 +127,71 @@ class TestExportQualityColumns(unittest.TestCase):
 
 
 class TestReportCacheBudget(unittest.TestCase):
-    """报告缓存双预算：份数上限 + 采样点总数上限（v62，长测内存防护）。"""
+    """Exercise the cache through the handler's actual load path."""
 
-    @staticmethod
-    def _entry(n_points):
-        return (1, 2, [{"t_ms": i} for i in range(n_points)])
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+
+    def _load(self, cache, name, points, size=1):
+        path = os.path.join(self.folder, name)
+        with open(path, 'ab'):
+            pass
+        return cache._load(path, os.stat(path), 'test', lambda: (name, points, size))
+
+    def _names(self, cache):
+        return [os.path.basename(key[0]) for key in cache.entries]
 
     def test_evict_by_entry_count(self):
-        cache = OrderedDict()
+        cache = ReportCache(max_entries=3)
         for i in range(5):
-            cache["run%d" % i] = self._entry(10)
-        points = trim_report_cache(cache, 50, max_entries=3, max_points=100000)
-        self.assertEqual(len(cache), 3)
-        self.assertEqual(points, 30)
-        self.assertNotIn("run0", cache)      # LRU：最旧的先淘汰
-        self.assertIn("run4", cache)
+            self._load(cache, 'run%d' % i, 10)
+        self.assertEqual(cache.points, 30)
+        self.assertEqual(self._names(cache), ['run2', 'run3', 'run4'])
 
     def test_evict_by_points_budget(self):
-        cache = OrderedDict()
+        cache = ReportCache(max_points=5000)
         for i in range(3):
-            cache["run%d" % i] = self._entry(3000)     # 共 9000 点
-        points = trim_report_cache(cache, 9000, max_entries=50, max_points=5000)
-        self.assertLessEqual(points, 5000)
-        self.assertEqual(len(cache), 1)      # 淘汰到只剩最新那份
-        self.assertIn("run2", cache)
+            self._load(cache, 'run%d' % i, 3000)
+        self.assertEqual(cache.points, 3000)
+        self.assertEqual(self._names(cache), ['run2'])
 
-    def test_single_oversized_entry_kept(self):
-        # 正在看的这份即使单份超预算也不淘汰自己（否则会"打开→立刻淘汰→再解析"死循环）
-        cache = OrderedDict()
-        cache["big"] = self._entry(60000)
-        points = trim_report_cache(cache, 60000, max_entries=50, max_points=50000)
-        self.assertEqual(len(cache), 1)
-        self.assertEqual(points, 60000)
+    def test_single_over_point_limit_within_byte_limit_kept(self):
+        cache = ReportCache()
+        self._load(cache, 'big', 60000)
+        self.assertEqual(cache.points, 60000)
+        self.assertEqual(self._names(cache), ['big'])
 
     def test_no_eviction_when_within_budget(self):
-        cache = OrderedDict()
-        cache["a"] = self._entry(100)
-        points = trim_report_cache(cache, 100, max_entries=50, max_points=50000)
-        self.assertEqual(len(cache), 1)
-        self.assertEqual(points, 100)
+        cache = ReportCache()
+        self._load(cache, 'a', 100)
+        self.assertEqual(cache.points, 100)
+        self.assertEqual(self._names(cache), ['a'])
 
     def test_empty_cache_noop(self):
-        cache = OrderedDict()
-        self.assertEqual(trim_report_cache(cache, 0, 3, 100), 0)
+        cache = ReportCache()
+        cache.invalidate('absent')
+        self.assertEqual((cache.points, cache.bytes_used), (0, 0))
+
+    def test_byte_limit_respects_recency_and_bypasses_oversized(self):
+        cache = ReportCache(max_bytes=10)
+        for key in ('a','b','a','c'):
+            self._load(cache, key, 1, 5)
+        self.assertEqual(self._names(cache), ['a','c'])
+        self.assertEqual(self._load(cache, 'large', 1, 11), 'large')
+        self.assertEqual(self._names(cache), ['a','c'])
+        self.assertEqual((cache.bytes_used, cache.points), (10, 2))
+        cache.invalidate(os.path.join(self.folder, 'c'))
+        self.assertEqual((cache.bytes_used, cache.points), (5, 1))
+
+    def test_replacing_entry_reclaims_both_budgets(self):
+        cache = ReportCache(max_bytes=10)
+        self._load(cache, 'a', 6, 9)
+        with open(os.path.join(self.folder, 'a'),'ab') as f:
+            f.write(b'new')
+        self._load(cache, 'a', 3, 4)
+        self.assertEqual((cache.bytes_used, cache.points), (4, 3))
 
 
 if __name__ == "__main__":

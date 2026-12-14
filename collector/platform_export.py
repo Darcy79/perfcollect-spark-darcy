@@ -12,6 +12,8 @@ import threading
 import logging
 from itertools import chain
 from contextlib import ExitStack
+from copy import deepcopy
+from dashboard_assets import dashboard_script
 from metric_registry import event_samples
 from network_traffic import NetworkTraffic
 from platform_live import chart_instance, chart_timestamp
@@ -139,7 +141,7 @@ def _stream_harmony_exports(report, missing, key, available=None):
     """Project batches once and derive both local exports from the finished projection."""
     from platform_capture import read_events
     from platform_evidence import pending_chart_verification, requires_archive
-    from history_chart_cache import publish, report_key
+    from history_chart_cache import harmony_chart_key, publish, report_key
     with ExitStack() as stack:
         paths = {}
         for dest, _ in missing:
@@ -175,7 +177,7 @@ def _stream_harmony_exports(report, missing, key, available=None):
             _publish_export(paths[dest.suffix], dest)
         final_key = report_key(report)
         if key is None or key == final_key:
-            publish(final_key, packed)
+            publish(harmony_chart_key(final_key, packed[0].get('device_info') or {}), packed)
 
 def _uses_wide_csv(meta):
     from platform_capture import IOS_CONTINUOUS_PROFILE
@@ -282,6 +284,7 @@ def export_model(rows):
         meta = {**meta, 'device_info': harmony_cpu_device(meta.get('device_info'),
                 (s for row in rows for s in event_samples(row)))}
     return {'meta': meta, 'end': ends[-1],
+            'sample_count': sum(len(event_samples(r)) for r in rows if r.get('event') == 'sample_batch'),
             'network_observations':[r['payload']['observation'] for r in rows if r.get('event')=='diagnostic' and r.get('payload',{}).get('kind')=='ios_network_state_v1'],
             'public_notice': next((r['payload']['public_notice'] for r in rows
                                    if r.get('event') == 'session_info' and r['payload'].get('public_notice')), None),
@@ -304,7 +307,20 @@ def _with_harmony_frame_metrics(sample):
     return {**sample, 'metrics': {**metrics, **derived}} if derived else sample
 
 
-def chart_sample(sample, platform=None, traffic=None, timing=None, host_ns=None):
+_CHART_DESCRIPTOR_FIELDS = ('unit', 'scope', 'scope_reason', 'source', 'source_version', 'window', 'semantic_status',
+              'statistic', 'scale', 'sampling', 'quality', 'reason', 'reason_code',
+              'label', 'display_name', 'view', 'attribution_varied',
+              'cpu_count', 'cpu_count_source', 'cpu_count_observation')
+_CHART_FIELDS = ('value', *_CHART_DESCRIPTOR_FIELDS, 'aggregation')
+
+
+def _include_raw(key, metric):
+    # Older SmartPerf reports authenticate the interval list against its original text.
+    return (key == 'frame_intervals_ns' and metric.get('source') == 'SP_daemon.fpsJitters'
+            and 'raw' in metric)
+
+
+def chart_sample(sample, platform=None, traffic=None, timing=None, host_ns=None, *, packer=None):
     """Fields used by the live-style charts, scope checks and historical quality table."""
     if platform == 'harmonyos':
         sample = _with_harmony_frame_metrics(sample)
@@ -325,15 +341,16 @@ def chart_sample(sample, platform=None, traffic=None, timing=None, host_ns=None)
         projected['frame_intervals_ns'] = sample['payload']['frame_intervals_ns']
     target = sample.get('target') or {}
     projected['target'] = {k: target[k] for k in ('app_id', 'recording_process_instance') if k in target}
-    fields = ('value', 'unit', 'scope', 'scope_reason', 'source', 'source_version', 'window', 'semantic_status',
-              'statistic', 'scale', 'sampling', 'quality', 'reason', 'reason_code', 'aggregation',
-              'label', 'display_name', 'view', 'attribution_varied',
-              'cpu_count', 'cpu_count_source', 'cpu_count_observation')
+    if packer is not None:
+        # Project and intern in a single pass. A wide SmartPerf batch has more
+        # than 180 metrics; building and filtering an intermediate dict per
+        # metric used to cost a second walk through every observation.
+        projected['metrics'] = packer.pack_metrics(sample['metrics'])
+        return projected
     metrics = {}
     for key, metric in sample['metrics'].items():
-        item = {k: metric[k] for k in fields if k in metric}
-        # Older SmartPerf reports authenticate the interval list against its original text.
-        if key == 'frame_intervals_ns' and metric.get('source') == 'SP_daemon.fpsJitters' and 'raw' in metric:
+        item = {k: metric[k] for k in _CHART_FIELDS if k in metric}
+        if _include_raw(key, metric):
             item['raw'] = metric['raw']
         metrics[key] = item
     projected['metrics'] = metrics
@@ -348,10 +365,17 @@ class ChartMetricPacker:
         self.indices = {}
 
     def pack(self, sample):
+        return {**sample, 'metrics': self.pack_metrics(sample['metrics'])}
+
+    def pack_metrics(self, metrics):
         packed = {}
-        for key, metric in sample['metrics'].items():
-            values = {k: metric[k] for k in ('value', 'raw', 'aggregation') if k in metric}
-            descriptor = {k: v for k, v in metric.items() if k not in values}
+        for key, metric in metrics.items():
+            values = {'value': metric['value']} if 'value' in metric else {}
+            if 'aggregation' in metric:
+                values['aggregation'] = metric['aggregation']
+            if _include_raw(key, metric):
+                values['raw'] = metric['raw']
+            descriptor = {k: metric[k] for k in _CHART_DESCRIPTOR_FIELDS if k in metric}
             prior = self.previous.get(key)
             if prior is None or prior[0] != descriptor:
                 signature = json.dumps(descriptor, ensure_ascii=False, allow_nan=False,
@@ -365,34 +389,43 @@ class ChartMetricPacker:
             else:
                 index = prior[1]
             packed[key] = [index, values]
-        return {**sample, 'metrics': packed}
+        return packed
 
 
 def chart_report_rows(rows, compact=False):
     return list(_chart_rows(rows, compact))
 
 
-def harmony_history_body(events):
+def history_chart_body(events, *, confirmed_ram=None):
     """Serialize projected points as they arrive. The shared template table finishes last."""
     from platform_evidence import pending_chart_verification, requires_archive
-    rows = _chart_rows(events, compact=True)
+    rows = _chart_rows(events, compact=True, confirmed_ram=confirmed_ram)
     meta = next(rows)
     verify = requires_archive([meta])
     body = io.BytesIO()
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'))
     end = None
+    need_cpu = meta.get('platform') == 'ios'
+    if need_cpu:
+        from platform_live import apply_cpu_observation
+        device = meta.get('device_info')
+        meta['device_info'] = deepcopy(device) if isinstance(device, dict) else {}
     for row in rows:
         end = row['event']
         if end == 'session_info':
             verify = verify or requires_archive([meta, row])
+        if need_cpu and end == 'sample_batch':
+            need_cpu = not apply_cpu_observation(meta['device_info'], event_samples(row),
+                                                 chart_templates=meta['chart_metric_templates'])
         body.write(b',')
-        body.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        body.write(encoder.encode(row).encode('utf-8'))
     if verify:
         meta['evidence_status'] = pending_chart_verification()
-    header = json.dumps(meta, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    header = encoder.encode(meta).encode('utf-8')
     return b''.join((b'[', header, body.getbuffer(), b']')), end == 'session_end'
 
 
-def _chart_rows(rows, compact):
+def _chart_rows(rows, compact, *, confirmed_ram=None):
     stream = iter(rows)
     meta = next(stream, None)
     if meta is None:
@@ -405,8 +438,9 @@ def _chart_rows(rows, compact):
     packer = ChartMetricPacker() if compact else None
     traffic = NetworkTraffic()
     meta = {**meta, 'network_totals': traffic.totals}
-    from device_specs import history_ram
-    confirmed_ram = history_ram(meta)
+    if confirmed_ram is None:
+        from device_specs import history_ram
+        confirmed_ram = history_ram(meta)
     if confirmed_ram:
         meta['device_info'] = {**meta['device_info'], **confirmed_ram}
     if packer:
@@ -422,8 +456,9 @@ def _chart_rows(rows, compact):
                 device = harmony_cpu_device(meta.get('device_info'), samples)
                 if device is not None:
                     meta['device_info'] = device
-            projected = (chart_sample(s, meta.get('platform'), traffic, timing, payload.get('host_received_monotonic_ns')) for s in samples)
-            body = {'samples': [packer.pack(s) for s in projected] if packer else list(projected)}
+            body = {'samples': [chart_sample(s, meta.get('platform'), traffic, timing,
+                                             payload.get('host_received_monotonic_ns'), packer=packer)
+                                for s in samples]}
             if kind == 'diagnostic':
                 body['kind'] = payload['kind']
         elif kind == 'session_end':
@@ -452,8 +487,8 @@ def render_platform_html(rows, assets_dir=None):
     timing = HarmonyRoundTiming() if platform == 'harmonyos' else None
     for row in rows:
         for sample in event_samples(row):
-            projected = chart_sample(sample, platform, traffic, timing, row['payload'].get('host_received_monotonic_ns'))
-            packed.append(packer.pack(projected))
+            packed.append(chart_sample(sample, platform, traffic, timing,
+                                       row['payload'].get('host_received_monotonic_ns'), packer=packer))
     model['meta'] = {**model['meta'], 'network_totals': traffic.totals}
     model['samples'] = packed
     return _platform_html(model, packer.templates, assets_dir)
@@ -464,7 +499,8 @@ def _platform_html(model, templates, assets_dir):
     model['meta'] = {k: v for k, v in model['meta'].items() if k != 'chart_metric_templates'}
     assets = Path(assets_dir) if assets_dir else Path(__file__).resolve().parents[1] / 'web' / 'assets'
     def script(name):
-        return re.sub(r'</script', r'<\\/script', (assets / name).read_text(encoding='utf-8'), flags=re.I)
+        code = dashboard_script(assets) if name == 'app.js' else (assets / name).read_text(encoding='utf-8')
+        return re.sub(r'</script', r'<\\/script', code, flags=re.I)
     data = json.dumps(model, ensure_ascii=False, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
     data_type = 'application/json'
     if len(data) >= 65536:
@@ -496,7 +532,7 @@ body{padding:20px;box-sizing:border-box}main{width:100%;max-width:1600px;margin:
    sample.metrics[key]={...d.metric_templates[pair[0]],...pair[1]};
  });});
  var meta=d.meta, device=window.PerfNetworkStatus.reportDevice(meta.device_info,d.network_observations), end=d.end;
- document.getElementById('title').textContent=({android:'Android',ios:'iOS',harmonyos:'HarmonyOS'}[meta.platform]||meta.platform)+' · '+samples.length+' 个原始样本 · '+window.PerfFormats.executionLabel(meta.execution);
+ document.getElementById('title').textContent=({android:'Android',ios:'iOS',harmonyos:'HarmonyOS'}[meta.platform]||meta.platform)+' · '+d.sample_count+' 个采样点 · '+window.PerfFormats.executionLabel(meta.execution);
  document.getElementById('context').textContent=window.PerfCharts.deviceInfoLines(device).map(function(row){return row.label+'：'+row.value;}).join(' · ');
  document.getElementById('outcome').textContent='采集终态：'+end.status+' · '+(end.reason||'');
  document.getElementById('scope').textContent='时钟：'+(samples.length?Array.from(new Set(samples.map(function(s){return s.source_timestamp.clock_domain;}))).join(' / '):'无样本')+(d.hosted_target?' · 场景备注：'+(d.hosted_target.requested_scene_ref||'未填写'):'')+(d.public_notice?' · '+d.public_notice:'')+(meta.evidence_status?' · '+meta.evidence_status.reason:'');

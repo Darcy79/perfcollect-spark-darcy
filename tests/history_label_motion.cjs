@@ -24,8 +24,9 @@ async function check(base, names) {
       if (i === 0) {
         await page.goto(base + '/report.html#name=' + encodeURIComponent(name));
       } else {
+        await page.locator('#history-drawer-toggle').click();
         const title = page.locator('.run-name span[title=' + JSON.stringify(name) + ']').first();
-        await title.click();
+        await title.press('Enter');
       }
       await page.waitForFunction(i => window.labelEntrances.length > i, i);
       const entrance = await page.evaluate(() => window.labelEntrances.at(-1));
@@ -33,6 +34,18 @@ async function check(base, names) {
       assert.ok(entrance.segments > 0, name + ' must have visible saved segments');
       assert.equal(entrance.duration, '0.48s');
       await page.waitForSelector('.report-reveal .chart canvas');
+      const slider = page.locator('.report-reveal .pd-slider:visible').first();
+      const painted = await slider.locator('.pd-wave').evaluate(canvas => {
+        const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+        return pixels.data.some((value, i) => i % 4 === 3 && value > 0);
+      });
+      assert.ok(painted, name + ' time range should include a visible waveform');
+      const before = await slider.getAttribute('aria-valuetext');
+      assert.ok(before);
+      await slider.press('-');
+      assert.notEqual(await slider.getAttribute('aria-valuetext'), before);
+      await slider.press('Home');
+      assert.equal(await slider.getAttribute('aria-valuetext'), before);
     }
     for (const name of names) {
       await page.emulateMedia({ reducedMotion: 'reduce' });

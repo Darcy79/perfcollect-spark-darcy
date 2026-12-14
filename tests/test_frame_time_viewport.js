@@ -1,11 +1,10 @@
 // Exercise the bundled ECharts dataZoom processor with both chart axis types.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const assets = path.join(__dirname, '..', 'web', 'assets');
 const echarts = require(path.join(assets, 'echarts.min.js'));
 globalThis.window = globalThis;
-new Function(fs.readFileSync(path.join(assets, 'app.js'), 'utf8'))();
+new Function(require('./dashboard_source.cjs'))();
 
 const times = Array.from({length: 701}, (_, index) => index / 10);
 for (const type of ['category', 'value']) {

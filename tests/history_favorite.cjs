@@ -46,10 +46,92 @@ async function writeFilterReports(folder) {
       {event:'session_end',payload:{status:'complete',sample_count:1}}
     ];
     await fs.writeFile(path.join(folder, name), rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+    await fs.writeFile(path.join(folder, name.replace(/\.jsonl$/,'.html')),
+      '<!doctype html><meta charset="utf-8"><main id="archive">'+name+'</main>');
     names.push(name);
   }
   await fs.writeFile(path.join(folder,'legacy.jsonl'), '{"event":"meta","platform":"android"}\n');
   return names.concat('legacy.jsonl');
+}
+
+async function checkCardLayout(browser, url, names) {
+  const page = await browser.newPage({viewport:{width:1280,height:560},reducedMotion:'reduce'});
+  const runs = await (await page.request.get(url+'/api/runs')).json();
+  const [harmony, android, ios, recording, shortAndroid] = names.map(name=>runs.find(run=>run.name===name));
+  Object.assign(android, {remark:'安卓连续两局测试'.repeat(5), points:12345678, size_kb:1234567.8});
+  recording.is_recording = true;
+  await page.route('**/api/runs', route=>route.fulfill({json:runs}));
+  await page.goto(url+'/report.html#name='+encodeURIComponent(shortAndroid.name));
+  await page.locator('#history-drawer-toggle').click();
+  await page.locator('#runs .run-item').last().waitFor();
+  assert.equal((await page.locator('#run-list').boundingBox()).width,290);
+  // Reserve the Windows scrollbar gutter even when the host uses overlay scrollbars.
+  await page.locator('#runs').evaluate(box => {
+    if (box.clientWidth > 247) box.style.maxWidth = 247 + box.offsetWidth - box.clientWidth + 'px';
+  });
+  for (const run of [android, shortAndroid, harmony, ios, recording]) {
+    const row = page.locator('.run-item[data-name="'+run.name+'"]');
+    const result = await row.evaluate(el => {
+      const bounds = selector=>el.querySelector(selector).getBoundingClientRect();
+      const title=bounds('.run-name > span'), meta=bounds('.run-meta'), facts=bounds('.run-facts');
+      const buttons = [...el.querySelectorAll('.run-actions > *, .run-trash')];
+      const rects = buttons.map(button=>button.getBoundingClientRect());
+      return {
+        width:title.width, height:el.offsetHeight,
+        title:el.querySelector('.run-name > span').textContent,
+        meta:el.querySelector('.run-meta').textContent,
+        stacked:title.bottom<=meta.top && meta.bottom<=facts.top && title.left===facts.left,
+        content:[...el.querySelectorAll('.run-facts span')].map(item=>item.textContent),
+        actions:buttons.map(button=>button.classList[0]),
+        fits:rects.every((r,i)=>buttons[i].checkVisibility() && r.width>=32 && r.height>=32 &&
+          r.top===rects[0].top && r.top<facts.bottom && r.bottom>facts.top &&
+          r.left >= (i ? rects[i-1].right : facts.right) && r.right<=title.right+0.5),
+        separated:!el.querySelector('.run-trash') || rects.at(-1).left > rects.at(-2).right,
+        clipped:[el,...el.querySelectorAll('.run-name > span,.run-facts span')].some(node=>
+          node.clientWidth<node.scrollWidth || node.clientHeight<node.scrollHeight)
+      };
+    });
+    // The long Android title is allowed to grow. Single-line fixtures should stay near the 88px preview.
+    if (run !== android) assert.ok(result.height<=92, run.name+' compact card height '+result.height);
+    assert.ok(Math.abs(result.width-225)<=4, run.name+' full-width title');
+    assert.equal(result.title, run.remark || run.name);
+    assert.ok(result.meta.toLowerCase().includes(run.platform) && result.meta.includes(run.mtime));
+    assert.deepEqual(result.content,[run.points+' 点',run.size_kb+' KB']);
+    const actions = ['open-report-btn','rename-btn','report-favorite','compare-btn'];
+    if (!run.is_recording) actions.push('run-trash');
+    assert.deepEqual(result.actions,actions);
+    assert.ok(result.stacked && result.fits && result.separated && !result.clipped,
+      run.name+' '+JSON.stringify(result));
+  }
+  const archive = run=>page.locator('.run-item[data-name="'+run.name+'"] .open-report-btn');
+  const selected = page.locator('#runs .run-item.active');
+  const historyUrl = page.url();
+  for (const run of [android, ios, harmony]) {
+    const params = {name:run.name.replace(/\.jsonl$/,'.html')};
+    if (run.platform!=='android') params.batch = '1';
+    const button = archive(run);
+    for (const key of [null,'Enter','Space']) {
+      const [report] = await Promise.all([
+        page.waitForEvent('popup',{timeout:5000}), key ? button.press(key) : button.click()
+      ]);
+      await report.waitForLoadState();
+      const opened = new URL(report.url());
+      assert.equal(opened.origin+opened.pathname,url+'/api/raw');
+      assert.deepEqual(Object.fromEntries(opened.searchParams),params);
+      assert.equal(await report.locator('#archive').textContent({timeout:3000}),run.name);
+      assert.equal(page.context().pages().length,2);
+      await report.close();
+      assert.equal(page.url(),historyUrl);
+      assert.equal(await selected.getAttribute('data-name'),shortAndroid.name);
+    }
+  }
+  // An existing sidecar must not bypass the in-progress guard.
+  await archive(recording).click();
+  await page.locator('#pd-toast').getByText('采集结束后可打开独立报告',{exact:true}).waitFor({timeout:2000});
+  assert.equal(page.context().pages().length,1);
+  assert.equal(page.url(),historyUrl);
+  assert.equal(await selected.getAttribute('data-name'),shortAndroid.name);
+  await page.close();
 }
 
 async function checkFilters(browser, url, names) {
@@ -85,6 +167,7 @@ async function checkFilters(browser, url, names) {
   const active = async name => assert.equal(await page.locator('#runs .active').getAttribute('data-name'),name);
 
   await page.goto(url+'/report.html#name='+encodeURIComponent(baseline));
+  await page.locator('#history-drawer-toggle').click();
   await expectRows(names);
   await active(baseline);
   await keyword.fill('通用');
@@ -214,14 +297,19 @@ async function check() {
       await fs.writeFile(path.join(folder, name), '{"event":"meta","platform":"android"}\n{"fps":45,"t_ms":500}\n');
     }
     service = await historyService(folder);
-    browser = await chromium.launch({channel:'msedge',headless:true});
+    browser = await chromium.launch({channel:'msedge',headless:true,ignoreDefaultArgs:['--hide-scrollbars']});
     let page = await browser.newPage({reducedMotion:'no-preference'});
     await page.goto(service.url + '/report.html#name=a.jsonl');
+    await page.locator('#history-drawer-toggle').click();
     const row = page.locator('.run-item[data-name="harmonyos/b.jsonl"]');
     const star = row.locator('.report-favorite');
     await star.waitFor();
     assert.deepEqual(await star.evaluate(el => [el.previousElementSibling.className, el.nextElementSibling.className]), ['rename-btn','compare-btn']);
-    await row.locator('.compare-btn').click();
+    await row.locator('.rename-btn').press('Enter');
+    await row.locator('.run-rename-input').press('Escape');
+    assert.ok(await row.locator('.rename-btn').evaluate(el=>document.activeElement===el));
+    await row.locator('.compare-btn').press('Space');
+    assert.equal(await row.locator('.compare-btn').getAttribute('aria-pressed'),'true');
     await star.focus();
     await page.keyboard.press('Space');
     await page.waitForFunction(() => document.querySelector('[data-name="harmonyos/b.jsonl"] .report-favorite')?.getAttribute('aria-pressed') === 'true');
@@ -250,6 +338,7 @@ async function check() {
     service = await historyService(folder);
     page = await browser.newPage({reducedMotion:'reduce'});
     await page.goto(service.url + '/report.html#name=a.jsonl');
+    await page.locator('#history-drawer-toggle').click();
     const reopened = page.locator('[data-name="harmonyos/b.jsonl"] .report-favorite');
     await reopened.waitFor();
     assert.equal(await reopened.getAttribute('aria-pressed'), 'true');
@@ -272,8 +361,9 @@ async function check() {
     const filtered = path.join(folder,'filtered');
     const reports = await writeFilterReports(filtered);
     service = await historyService(filtered);
+    await checkCardLayout(browser, service.url, reports);
     await checkFilters(browser, service.url, reports);
-    console.log('History filters, date boundaries, favorites and comparison verified in Edge');
+    console.log('History card layout, filters, date boundaries, favorites and comparison verified in Edge');
   } finally {
     if (browser) await browser.close();
     if (service) await service.stop();

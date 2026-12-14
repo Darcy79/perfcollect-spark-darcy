@@ -47,6 +47,7 @@ jobs:
         run: |
           python -m py_compile `
             collector\main.py collector\web.py collector\adb.py `
+            collector\dashboard_assets.py collector\history_catalog.py collector\history_report_cache.py `
             collector\android_capture.py collector\android_aggregation.py collector\capture_timing.py `
             collector\capture_ui.py collector\android_web_bridge.py collector\capture_output_scope.py `
             collector\report_outputs.py collector\android_report_outputs.py `
@@ -72,6 +73,12 @@ jobs:
         shell: pwsh
         run: python -m unittest discover -s tests -p "test_*.py"
 
+      - name: Android adapter and recovery tests
+        shell: pwsh
+        env:
+          PYTHONPATH: collector
+        run: python -B -m unittest discover -s platforms/android/tests -p "test_*.py"
+
       - name: Project metadata consistency
         shell: pwsh
         run: python tools/check_consistency.py
@@ -85,6 +92,9 @@ jobs:
       - name: Frame-time viewport (bundled ECharts)
         shell: pwsh
         run: bun run tests/test_frame_time_viewport.js
+
+      - name: Network indicator state
+        run: bun run tests/test_network_status.js
 
   harmony:
     runs-on: windows-latest

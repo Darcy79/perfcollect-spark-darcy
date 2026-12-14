@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=296">
+<link rel="stylesheet" href="/assets/style.css?v=302">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -36,7 +36,11 @@
     <span id="st-network-field" hidden>网络：<span id="st-network-state"></span></span>
     <span id="st-pid">进程: -</span>
     <span id="st-run">本次: -</span>
-    <span id="st-outdir" title="本次采集数据保存目录">数据: -</span>
+    <span id="st-outdir">
+      <button id="st-path-toggle" type="button" aria-label="查看采集数据路径" aria-expanded="false" aria-controls="st-path-detail" disabled>数据</button>
+      <span class="live-path-preview" aria-hidden="true"><span id="st-path-prefix"></span><span id="st-path-tail">—</span></span>
+      <span id="st-path-detail" hidden><code id="st-path-full"></code><button id="st-path-copy" type="button">复制路径</button><span id="st-path-result" role="status"></span></span>
+    </span>
     <span id="st-state" class="st-pill idle">未采集</span>
     <span id="st-elapsed">时长: 0s</span>
   </div>
@@ -132,7 +136,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=296" src="/assets/app.js?v=296"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=302" src="/assets/app.js?v=302"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -820,6 +824,25 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       group.connections.find(function(d) { return d.state === 'device'; }) || group.connections[0];
     return preparationDevices.find(function(d) { return d.serial === wzEl('cp-device').value; });
   }
+  function preparationInstruction(platform, prompt, devices) {
+    if (devices.some(d => d.state === 'device') || !devices.some(d => d.state === 'unauthorized')) return prompt;
+    if (platform === 'android') return '请解锁手机并允许 USB 调试。';
+    if (platform === 'harmonyos') return '请解锁设备并允许 HDC 调试。';
+    return prompt;
+  }
+  function updatePreparationGuide(visible) {
+    // Suppress only a redundant guide. The status itself can carry a device
+    // error or a recovery action, and must always remain available.
+    const guide = wzEl('cp-guide');
+    const status = (wzEl('cp-message').textContent || '').replace(/\s/g, '');
+    const text = (guide.textContent || '').replace(/\s/g, '');
+    const generic = guide.textContent === preparationPrompt;
+    const explained = generic && (
+      (currentPlatform === 'android' && status.includes('允许USB调试')) ||
+      (currentPlatform === 'harmonyos' && /允许HDC调试|HDC.*调试授权/.test(status))
+    );
+    guide.hidden = !visible || text === status || explained;
+  }
   function renderConnectionChoices() {
     var selected = selectedPreparationDevice();
     var group = selectedPreparationGroup();
@@ -894,6 +917,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         wzEl('cp-usb').textContent = preparePending || preparationBusy ? '正在准备设备…' : '准备设备并继续 →';
       }
     }
+    updatePreparationGuide(!wzEl('cp-controls').hidden);
     syncSelects();
   }
   function selectConnectionMode(mode) {
@@ -1044,7 +1068,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     panel.hidden = !preparing;
     document.getElementById('cp-reset').hidden = phase !== 'waiting';
     document.getElementById('cp-title').textContent = phase === 'prepare' ? '连接手机' : phase === 'waiting' ? '✓ 手机已连接' : '请稍候';
-    document.getElementById('cp-guide').hidden = phase !== 'prepare';
+    updatePreparationGuide(phase === 'prepare');
     document.getElementById('cp-controls').hidden = phase !== 'prepare';
     document.getElementById('tb-select').disabled = !canSelectTarget(phase);
     document.getElementById('tb-refresh').disabled = phase !== 'waiting' && phase !== 'running';
@@ -1117,6 +1141,11 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       }
       platformSelect.value = currentPlatform;
       var message = d.message || '请连接手机。';
+      if (phase === 'prepare' && !d.discovery_pending && !d.busy && !d.preparation_action &&
+          (message === d.connection_prompt || message === '请连接手机。' ||
+           message === '连接手机后，选择本次采集方式。')) {
+        message = preparationInstruction(currentPlatform, preparationPrompt, d.devices || []);
+      }
       if (phase === 'initializing') message = '正在读取设备并准备目标选择，请稍候…';
       if (phase === 'starting') message = '正在启动采集，请稍候…';
       if (phase === 'saving') message = '正在停止采集并保存报告，请稍候；保存完成后可以开始下一次采集。';
@@ -1220,6 +1249,52 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     refreshStatus();
   };
 
+  var pathToggle = wzEl('st-path-toggle');
+  var pathDetail = wzEl('st-path-detail');
+  var pathFull = wzEl('st-path-full');
+  var pathResult = wzEl('st-path-result');
+  function showPath(open) {
+    pathToggle.setAttribute('aria-expanded', String(open));
+    pathDetail.hidden = !open;
+    pathResult.textContent = '';
+  }
+  pathToggle.onclick = function() { showPath(pathDetail.hidden); };
+  wzEl('st-outdir').onkeydown = function(event) {
+    if (event.key === 'Escape' && !pathDetail.hidden) {
+      event.preventDefault();
+      showPath(false);
+      pathToggle.focus();
+    }
+  };
+  wzEl('st-path-copy').onclick = async function() {
+    var path = pathFull.textContent;
+    try {
+      await navigator.clipboard.writeText(path);
+      if (!pathDetail.hidden && pathFull.textContent === path) pathResult.textContent = '已复制路径';
+    } catch (error) {
+      if (pathDetail.hidden || pathFull.textContent !== path) return;
+      var range = document.createRange();
+      range.selectNodeContents(pathFull);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      pathResult.textContent = '复制失败，已选中路径，请按 Ctrl+C。';
+    }
+  };
+  function updateLivePath(directory, reportName) {
+    var path = reportName || directory || '';
+    if (directory && reportName && !/^(?:[A-Za-z]:|[\\/])/.test(reportName)) {
+      var separator = directory.includes('\\') ? '\\' : '/';
+      path = directory.replace(/[\\/]+$/, '') + separator + reportName.replace(/[\\/]/g, separator);
+    }
+    if (pathFull.textContent === path) return;
+    var fileStart = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/')) + 1;
+    wzEl('st-path-prefix').textContent = path.slice(0, fileStart);
+    wzEl('st-path-tail').textContent = path.slice(fileStart) || '—';
+    pathFull.textContent = path;
+    pathToggle.disabled = !path;
+    showPath(false);
+  }
   function mergeLiveSeries(previous, status) {
     var arrivals = status.platform_series_arrivals;
     if (!Array.isArray(arrivals)) return true;
@@ -1277,8 +1352,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         renderAnnotationState();
         loadAnnotations();
       }
-      // 数据目录常驻显示（打包后改动 P0：用户随时知道数据存哪）
-      document.getElementById('st-outdir').textContent = '数据: ' + (s.outdir || '-');
+      updateLivePath(s.outdir, nextReportName);
       var pill = document.getElementById('st-state');
       if (s.running) {
         pill.className = 'st-pill running';

@@ -159,6 +159,18 @@ class LiveProjectionTests(unittest.TestCase):
         self.assertEqual(state['platform_batches'],1)
         self.assertEqual(state['platform_last_batch_at'],10)
 
+    def test_missing_reasons_belong_to_one_window_and_are_bounded(self):
+        from copy import deepcopy
+        points = [sample(0, 0), sample(1000, None), sample(2000, None), sample(3000, 4)]
+        points[0]['metrics']['custom']['reason'] = 'old reason'
+        points[1]['metrics']['custom'].update(reason_code='reset', reason='more detail')
+        points[2]['metrics']['custom']['reason'] = 'x' * 200
+        original = deepcopy(points)
+        series = LiveBatchProjection(4).accept(points, 0)['platform_series']
+        self.assertEqual([p.get('missingReasons') for p in series],
+                         [None, {'custom':'reset'}, {'custom':'x'*128}, None])
+        self.assertEqual(points, original)
+
     def test_missing_and_non_numeric_are_not_zero(self):
         state=LiveBatchProjection().accept([sample(1,None),sample(2,False),sample(3,[1])],10)
         self.assertEqual([p['values']['custom'] for p in state['platform_series']],[None,None,None])

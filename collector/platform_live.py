@@ -182,9 +182,18 @@ class LiveBatchProjection:
             values = {key: metric.get('value') if type(metric.get('value')) in (int,float)
                       and math.isfinite(metric['value']) else None
                       for key, metric in sample['metrics'].items()}
+            reasons = {}
             for key,value in values.items():
                 self.numeric_counts[key]=self.numeric_counts.get(key,0)+(value is not None)
+                # The latest descriptor cannot explain an earlier missing window.
+                if value is None and sample['metrics'][key].get('value') is None:
+                    metric = sample['metrics'][key]
+                    reason = metric.get('reason_code') or metric.get('reason')
+                    if isinstance(reason, str) and reason:
+                        reasons[key] = reason[:128]
             point={'time':display_stamp['value'], 'values':values}
+            if reasons:
+                point['missingReasons'] = reasons
             instance = chart_instance(sample)
             if instance is not None:
                 point['instance'] = instance
@@ -276,6 +285,12 @@ def harmony_cpu_device(device, samples):
 def device_cpu_observation(device, samples, *, chart_templates=None):
     """Enrich same-session device metadata from an existing Sysmon CPU metric."""
     result = deepcopy(device) if isinstance(device, dict) else {}
+    apply_cpu_observation(result, samples, chart_templates=chart_templates)
+    return result
+
+
+def apply_cpu_observation(result, samples, *, chart_templates=None):
+    """Update an owned header at the first verified CPU count, including late batches."""
     for sample in samples:
         metric = sample.get('metrics', {}).get('cpu.process_percent_of_device_capacity', {})
         if chart_templates is not None and metric:
@@ -288,5 +303,5 @@ def device_cpu_observation(device, samples, *, chart_templates=None):
             result.setdefault('fields', {})['cpu_count'] = deepcopy(metric.get('cpu_count_observation') or {
                 'value': count, 'source': metric['cpu_count_source'],
                 'availability': 'supported', 'sample_id': sample.get('sample_id')})
-            break
-    return result
+            return True
+    return False

@@ -35,6 +35,8 @@ async function check(base, [android, ios, harmony]) {
       await route.fulfill({json:{ok:true,favorite:data.favorite}});
     });
     await page.goto(base + '/report.html#name=' + encodeURIComponent(android));
+    await page.locator('#history-drawer-toggle').click();
+    await page.locator('#history-drawer-pin').click();
     await tag.filter({hasText:'Android'}).waitFor();
     await page.waitForFunction(() => document.querySelectorAll('#runs > .run-item').length === 83);
     assert.equal(await tag.evaluate(el => el.classList.contains('is-filter-match')), false);

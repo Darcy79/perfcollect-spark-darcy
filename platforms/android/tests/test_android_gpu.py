@@ -1,12 +1,14 @@
 import json
 from pathlib import Path
+import queue
 import tempfile
 import threading
+import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from platforms.android.android_aggregation import SampleAggregator
-from platforms.android.android_gpu import GpuCollector
+from platforms.android.android_gpu import GpuCollector, GpuShell
 from platforms.android.android_health import AndroidRuntimeHealthTracker
 from platforms.android.android_preparation import AndroidConnection, AndroidPreparation
 from platforms.android.android_runtime import AndroidRuntime
@@ -32,42 +34,60 @@ def context_for(target, session):
                                 cutoff_ns=lambda: session.stop_ns)
 
 
+class ShellProcess:
+    def __init__(self):
+        self.requests = queue.Queue()
+        self.replies = queue.Queue()
+        self.stdin = Mock()
+        self.stdin.write.side_effect = self.requests.put
+        self.stdin.close.side_effect = self.disconnect
+        self.stdout = Mock()
+        self.stdout.readline.side_effect = lambda limit: self.replies.get()
+        self.wait = Mock()
+
+    def disconnect(self):
+        self.replies.put(b"")
+
+    def reply(self, *lines):
+        for line in lines:
+            self.replies.put(line)
+
+
 class AndroidGpuTests(unittest.TestCase):
-    def test_per_field_selection_zero_and_one_read_per_selected_node(self):
+    def test_load_source_selection_preserves_zero(self):
         channel = Mock()
         channel.query.side_effect = [
-            {"kgsl_hz": "420000000"},
-            {"kgsl_busy": "0 100", "kgsl_hz": "420000000"},
-            {"kgsl_busy": "0 0", "kgsl_hz": "420000000"},
-            {"kgsl_busy": "30 100", "kgsl_hz": "0"},
+            {},
+            {"kgsl_busy": "0 100"},
+            {"kgsl_busy": "0 0"},
+            {"kgsl_busy": "30 100"},
         ]
         factory = Mock(return_value=channel)
         gpu = GpuCollector(None, transport_factory=factory)
         results = [gpu.sample(t) for t in range(4)]
         self.assertEqual([row["load_pct"] for row in results], [None, 0, None, 30])
-        self.assertEqual([row["freq_mhz"] for row in results], [420, 420, 420, 0])
         self.assertEqual([c.args for c in channel.query.call_args_list],
-                         [("kgsl_pct", "kgsl_hz")] + [("kgsl_busy", "kgsl_hz")] * 3)
+                         [("kgsl_pct",)] + [("kgsl_busy",)] * 3)
         factory.assert_called_once()
 
-    def test_missing_and_pixel_fallback_validate_units(self):
+    def test_invalid_load_and_pixel_fallback(self):
         channel = Mock()
         channel.query.side_effect = [
-            {"kgsl_pct": "101 %", "kgsl_hz": "420000"},
-            {"kgsl_busy": "200 100", "kgsl_devfreq_hz": "bad"},
-            {"pixel_pct": "37", "pixel_khz": "456789"},
+            {"kgsl_pct": "101 %"},
+            {"kgsl_busy": "200 100"},
+            {"pixel_pct": "37"},
         ]
         gpu = GpuCollector(None, transport_factory=Mock(return_value=channel))
         self.assertEqual(gpu.sample(0)["error"], "gpu_unavailable")
         self.assertEqual(gpu.sample(1)["error"], "gpu_unavailable")
-        self.assertEqual(gpu.sample(2), {"load_pct": 37, "freq_mhz": 456.789, "scope": "device",
-                                         "load_source": "pixel_pct", "freq_source": "pixel_khz"})
+        self.assertEqual(gpu.sample(2), {"load_pct": 37, "scope": "device",
+                                         "load_source": "pixel_pct"})
 
     def test_formal_projection_write_reopen_reuse_timeout_and_recovery(self):
         now = 0
         first, recovered = Mock(), Mock()
-        first.query.side_effect = [{"kgsl_pct": "0 %", "kgsl_hz": "600000000"}, TimeoutError("slow GPU")]
-        recovered.query.return_value = {"kgsl_pct": "42 %", "kgsl_hz": "650000000"}
+        first.query.side_effect = [{"kgsl_pct": "0 %"}, TimeoutError("slow GPU")]
+        recovered.query.return_value = {"kgsl_pct": "42 %"}
         factory = Mock(side_effect=[first, recovered])
         adb = Mock()
         network = 0
@@ -107,7 +127,7 @@ class AndroidGpuTests(unittest.TestCase):
             rows = [json.loads(line) for line in report.read_text(encoding="utf8").splitlines()]
             evidence = [json.loads(line) for line in details.read_text(encoding="utf8").splitlines()]
         self.assertEqual([row["gpu"]["load_pct"] for row in rows], [0, 0, None, None, 42])
-        self.assertEqual([row["gpu"]["freq_mhz"] for row in rows], [600, 600, None, None, 650])
+        self.assertEqual(rows[-1]["gpu"], {"load_pct": 42, "scope": "device", "load_source": "kgsl_pct"})
         self.assertEqual([row["metric_meta"]["gpu"]["is_reused"] for row in rows], [False, True, False, False, False])
         self.assertEqual([row["gpu"].get("error") for row in rows], [None, None, "gpu_timeout", "gpu_reconnecting", None])
         self.assertTrue(all(row["net"]["rx_kbps"] is not None for row in rows[1:]))
@@ -120,38 +140,116 @@ class AndroidGpuTests(unittest.TestCase):
         first.close.assert_called_once()
         recovered.close.assert_called_once()
 
-    def test_runtime_keeps_network_active_while_gpu_read_blocks_and_closes_on_stop(self):
-        reading, release, network_sampled = threading.Event(), threading.Event(), threading.Event()
-        channel = Mock()
-        adb = Mock()
+    def test_shell_accepts_late_terminal_for_same_request_and_reuses_connection(self):
+        process = ShellProcess()
+        with patch("platforms.android.android_gpu.subprocess.Popen", return_value=process) as spawn:
+            shell = GpuShell(Mock(_base=["adb", "-s", "fixture"]), timeout=.05, grace=.65)
+            completions = queue.Queue()
 
-        def gpu_query(*args):
-            reading.set()
-            release.wait(timeout=3)
-            return {"kgsl_pct": "10 %"}
+            def sample():
+                try:
+                    completions.put(shell.query("kgsl_pct"))
+                except Exception as error:
+                    completions.put(error)
+
+            worker = threading.Thread(target=sample)
+            worker.start()
+            try:
+                self.assertEqual(process.requests.get(timeout=1), b"1 kgsl_pct\n")
+                process.reply(b"kgsl_pct=15 %\n")
+                with self.assertRaises(queue.Empty):
+                    completions.get(timeout=.11)
+                self.assertTrue(process.requests.empty())
+                process.reply(b"end:1\n")
+                self.assertEqual(completions.get(timeout=1), {"kgsl_pct": "15 %"})
+                process.reply(b"kgsl_pct=18 %\n", b"end:2\n")
+                self.assertEqual(shell.query("kgsl_pct"), {"kgsl_pct": "18 %"})
+                self.assertEqual(process.requests.get_nowait(), b"2 kgsl_pct\n")
+                spawn.assert_called_once()
+            finally:
+                worker.join(timeout=1)
+                shell.close()
+
+    def test_shell_hard_disconnect_and_wrong_terminal_close_without_waiting(self):
+        for fault in ("disconnect", "wrong terminal"):
+            with self.subTest(fault=fault):
+                process = ShellProcess()
+
+                def respond(request):
+                    if fault == "disconnect":
+                        process.disconnect()
+                    else:
+                        process.reply(b"kgsl_pct=20 %\n", b"end:9\n")
+
+                process.stdin.write.side_effect = respond
+                with patch("platforms.android.android_gpu.subprocess.Popen", return_value=process):
+                    gpu = GpuCollector(Mock(_base=["adb"]))
+                    started = time.monotonic()
+                    self.assertEqual(gpu.sample(0)["error"], "gpu_read_fail")
+                    self.assertLess(time.monotonic() - started, .9)
+                    self.assertEqual(gpu.sample(0)["error"], "gpu_reconnecting")
+                process.stdin.close.assert_called_once()
+
+    def test_multiple_full_timeouts_back_off_and_late_reply_cannot_leak_into_recovery(self):
+        processes = [ShellProcess() for _ in range(3)]
+        now = 0
+        with patch("platforms.android.android_gpu.subprocess.Popen", side_effect=processes) as spawn:
+            gpu = GpuCollector(Mock(_base=["adb"]), clock=lambda: now,
+                               transport_factory=lambda adb: GpuShell(adb, timeout=.04, grace=.05))
+            try:
+                for index in range(2):
+                    self.assertEqual(gpu.sample(now)["error"], "gpu_timeout")
+                    old = processes[index]
+                    self.assertEqual(old.requests.get_nowait(), b"1 kgsl_pct\n")
+                    self.assertTrue(old.requests.empty())
+                    old.stdin.close.assert_called_once()
+                    old.reply(b"kgsl_pct=99 %\n", b"end:1\n")
+                    now += 2
+                    self.assertEqual(gpu.sample(now)["error"], "gpu_reconnecting")
+                    self.assertEqual(spawn.call_count, index + 1)
+                    now += 1
+                processes[-1].reply(b"kgsl_pct=27 %\n", b"end:1\n")
+                self.assertEqual(gpu.sample(now)["load_pct"], 27)
+                self.assertEqual(spawn.call_count, 3)
+            finally:
+                gpu.close()
+
+    def test_runtime_keeps_network_active_while_gpu_read_blocks_and_closes_on_stop(self):
+        network_sampled = threading.Event()
+        network_reads = 0
+        process = ShellProcess()
+        adb = Mock(_base=["adb", "-s", "fixture"])
 
         def network_query(args):
-            if reading.wait(timeout=2):
+            nonlocal network_reads
+            network_reads += 1
+            if network_reads >= 2:
                 network_sampled.set()
-            return "wlan0: 1024 0 0 0 0 0 0 0 0\n"
+            return f"wlan0: {1024 * network_reads} 0 0 0 0 0 0 0 0\n"
 
         adb.shell.side_effect = network_query
-        channel.query.side_effect = gpu_query
-        target = prepare(adb, GpuCollector(adb, transport_factory=Mock(return_value=channel)))
+        # By the second network observation GPU is already in the grace period.
+        collector = GpuCollector(adb, transport_factory=lambda adb: GpuShell(adb, timeout=.1, grace=1.3))
+        target = prepare(adb, collector)
         session = AndroidCaptureSession()
         context = context_for(target, session)
-        runtime = AndroidRuntime(adb, "fixture", session, context, MetricMailbox(),
-                                 {"gpu": 1, "net": 1}, Mock(), Mock())
-        runtime.start_workers()
-        try:
-            self.assertTrue(reading.wait(timeout=2))
-            self.assertTrue(network_sampled.wait(timeout=2))
-        finally:
-            session.request_stop()
-            release.set()
-            unfinished = runtime.stop_workers()
-        self.assertEqual(unfinished, [])
-        channel.close.assert_called_once()
+        mailbox = MetricMailbox()
+        runtime = AndroidRuntime(adb, "fixture", session, context, mailbox,
+                                 {"gpu": 1, "net": .5}, Mock(), Mock())
+        with patch("platforms.android.android_gpu.subprocess.Popen", return_value=process):
+            runtime.start_workers()
+            try:
+                self.assertEqual(process.requests.get(timeout=1), b"1 kgsl_pct\n")
+                self.assertTrue(network_sampled.wait(timeout=1))
+            finally:
+                started = time.monotonic()
+                unfinished = runtime.stop_workers(timeout=.55)
+            self.assertEqual(unfinished, [])
+            self.assertLess(time.monotonic() - started, .55)
+        process.stdin.close.assert_called_once()
+        latest, pending, dropped, state = context.snapshot_mailbox(mailbox, ("gpu", "net"))
+        self.assertIn("net", latest)
+        self.assertNotIn("gpu", latest)
 
     def test_runtime_skips_unregistered_or_incompatible_optional_gpu(self):
         for variant in ("unregistered", "no_sample", "no_close"):

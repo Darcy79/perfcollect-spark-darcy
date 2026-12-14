@@ -155,7 +155,7 @@
   function loadRuns() {
     if (deletingReport) return Promise.resolve();
     var request = ++runsRequest;
-    return fetch('/api/runs').then(function (r) { return r.json(); }).then(function (runs) {
+    return window.PerfReportActions.readRuns().then(function (runs) {
       if (request !== runsRequest || deletingReport) return;
       var next = runs || [];
       if (favoritesOnly() && next.length && typeof next[0].favorite !== 'boolean') {
@@ -165,7 +165,7 @@
       // 变化检测（v36）：按 name+points+size+mtime+remark 组签名，无变化直接跳过
       // 重建——保留滚动位置与选中态，历史列表真正"无感刷新"
       var sig = next.map(function (x) {
-        return x.name + '|' + x.points + '|' + x.size_kb + '|' + x.mtime + '|' + (x.remark || '') + '|' + x.platform + '|' + !!x.is_recording;
+        return x.name + '|' + x.points + '|' + x.size_kb + '|' + x.mtime + '|' + (x.remark || '') + '|' + x.platform + '|' + x.format + '|' + !!x.is_recording;
       }).join('\n');
       if (sig === lastRunsSig) {
         var favoritesChanged = false;
@@ -199,7 +199,7 @@
       if (!isFirst && (favoritesOnly() || matches.length !== next.length ||
           (selected && !next.some(function (run) { return run.name === selected; })))) applyRunFilters(matches, false);
       else renderRuns(isFirst, matches);
-      if(isFirst && !selected && !location.hash.match(/^#name=/)){
+      if(isFirst && !selected && !window.PerfReportActions.linkedName()){
         var recent=matches.find(function(run){return !run.is_recording;});
         if(recent)selectRun(recent.name);
       }
@@ -241,10 +241,16 @@
     if (!matches.length && selected) clearDisplayedReport(false);
   }
 
+  var androidHistory = null;
+  function closeAndroidHistory() {
+    if (androidHistory) androidHistory.dispose();
+    androidHistory = null;
+  }
+
   function clearDisplayedReport(showHint) {
     if (unlock) unlock();
     if (deferredPlots) deferredPlots.disconnect();
-    window.PerfCharts.forgetAxisScales(charts);
+    closeAndroidHistory();
     selected = null;
     ++loadingSeq;
     var platform = document.getElementById('platform-report');
@@ -266,10 +272,20 @@
     search.focus({preventScroll:true});
   }
 
+  function enableReportAction(element, label) {
+    element.setAttribute('role','button');
+    element.setAttribute('aria-label',label);
+    element.tabIndex=0;
+    element.onkeydown=function(event){
+      if(event.key!=='Enter' && event.key!==' ')return;
+      event.preventDefault();
+      event.stopPropagation();
+      if(!event.repeat)element.click();
+    };
+  }
+
   function createRunRow(run) {
-    // v48（UI优化 1.5）：备注去重——有备注时标题只显示备注（文件名已在 ✎ 悬停可见），
-    // 去掉原来"备注 (文件名)" + 单独"📝 备注"的两处重复，列表项从 3 行减到 2 行。
-    // 全部 createElement + textContent 构建（备注来自用户输入，免疫注入）。
+    // 备注占整行，悬停标题可查看文件名。
     var el = document.createElement('div');
     el.className = 'run-item';
     var nameRow = document.createElement('div');
@@ -277,42 +293,67 @@
     var title = document.createElement('span');
     title.textContent = run.remark || run.name;
     title.title = run.name;   // 悬停看文件名
+    enableReportAction(title, '查看报告 ' + title.textContent);
     nameRow.appendChild(title);
-    // v48（UI优化 4.1）：打开自包含报告（新窗口 /api/raw，可分享/存档）
-    var htmlName = run.name.replace(/\.jsonl$/, '.html');
+    var controls = document.createElement('div');
+    controls.className = 'run-controls';
+    var actions = document.createElement('div');
+    actions.className = 'run-actions';
+    controls.appendChild(actions);
+    // 只在点击时请求独立报告，列表轮询不探测每份 HTML。
     var openBtn = document.createElement('span');
     openBtn.className = 'open-report-btn';
     openBtn.title = '新窗口打开自包含报告（可分享）';
     openBtn.textContent = '📄';
+    enableReportAction(openBtn, openBtn.title + ' ' + title.textContent);
     openBtn.onclick = function (e) {
       e.stopPropagation();
-      window.open('/api/raw?name=' + encodeURIComponent(htmlName), '_blank');
+      if (run.is_recording) {
+        toast('采集结束后可打开独立报告');
+        return;
+      }
+      var htmlName = run.name.replace(/\.jsonl$/, '.html');
+      var batch = run.format === 'perfcollect-platform-v1';
+      window.open('/api/raw?name=' + encodeURIComponent(htmlName) + (batch ? '&batch=1' : ''), '_blank');
     };
-    if (run.format !== 'perfcollect-platform-v1') nameRow.appendChild(openBtn);
+    actions.appendChild(openBtn);
     var renameBtn = document.createElement('span');
     renameBtn.className = 'rename-btn';
     renameBtn.title = '重命名/添加备注';
     renameBtn.textContent = '✎';
+    enableReportAction(renameBtn, renameBtn.title + ' ' + title.textContent);
     renameBtn.onclick = function (e) {
       e.stopPropagation();
       startInlineRename(run.name, run.remark, title, renameBtn);   // v52：内联编辑
     };
-    nameRow.appendChild(renameBtn);
-    nameRow.appendChild(favoriteButton(run));
+    actions.appendChild(renameBtn);
+    actions.appendChild(favoriteButton(run));
     // v49（需求 C）：对比选择入口——☑ 图标，stopPropagation 避免触发 selectRun
     var cmpBtn = document.createElement('span');
     cmpBtn.className = 'compare-btn';
     cmpBtn.title = '选择加入对比（最多 2 条）';
+    enableReportAction(cmpBtn, '对比报告 ' + title.textContent);
     cmpBtn.onclick = function (e) {
       e.stopPropagation();
       toggleCompare(run.name);
     };
-    nameRow.appendChild(cmpBtn);
+    actions.appendChild(cmpBtn);
     el.appendChild(nameRow);
     var metaRow = document.createElement('div');
     metaRow.className = 'run-meta';
-    metaRow.textContent = (platformLabels[run.platform] || '旧报告 · 平台信息未记录') + ' · ' + run.mtime + ' · ' + run.points + ' 点 · ' + run.size_kb + ' KB';
+    metaRow.textContent = (platformLabels[run.platform] || '旧报告 · 平台信息未记录') + ' · ' + run.mtime;
     el.appendChild(metaRow);
+    var footer = document.createElement('div');
+    footer.className = 'run-footer';
+    var facts = document.createElement('div');
+    facts.className = 'run-facts';
+    var points = document.createElement('span');
+    points.textContent = run.points + ' 点';
+    var size = document.createElement('span');
+    size.textContent = run.size_kb + ' KB';
+    facts.append(points, size);
+    footer.append(facts, controls);
+    el.appendChild(footer);
     el.dataset.name = run.name;
     if (!run.is_recording) {
       var trash = document.createElement('button');
@@ -325,7 +366,10 @@
         event.stopPropagation();
         deleteRun(run, el);
       };
-      el.appendChild(trash);
+      var deleteSlot = document.createElement('div');
+      deleteSlot.className = 'run-delete-slot';
+      deleteSlot.appendChild(trash);
+      controls.appendChild(deleteSlot);
     }
     el.onclick = function () { if (!pinned) openDrawer(false); selectRun(run.name); };
     return el;
@@ -450,8 +494,11 @@
         row = replacement;
       }
       row.classList.toggle('active', selected === run.name);
+      var reportLink = row.querySelector('.run-name > span:first-child[role=button]');
+      if (reportLink) reportLink.setAttribute('aria-current', String(selected === run.name));
       var compare = row.querySelector('.compare-btn'), comparing = compareSel.includes(run.name);
       compare.classList.toggle('on', comparing);
+      compare.setAttribute('aria-pressed',String(comparing));
       var symbol = comparing ? '☑' : '☐';
       if (compare.textContent !== symbol) compare.textContent = symbol;
       var pending = favoriteWrites.get(run.name);
@@ -472,8 +519,8 @@
     if (focusedRow && !focused.isConnected) {
       var fallback = favoritesOnly() ? favoriteFilter : document.getElementById('filter-keyword');
       var replacementRow = rows.find(row => row.dataset.name === focusedRow.dataset.name);
-      var action = focused.closest('.report-favorite') ? '.report-favorite' :
-        focused.closest('.run-trash') ? '.run-trash' : '';
+      var action = ['.report-favorite','.run-trash','.open-report-btn','.rename-btn','.compare-btn',
+        '.run-name > span:first-child[role=button]'].find(selector => focused.closest(selector));
       var replacementControl = action && replacementRow && replacementRow.querySelector(action);
       (replacementControl || fallback).focus({preventScroll:true});
     } else if (focusedRow && document.activeElement !== focused) focused.focus({preventScroll:true});
@@ -587,16 +634,19 @@
     if (!titleSpan || titleSpan.parentNode === null) return;
     var input = document.createElement('input');
     input.className = 'run-rename-input';
+    input.setAttribute('aria-label','报告名称');
     input.type = 'text';
     input.value = reportDisplayName(name, current);   // value 用 DOM property 赋值（安全）
     input.spellcheck = false;
     var committing = false;   // 提交中置位，避免提交触发 blur 时误取消
 
     // 编辑中隐藏 ✎（防再触发）；☑/📄 保留可点但各自 stopPropagation 不受影响
-    renameBtn.style.display = 'none';
+    renameBtn.style.visibility = 'hidden';
 
+    function onBlur() { if (!committing) cancel(); }
     function cancel() {
-      renameBtn.style.display = '';
+      input.removeEventListener('blur', onBlur);
+      renameBtn.style.visibility = '';
       if (input.parentNode) input.parentNode.replaceChild(titleSpan, input);
     }
     function submit() {
@@ -634,9 +684,9 @@
     input.addEventListener('keydown', function (e) {
       e.stopPropagation();
       if (e.key === 'Enter') { e.preventDefault(); submit(); }
-      else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(); renameBtn.focus(); }
     });
-    input.addEventListener('blur', function () { if (!committing) cancel(); });
+    input.addEventListener('blur', onBlur);
     input.addEventListener('click', function (e) { e.stopPropagation(); });   // 不触发 selectRun
 
     titleSpan.parentNode.replaceChild(input, titleSpan);
@@ -656,7 +706,7 @@
   function selectRun(name, filterMatches, animateFilter) {
     if (unlock) unlock();
     if (deferredPlots) deferredPlots.disconnect();
-    if (selected !== name) window.PerfCharts.forgetAxisScales(charts);
+    closeAndroidHistory();
     selected = name;
     // v36 修复：loadRuns 有签名检测（无变化直接 return），点击记录后列表高亮不会
     // 更新 → 这里直接重绘列表（数据未变，仅 selected 高亮变化），避免"点了没反应"
@@ -684,7 +734,7 @@
       labelEl.classList.add('label-pending');
     }
     setPlaceholder(PH_LOADING, true);
-    fetchChartRows(name)
+    window.PerfReportActions.readRows(name)
       .then(function (rows) {
         if (seq !== loadingSeq) return;   // 已有更新的加载，丢弃慢响应
         // 业务层错误：服务端返回 {"error": ...}（bad name/路径/文件缺失等），单独提示
@@ -738,22 +788,11 @@
         renderReportHeader(document.getElementById('report-meta'), name, {
           meta:rows[0], target:tdesc, duration:stats.durS, count:stats.count, device:device, cores:cores
         });
-        if (!charts.fps) {
-          charts.fps = window.PerfCharts.makeChart('chart-fps', 'report');
-          charts.frametime = window.PerfCharts.makeChart('chart-frametime', 'report');
-          charts.cpu = window.PerfCharts.makeChart('chart-cpu', 'report');
-          charts.mem = window.PerfCharts.makeChart('chart-mem', 'report');
-          charts.net = window.PerfCharts.makeChart('chart-net', 'report');
-          charts.gpu = window.PerfCharts.makeChart('chart-gpu', 'report');
-          charts.temp = window.PerfCharts.makeChart('chart-temp', 'report');
-          window.PerfCharts.enableLink('report');   // 垂直线贯穿各模块
-          window.PerfCharts.enableClickPin('report'); // 点击锁定贯穿线
-        }
-        window.PerfCharts.renderAll(charts, dataRows, { zoom: true });
         window.PerfCharts.updateStats(charts, dataRows, {history: true, networkTotals:rows[0].android_network_totals});
         window.PerfCharts.renderSummary('report-summary', stats);   // v49：复用上面算好的 stats
         // v61（2026-09-11 事故复盘）：数据完整度——本次缺了多少点、为什么缺、缺在哪一段；
         // 并在 FPS 图上用灰带标出缺数区间（空档位置的直观提示）
+        androidHistory = window.PerfCharts.mountHistoryCharts(charts, dataRows, reportMain);
         var comp = window.PerfCharts.computeCompleteness(dataRows);
         window.PerfCharts.markCompleteness(charts, dataRows, comp, 'fps');
         // 实时看板保存的 Label：先清旧报告时间条，再异步加载当前报告。
@@ -788,7 +827,7 @@
           .then(function (events) {
             if (seq !== loadingSeq) return;   // 已有更新的加载，丢弃慢响应（与主 fetch 同款守卫）
             if (Array.isArray(events) && events.length) {
-              window.PerfCharts.renderEvents(charts, dataRows, events);
+              androidHistory?.setEvents(events);
             }
           }).catch(function () {});
         fetch('/api/annotations?name=' + encodeURIComponent(name)).then(function (r) { return r.json(); })
@@ -926,11 +965,6 @@
   // ============ v49（需求 C）：双报告对比（轻量版：两列 KPI + 差值着色） ============
   // 轻量版只做并排 KPI 对比 + Δ 方向着色，不做曲线同图叠加（完整版后续再说）。
   // 排序约定：按采集时间戳排序，较旧 = "上次"（左列），较新 = "本次"（右列）。
-  function fetchChartRows(name) {
-    return fetch('/api/report?view=charts&name=' + encodeURIComponent(name) + '&compact=1')
-      .then(function(response){return response.json();});
-  }
-
   function renderPlatformReport(rows, name) {
     var box = document.getElementById('platform-report');
     var oldCards=box.querySelector('.platform-metric-grid');if(oldCards)window.PerfPlatformCards.dispose(oldCards);
@@ -945,14 +979,13 @@
     var device = window.PerfNetworkStatus.reportDevice(rows[0].device_info,model.networkObservations);
     renderReportHeader(header, name, {
       meta:rows[0],
-      target:reportTarget, duration:duration, count:samples.length, device:device
+      target:reportTarget, duration:duration, count:model.sampleCount, device:device
     });
     if (samples.length && (!end || end.status === 'failed' || end.capability_status === 'degraded')) {
       var notice = document.createElement('p'); notice.className = 'platform-chart-note';
       if (!end) notice.textContent = '这份记录尚无采集终态，当前展示已保存的样本。';
       else if (end.status === 'failed') {
-        var confirmed = Number.isSafeInteger(end.sample_count) && end.sample_count >= 0 ? end.sample_count :
-          rows.reduce(function(n, row){return n + (row.event === 'sample_batch' ? row.payload.samples.length : 0);}, 0);
+        var confirmed = Number.isSafeInteger(end.sample_count) && end.sample_count >= 0 ? end.sample_count : model.sampleCount;
         notice.textContent = '采集异常结束 · 已确认 ' + confirmed + ' 个采集点 · ' + ((end.failure || {}).reason || end.reason || '详见原始诊断');
       }
       else notice.textContent = '部分采集来源不可用，图表展示已取得的数据。';
@@ -1040,7 +1073,7 @@
     panel.style.display = 'block';
 
     var loads = sel.map(function (name) {
-      return fetchChartRows(name);
+      return window.PerfReportActions.readRows(name);
     });
     Promise.all(loads).then(function (results) {
       if (seq !== compareSeq) return;   // 已有更新的对比请求，丢弃慢响应
@@ -1056,7 +1089,7 @@
         var model = window.PerfReportModel.fromRows(rows), points = model.points;
         var scale = {ns:1e-9,us:1e-6,ms:.001,s:1}[model.unit];
         return {platform:rows[0].platform, frame_tails:window.PerfCharts.frameTails(points),
-          count:model.samples.length, durS:points.length && scale ? (points[points.length-1].time-points[0].time)*scale : 0,
+          count:model.sampleCount, durS:points.length && scale ? (points[points.length-1].time-points[0].time)*scale : 0,
           summaries:window.PerfPlatformCards.reportSummaryItems(model.descriptors,points,model.changed,model.aggregates)};
       });
       var s0=stats[0], s1=stats[1];
@@ -1135,7 +1168,10 @@
           rowsHtml +
         '</div>';
       var closeBtn = document.getElementById('cmp-close');
-      if (closeBtn) closeBtn.onclick = clearCompare;
+      if (closeBtn) {
+        enableReportAction(closeBtn, closeBtn.title);
+        closeBtn.onclick = clearCompare;
+      }
     }).catch(function (e) {
       if (seq !== compareSeq) return;
       panel.textContent = '对比数据读取失败';
@@ -1472,11 +1508,29 @@
       row.firstChild.textContent=group.name;
       var box=row.lastChild, parts=group.items || [{text:group.text}];
       parts.forEach(function(item,index){
-        var value=box.children[index];
-        if(!value){value=document.createElement('span');box.append(value);}
+        var line=box.children[index];
+        if(!line){
+          line=document.createElement('span');
+          box.append(line);
+        }
+        if(item.value == null){
+          if(line.children.length || line.textContent!==item.text)line.textContent=item.text;
+          line.style.color=item.color || '';
+          return;
+        }
+        if(!line.children.length){
+          line.textContent='';
+          line.style.color='';
+          ['pin-reading-name','pin-reading-value','pin-reading-note'].forEach(function(className){
+            var part=document.createElement('span');part.className=className;line.append(part);
+          });
+        }
+        var name=line.children[0], value=line.children[1], note=line.children[2];
+        var label=item.label ? item.label+' ' : '';
+        if(name.textContent!==label)name.textContent=label;
+        if(value.textContent!==(item.value || ''))value.textContent=item.value || '';
         value.style.color=item.color || '';
-        if(value.textContent===item.text)return;
-        value.textContent=item.text;
+        if(note.textContent!==(item.note || ''))note.textContent=item.note || '';
       });
       while(box.children.length>parts.length)box.lastChild.remove();
     });
@@ -1536,7 +1590,7 @@
     clearPlotTransform(el);
     var chart = echarts.getInstanceByDom(el);
     if (chart && el.clientWidth && chart.getWidth() !== el.clientWidth) {
-      chart.resize({animation:{duration:0}});
+      window.PerfCharts.resizeChart(chart,{animation:{duration:0}});
     }
   }
   var deferredPlots = new IntersectionObserver(function(entries) {
@@ -1597,10 +1651,7 @@
 
   // v48（UI优化 4.2）：页面加载时读 URL hash（#name=xxx）自动打开对应报告，支持分享链接
   (function () {
-    var m = location.hash.match(/^#name=(.+)$/);
-    if (m) {
-      var name = decodeURIComponent(m[1]);
-      if (name) setTimeout(function () { selectRun(name); }, 0);
-    }
+    var name = window.PerfReportActions.linkedName();
+    if (name) selectRun(name);
   })();
 })();

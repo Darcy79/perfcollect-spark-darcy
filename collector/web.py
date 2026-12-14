@@ -36,39 +36,25 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import OrderedDict
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
+from dashboard_assets import dashboard_script
 from workspace_targets import DirectApplicationTargets
-from capture_storage import DETAILS_DIRECTORY, DETAIL_SUFFIXES, existing_sample_detail, report_detail_path, report_partition
+from capture_storage import existing_sample_detail, report_detail_path, report_partition
+from history_catalog import HistoryCatalog, _is_report_sidecar, clean_run_label, report_run_id
+from history_report_cache import ReportCache
 from timeline_annotations import AnnotationStore
 from prepared_downloads import DownloadBusy, PreparedDownloads
-from report_zip import REPORT_ARTIFACT_SUFFIXES, build_report_zip
+from report_zip import build_report_zip
 from run_lock import is_run_active
 from report_view import enhance_served_report
 from frame_tails import FrameTails
-from network_traffic import AndroidNetworkTotals, android_network_chart_rows
+from network_traffic import AndroidNetworkTotals
 from sample_diagnostics import load_diagnostics
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
 RING_SIZE = 600  # 默认2Hz报告保留约5分钟；只影响实时缓存
-_REPORT_STAMP = re.compile(r"(?:^|_)(\d{8}_\d{6})\.jsonl$")
-_DIR_STAMP = re.compile(r"(?:^|_)(\d{8}_\d{6})$")
-_WINDOWS_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
-_FAVORITE_SUFFIX = ".favorite"
-
-
-
-def _is_report_sidecar(name):
-    normalized = str(name).replace('\\','/')
-    return (normalized.endswith(('.events.jsonl','.samples.jsonl','.native.jsonl'))
-            or normalized.endswith('/owned-raw/segments.jsonl')
-            or '/ios-fps-native/' in '/' + normalized
-            or '/' + DETAILS_DIRECTORY + '/' in '/' + normalized
-            or '/ios-continuous/' in '/' + normalized
-            or '/_preparation/' in '/' + normalized)
 
 
 def open_report_folder(folder):
@@ -79,47 +65,6 @@ def open_report_folder(folder):
     else:
         command = "open" if sys.platform == "darwin" else "xdg-open"
         subprocess.run([command, folder], check=True, timeout=10)
-
-
-def report_run_id(relative_name):
-    """优先从 JSONL 文件名、再从所属目录解析可验证的采集时间戳。"""
-    filename = os.path.basename(relative_name)
-    match = _REPORT_STAMP.search(filename)
-    if not match:
-        for part in reversed(relative_name.replace("\\", "/").split("/")[:-1]):
-            match = _DIR_STAMP.search(part)
-            if match:
-                break
-    if not match:
-        return None
-    stamp = match.group(1)
-    try:
-        datetime.strptime(stamp, "%Y%m%d_%H%M%S")
-    except ValueError:
-        return None
-    return stamp
-
-
-def clean_run_label(raw):
-    """空字符串表示取消改名；纯空白及 Windows 非法目录名明确拒绝。"""
-    if raw == "":
-        return ""
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("名称不能只有空白")
-    # 沿用旧 API 的混合非法字符清洗口径：如“ 场景/A\nB ”变“场景AB”。
-    # 单纯的尾部空格/点则明确拒绝，避免 Windows 目录名被系统隐式折叠。
-    if re.search(r"[\\/:*?\"<>|\r\n]", raw):
-        raw = raw.strip()
-    else:
-        raw = raw.lstrip()
-    if raw.endswith((" ", ".")):
-        raise ValueError("名称不能以空格或点结尾")
-    label = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "", raw)[:100]
-    if not label.strip() or label.endswith((" ", ".")):
-        raise ValueError("名称无效")
-    if _WINDOWS_RESERVED.match(label):
-        raise ValueError("不能使用 Windows 保留名称")
-    return label
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
@@ -201,30 +146,6 @@ def same_origin_ok(host_header, origin_header):
     return ohost in _LOOPBACK_HOSTS
 
 
-def trim_report_cache(cache, points, max_entries, max_points):
-    """按"份数 + 采样点总数"双预算淘汰最久未使用的报告缓存（v62，纯函数便于单测）。
-
-    背景：_report_cache 每条是完整 rows 列表（每点一个 dict，1 万点约 10~30MB）。
-    原策略只按"份数 ≤ max_entries"淘汰，长测后连续打开多份长报告会把内存推到
-    GB 级。这里追加"缓存内采样点总数 ≤ max_points"预算：两者任一超限即从 LRU
-    端（last=False）淘汰；**至少保留 1 份**——正在看的那份即使单份超预算也不淘汰
-    自己（否则会陷入"打开→立刻被淘汰→再解析"的死循环）。
-
-    cache 条目前三项为 (mtime_ns, size, rows)，安卓图表可附带共用采样点的投影。返回淘汰后的采样点总数。
-    """
-    def _pts(entry):
-        try:
-            return len(entry[2] or [])
-        except Exception:
-            return 0
-
-    while cache and (len(cache) > max_entries or
-                     (points > max_points and len(cache) > 1)):
-        _, evicted = cache.popitem(last=False)
-        points -= _pts(evicted)
-    return points
-
-
 class WebServer:
     def __init__(self, port=8080, output_dir="output", switch_cb=None,
                  process_pattern="", target_queries=None):
@@ -255,32 +176,11 @@ class WebServer:
         self._lock = threading.Lock()
         self._httpd = None
         self._thread = None
-        # /api/runs 行数缓存：{rel: (mtime_ns, size, n, has_meta, platform, report_format)}，历史文件不可变，
-        # 只对 (mtime,size) 变化的文件重算行数（2026-08-21，output 27MB 不再每次全读）；
-        # has_meta 记录首行是否 meta 行（v41 起），组响应时 points = n - has_meta
-        self._runs_lines = {}
-        # runs 行数缓存互斥锁（2026-08-24）：/api/runs 每 5s 轮询 + 并发打开报告时，
-        # _runs_lines 的读改写若交叉可能触发 "dictionary changed size during iteration"，
-        # 该异常若不兜底会让 handler 线程崩溃 → 连接被重置 → 前端 Failed to fetch
-        self._runs_lock = threading.Lock()
-        self._rename_lock = threading.Lock()
         self._downloads = PreparedDownloads()
-        # /api/report 解析缓存：OrderedDict{name: (mtime_ns, size, rows)}，历史 jsonl 不可变。
-        # 用 LRU 淘汰（2026-08-25）：旧实现超上限整体 clear()，报告数 >50 时命中率断崖式
-        # 归零（每次清空后所有报告都要重新全文解析）；改为只淘汰最久未使用的那条
-        self._report_cache = OrderedDict()
-        # report 缓存条数上限：超过则按 LRU 逐条淘汰最久未使用项（语义不变，仍是防膨胀）
-        self._report_cache_max = 50
-        # v62：采样点总数预算（长测内存防护）——每份缓存是完整 rows（每点一个 dict，
-        # 1 万点约 10~30MB），仅按"份数 ≤50"淘汰时，长测后连开多份长报告可把内存
-        # 推到 GB 级。追加点数预算后，份数与点数任一超限即从 LRU 端淘汰（至少留 1 份）。
-        self._report_cache_points = 0
-        self._report_cache_points_max = 50000
-        # report 缓存互斥锁（2026-08-24）：ThreadingHTTPServer 下 /api/report 并发
-        # 时缓存的 get/set/clear 可能交叉——GIL 只保证单条字节码原子，读改写序列
-        # 不加锁仍可能读到不一致状态；加锁同时让同一报告的并发请求串行命中缓存，
-        # 避免重复全文解析
-        self._report_lock = threading.Lock()
+        self._report_cache = ReportCache()
+        self._history = HistoryCatalog(
+            self.output_dir, status_snapshot=self._history_status,
+            invalidate_report=self._report_cache.invalidate)
         # ---- 启动向导（2026-09-11）----
         # Candidate caching and device queries are owned by the injected strategy.
         self._target_queries = target_queries
@@ -290,6 +190,10 @@ class WebServer:
         # 用户"开始采集"请求：/api/start 写入，main.py 用 take_start_request() 轮询取走
         self._start_req = None
         self.annotations = AnnotationStore(self.output_dir)
+
+    def _history_status(self):
+        with self._lock:
+            return self.status.copy()
 
     def attach_device_services(self, *, context, targets, applications, abort, process_pattern=""):
         """Bind an adapter-owned service bundle; the platform never constructs it."""
@@ -636,7 +540,15 @@ class WebServer:
                     ctype = "application/javascript; charset=utf-8" if name.endswith(".js") else \
                             "text/css; charset=utf-8" if name.endswith(".css") else \
                             "application/octet-stream"
-                    self._send_file(fp, ctype)
+                    if name == "app.js":
+                        try:
+                            script = dashboard_script(os.path.dirname(fp))
+                        except (OSError, ValueError):
+                            self._send(500, "dashboard scripts unavailable", "text/plain; charset=utf-8")
+                            return
+                        self._send(200, script, ctype)
+                    else:
+                        self._send_file(fp, ctype)
                 elif path == "/api/status":
                     query = parse_qs(parsed.query, keep_blank_values=True)
                     metric = query.get('live_metric')
@@ -663,6 +575,8 @@ class WebServer:
                             {'time': p['time'], 'values': {k: p['values'].get(k) for k in selected
                                 if p.get('observation_mode') != 'metric_update' or k in p['values']},
                              **{k:p[k] for k in ('observation_mode','observation_source','round_gap','fps_reason','interval_reason','instance') if k in p},
+                             **({'missingReasons':{k:v for k,v in p['missingReasons'].items() if k in selected}}
+                                if 'missingReasons' in p else {}),
                              **({'weights':{k:v for k,v in p['weights'].items() if k in selected}} if 'weights' in p else {})}
                             for p in status.get('platform_series', [])]
                         status['platform_series_metric'] = key
@@ -755,7 +669,7 @@ class WebServer:
                     # （只读，防穿越校验与 _load_report 同口径），供列表"📄 打开报告"新窗口分享
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
-                    self._send_raw(name)
+                    self._send_raw(name, batch=qs.get("batch") == ["1"])
                 elif path == "/api/zip":
                     qs = parse_qs(parsed.query)
                     name = (qs.get("name") or [""])[0]
@@ -832,8 +746,7 @@ class WebServer:
                     self._send(status, json.dumps(result, ensure_ascii=False))
                 elif parsed.path == "/api/delete-report":
                     name = (qs.get("name") or [""])[0]
-                    with server._rename_lock:
-                        status, result = self._delete_run(name)
+                    status, result = self._delete_run(name)
                     self._send(status, json.dumps(result, ensure_ascii=False))
                 elif parsed.path == "/api/rename":
                     name = (qs.get("name") or [""])[0]
@@ -991,297 +904,18 @@ class WebServer:
                     payload = json.loads(self.rfile.read(length))
                     if not isinstance(payload, dict):
                         raise ValueError()
-                    name, favorite = payload.get("file"), payload.get("favorite")
-                    if (not isinstance(name, str) or "\x00" in name or not name.endswith(".jsonl")
-                            or _is_report_sidecar(name) or type(favorite) is not bool):
-                        raise ValueError()
                 except (ValueError, RecursionError):
                     return 400, {"ok": False, "error": "请选择报告并指定收藏状态"}
-                with server._rename_lock:
-                    code, resolved = self._report_path(name)
-                    if code != 200:
-                        return code, {"ok": False, "error": "报告路径无效或记录已不存在"}
-                    report = Path(server.output_dir).resolve() / name
-                    if report != Path(resolved) or not report.is_file():
-                        return 400, {"ok": False, "error": "请选择历史报告"}
-                    marker = Path(resolved + _FAVORITE_SUFFIX)
-                    try:
-                        if marker.is_symlink() or marker.is_dir():
-                            return 409, {"ok": False, "error": "收藏标记路径无效"}
-                        if favorite:
-                            try:
-                                marker.touch(exist_ok=False)
-                            except FileExistsError:
-                                pass  # Repeating the same selection is idempotent.
-                        else:
-                            marker.unlink(missing_ok=True)
-                    except OSError:
-                        return 409, {"ok": False, "error": "收藏状态保存失败，请检查目录权限"}
-                return 200, {"ok": True, "favorite": favorite}
+                return server._history.set_favorite(payload.get("file"), payload.get("favorite"))
 
             def _delete_run(self, name):
-                code, resolved = self._report_path(name)
-                if code != 200:
-                    return code, {"ok": False, "error": "报告路径无效或记录已不存在"}
-                root = Path(server.output_dir).resolve()
-                report = root / name
-                if (report != Path(resolved) or report.suffix != ".jsonl"
-                        or not report.is_file() or _is_report_sidecar(name)):
-                    return 400, {"ok": False, "error": "请选择历史报告"}
-                relative = report.relative_to(root).as_posix()
-                stamp = report_run_id(relative)
-                with server._lock:
-                    state = server.status.copy()
-                if ((state.get("running") or state.get("phase") == "saving")
-                        and state.get("report_name", "") == relative
-                        or stamp and is_run_active(root, stamp, report_partition(relative))):
-                    return 409, {"ok": False, "error": "报告正在采集或保存"}
-                folder = report.parent
-                dedicated = (stamp and report.stem == "perfcollect_" + stamp
-                             and (folder.name == stamp or folder.name.endswith("_" + stamp))
-                             and (folder.parent == root or folder.parent.parent == root
-                                  and folder.parent.name in ("android", "ios", "harmonyos")))
-                try:
-                    unique_session = dedicated and all(
-                        p == report or _is_report_sidecar(p.name) for p in folder.glob("*.jsonl"))
-                    artifacts = [report.with_suffix(s) for s in REPORT_ARTIFACT_SUFFIXES
-                                 if s != ".jsonl"]
-                    artifacts.append(report.with_suffix(".samples.jsonl.gz"))
-                    artifacts.append(Path(str(report) + _FAVORITE_SUFFIX))
-                    owned_dirs = []
-                    if unique_session:
-                        owned_dirs = [
-                            p for p in folder.iterdir()
-                            if p.name in (DETAILS_DIRECTORY, "ios-continuous", "ios-fps-native", "owned-raw")
-                            or re.fullmatch(r"preparation-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", p.name)
-                        ]
-                    else:
-                        artifacts.extend(folder / DETAILS_DIRECTORY / (report.stem + s)
-                                         for s in DETAIL_SUFFIXES)
-                    if any(p.resolve() != p for p in artifacts + owned_dirs):
-                        return 400, {"ok": False, "error": "报告附属文件路径无效"}
-                    # 主文件最后删除，附属文件被占用时记录仍可重新操作。
-                    for directory in owned_dirs:
-                        shutil.rmtree(directory)
-                    for artifact in artifacts:
-                        artifact.unlink(missing_ok=True)
-                    report.unlink()
-                    if unique_session and not any(folder.iterdir()):
-                        folder.rmdir()
-                except OSError:
-                    return 409, {"ok": False, "error": "删除失败，请检查文件占用及目录权限"}
-                return 200, {"ok": True}
+                return server._history.delete_run(name)
 
             def _rename_run(self, name, newname):
-                """有效时间戳报告移动目录；无时间戳的旧报告保留旁车改名。"""
-                if (not name or not name.endswith(".jsonl")
-                        or _is_report_sidecar(name) or len(name) > 1024):
-                    return 400, {"ok": False, "error": "报告名称无效"}
-                base = os.path.realpath(server.output_dir)
-                fp = os.path.realpath(os.path.join(base, name))
-                if not fp.startswith(base + os.sep):
-                    return 400, {"ok": False, "error": "报告路径无效"}
-                if not os.path.isfile(fp):
-                    return 400, {"ok": False, "error": "报告文件不存在"}
-                try:
-                    remark = clean_run_label(newname)
-                except ValueError as exc:
-                    return 400, {"ok": False, "error": str(exc)}
-                run_id = report_run_id(name)
-                source_dir = os.path.dirname(fp)
-                if not run_id or source_dir == base:
-                    # 没有可恢复目录名的老文件（含 output 顶层散落文件）沿用旁车，
-                    # 不迁移历史目录。空备注仅在用户主动提交时删除该份旁车。
-                    try:
-                        sidecar = fp + ".remark.txt"
-                        if remark:
-                            fd, temporary = tempfile.mkstemp(
-                                prefix=".remark-", suffix=".tmp",
-                                dir=os.path.dirname(sidecar))
-                            try:
-                                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                                    stream.write(remark)
-                                os.replace(temporary, sidecar)
-                            finally:
-                                if os.path.exists(temporary):
-                                    os.remove(temporary)
-                        elif os.path.isfile(sidecar):
-                            os.remove(sidecar)
-                        return 200, {"ok": True, "error": None, "name": name, "remark": remark}
-                    except OSError as exc:
-                        return 500, {"ok": False, "error": f"改名失败: {exc}"}
-
-                with server._rename_lock:
-                    partition = report_partition(os.path.relpath(fp, base))
-                    if is_run_active(base, run_id, partition):
-                        return 409, {"ok": False, "error": "采集中，请停止后再改名"}
-                    parent = os.path.realpath(os.path.dirname(source_dir))
-                    if not parent.startswith(base + os.sep) and parent != base:
-                        return 400, {"ok": False, "error": "报告目录路径无效"}
-                    target_name = (remark + "_" if remark else "") + run_id
-                    target_dir = os.path.join(parent, target_name)
-                    if os.path.normcase(target_dir) != os.path.normcase(source_dir):
-                        if os.path.lexists(target_dir):
-                            if not remark:
-                                return 409, {"ok": False, "error": "原始目录名已被占用"}
-                            number = 2
-                            while os.path.lexists(target_dir):
-                                target_name = f"{remark}({number})_{run_id}"
-                                target_dir = os.path.join(parent, target_name)
-                                number += 1
-                    else:
-                        target_dir = source_dir
-                    # 目录是唯一的事实来源。新报告不创建 remark.txt；旧旁车只在
-                    # 用户显式取消改名后清除，防止旧备注在原始目录名下重新显示。
-                    moved = target_dir != source_dir
-                    try:
-                        if moved:
-                            os.rename(source_dir, target_dir)
-                        if not remark:
-                            sidecar = os.path.join(target_dir, os.path.basename(fp) + ".remark.txt")
-                            if os.path.isfile(sidecar):
-                                os.remove(sidecar)
-                    except OSError as exc:
-                        if moved and os.path.isdir(target_dir) and not os.path.exists(source_dir):
-                            try:
-                                os.rename(target_dir, source_dir)
-                            except OSError:
-                                pass
-                        return 500, {"ok": False, "error": f"改名失败: {exc}"}
-                    renamed = os.path.relpath(
-                        os.path.join(target_dir, os.path.basename(fp)), base).replace("\\", "/")
-                    shown = target_name[:-(len(run_id) + 1)] if target_name != run_id else ""
-                    return 200, {"ok": True, "error": None, "name": renamed, "remark": shown}
+                return server._history.rename_run(name, newname)
 
             def _list_runs(self):
-                """递归扫描 output 下所有 jsonl（含按时间命名的子文件夹），最新在前。
-
-                行数按 (mtime_ns, size) 缓存（2026-08-21）：历史 jsonl 采集结束后不可变，
-                只对变化的文件重算行数——此前每次请求全量 open 计数，output 积累
-                37 文件 27MB 时 report.html 每 5s 轮询就要全读一遍 27MB。
-                """
-                base = os.path.realpath(server.output_dir)
-                # 第一遍：收集文件集合与 stat（不读内容）
-                files = []
-                favorites = set()
-                if os.path.isdir(base):
-                    for root, directories, names in os.walk(base):
-                        # Native segmented archives are sidecars, not reports;
-                        # avoid walking thousands of raw files every history poll.
-                        directories[:]=[name for name in directories if name not in ('ios-fps-native','ios-continuous','_preparation',DETAILS_DIRECTORY)]
-                        for fn in names:
-                            if fn.endswith(".jsonl" + _FAVORITE_SUFFIX):
-                                primary = os.path.join(root, fn[:-len(_FAVORITE_SUFFIX)])
-                                favorites.add(os.path.relpath(primary, base).replace("\\", "/"))
-                                continue
-                            # *.events.jsonl 是 logcat 事件旁车文件，不是独立
-                            # 性能报告；列出它会让用户看到伪造的“2 个采样点”记录。
-                            if (not fn.endswith(".jsonl")
-                                    or _is_report_sidecar(os.path.join(root,fn))):
-                                continue
-                            fp = os.path.join(root, fn)
-                            rel = os.path.relpath(fp, base).replace("\\", "/")
-                            try:
-                                st = os.stat(fp)
-                            except Exception:
-                                continue
-                            files.append((rel, st.st_mtime_ns, st.st_size))
-                # 清理已不存在文件的缓存 + 重算行数：全程持 _runs_lock（2026-08-24），
-                # 并发 /api/runs 请求不再交叉修改 _runs_lines（此前读改写交叉可能触发
-                # "dictionary changed size during iteration" → 线程崩溃 → 连接重置）
-                with server._lock:
-                    live = server.status
-                    active_name = live.get("report_name") if live.get("running") or live.get("phase") == "saving" else None
-                    live_name = live.get("report_name") if (live.get("running") and
-                        live.get("capture_format") == "perfcollect-platform-v1") else None
-                    live_points = live.get("platform_samples", 0)
-                    live_platform = live.get("platform")
-                with server._runs_lock:
-                    alive = {rel for rel, _, _ in files}
-                    for rel in [r for r in server._runs_lines if r not in alive]:
-                        server._runs_lines.pop(rel, None)
-                    # 只对 (mtime,size) 变化的文件重算行数；顺带读首行判断是否 meta 行
-                    # （v41 起 jsonl 首行是 {"event":"meta","cores":N}，不参与采样点计数）
-                    for rel, mtime_ns, size in files:
-                        if rel == live_name:
-                            continue
-                        entry = server._runs_lines.get(rel)
-                        if entry and len(entry) >= 4 and entry[0] == mtime_ns and entry[1] == size:
-                            continue
-                        fp = os.path.join(base, rel.replace("/", os.sep))
-                        try:
-                            n = 0
-                            has_meta = False
-                            platform = "unknown"
-                            report_format = None
-                            with open(fp, encoding="utf-8") as f:
-                                first = f.readline()
-                                if first:
-                                    n = 1
-                                    try:
-                                        head = json.loads(first)
-                                        has_meta = isinstance(head, dict) and head.get("event") == "meta"
-                                        if has_meta:
-                                            candidate = head.get("platform")
-                                            if candidate in ("android", "ios", "harmonyos"):
-                                                platform = candidate
-                                            elif candidate is None and head.get("schema_version") == 3 and head.get("fps_window_mode") == "preserved" and head.get("metric_freshness_mode") == "sampled_at":
-                                                platform = "android"
-                                            report_format = head.get("format")
-                                    except Exception:
-                                        pass
-                                if report_format == "perfcollect-platform-v1":
-                                    from platform_capture import history_sample_count
-                                    n = 1 + history_sample_count(fp, head.get("session_id"))
-                                else:
-                                    n += sum(1 for _ in f)
-                        except Exception:
-                            continue
-                        server._runs_lines[rel] = (mtime_ns, size, n, has_meta, platform, report_format)
-                    counts = {rel: server._runs_lines.get(rel) for rel, _, _ in files}
-                    if live_name:
-                        # An in-flight count can lag the latest fsync. Never reuse it as the final count.
-                        counts[live_name] = (None, None, live_points, False, live_platform, "perfcollect-platform-v1")
-                # 组响应（用锁外快照，remark 读取等文件 IO 不持锁）
-                out = []
-                for rel, mtime_ns, size in files:
-                    entry = counts.get(rel)
-                    if not entry:
-                        continue
-                    # 兼容旧缓存（3 元组）：无 meta 信息时按 0 处理
-                    _, _, n = entry[0], entry[1], entry[2]
-                    has_meta = entry[3] if len(entry) > 3 else False
-                    points = n - (1 if has_meta else 0)
-                    fp = os.path.join(base, rel.replace("/", os.sep))
-                    run_id = report_run_id(rel)
-                    directory = os.path.basename(os.path.dirname(fp))
-                    remark = ""
-                    rp = fp + ".remark.txt"
-                    if os.path.isfile(rp):
-                        try:
-                            with open(rp, encoding="utf-8") as remark_file:
-                                remark = remark_file.read().strip()
-                        except Exception:
-                            pass
-                    if run_id and directory.endswith("_" + run_id):
-                        remark = directory[:-(len(run_id) + 1)]
-                    out.append({
-                        "name": rel,
-                        "favorite": rel in favorites,
-                        "is_recording": rel == active_name,
-                        "platform": entry[4] if len(entry) > 4 else "unknown",
-                        "format": entry[5] if len(entry) > 5 else None,
-                        "size_kb": round(size / 1024, 1),
-                        "points": points,
-                        "mtime": (datetime.strptime(run_id, "%Y%m%d_%H%M%S")
-                                  .strftime("%Y-%m-%d %H:%M:%S")) if run_id else "时间未知",
-                        "run_id": run_id,
-                        "timestamp_unknown": run_id is None,
-                        "remark": remark,
-                    })
-                out.sort(key=lambda x: (x["run_id"] is not None, x["run_id"] or "", x["name"]),
-                         reverse=True)
-                return out
+                return server._history.list_runs()
 
             def _load_events(self, name):
                 """读与报告同目录的 <name>.events.jsonl（logcat 事件标注）。"""
@@ -1325,19 +959,7 @@ class WebServer:
                 return load_diagnostics(report, sample)
 
             def _report_path(self, name):
-                """将用户给定的相对路径限制在 output 内，不接受穿越或绝对路径。"""
-                if (not name or len(name) > 1024 or os.path.isabs(name)
-                        or any(part in ("", ".", "..") for part in
-                               name.replace("\\", "/").split("/"))
-                        or ":" in name):
-                    return 400, None
-                base = os.path.realpath(server.output_dir)
-                path = os.path.realpath(os.path.join(base, name))
-                if not path.startswith(base + os.sep):
-                    return 400, None
-                if not os.path.exists(path):
-                    return 404, None
-                return 200, path
+                return server._history.report_path(name)
 
             def _open_report_folder(self, name):
                 code, path = self._report_path(name)
@@ -1423,7 +1045,7 @@ class WebServer:
                 except Exception as exc:
                     self._send(500, json.dumps({"ok": False, "error": f"报告打包失败: {exc}"}, ensure_ascii=False))
 
-            def _send_raw(self, name):
+            def _send_raw(self, name, *, batch=False):
                 """UI优化 4.1：伺服 output 下的自包含 HTML 报告（只读）。
 
                 采集结束自动生成 output/<run_dir>/perfcollect_<run_id>.html，用户要在
@@ -1443,14 +1065,30 @@ class WebServer:
                 try:
                     with open(fp, encoding="utf-8") as stream:
                         html_text = stream.read()
-                    html_text = enhance_served_report(
-                        html_text, os.path.splitext(fp)[0] + ".jsonl", fp)
+                except FileNotFoundError:
+                    if not batch:
+                        self._send(404, "not found", "text/plain; charset=utf-8")
+                        return
+                    # 旧批次可能只保留了 JSONL。复用导出器，仅为本次打开生成页面。
+                    rows = self._load_report(os.path.splitext(name)[0] + ".jsonl")
+                    if not isinstance(rows, list):
+                        self._send(404, "未找到可读取的报告数据", "text/plain; charset=utf-8")
+                        return
+                    from platform_export import render_platform_html
+                    try:
+                        html_text = render_platform_html(rows)
+                    except (ValueError, TypeError, KeyError):
+                        self._send(400, "采集尚未结束或报告数据不完整，暂时无法打开独立报告。",
+                                   "text/plain; charset=utf-8")
+                        return
                 except UnicodeError:
                     self._send_file(fp, "text/html; charset=utf-8")
                     return
                 except OSError:
                     self._send(404, "not found", "text/plain; charset=utf-8")
                     return
+                html_text = enhance_served_report(
+                    html_text, os.path.splitext(fp)[0] + ".jsonl", fp, batch=batch)
                 self._send(200, html_text, "text/html; charset=utf-8")
 
             def _load_report(self, name, chart_view=False):
@@ -1470,85 +1108,9 @@ class WebServer:
                     st = os.stat(fp)
                 except Exception:
                     return {"error": "no such file"}
-                if chart_view:
-                    # Plotting does not wait for multi-file physical evidence verification.
-                    try:
-                        from platform_capture import read_report_rows
-                        from history_chart_cache import MIN_REPORT, lookup, publish, report_key
-                        key = None
-                        if chart_view == 'compact' and st.st_size >= MIN_REPORT:
-                            with open(fp, 'rb') as stream:
-                                first = stream.readline(8 * 1024 * 1024 + 2)
-                            meta = json.loads(first)
-                            from builtin_platforms import legacy_chart_is_self_contained
-                            if legacy_chart_is_self_contained(meta):
-                                return self._load_cached_rows(name, fp, st, android_chart=True)
-                            if meta.get('platform') in ('ios', 'harmonyos') and meta.get('format') == 'perfcollect-platform-v1':
-                                key = report_key(fp)
-                                cached = lookup(key)
-                                if cached is not None:
-                                    return cached
-                                if meta['platform'] == 'harmonyos':
-                                    from platform_capture import read_events
-                                    from platform_export import harmony_history_body
-                                    from report_zip import remember_history_evidence
-                                    from history_chart_cache import projection_digest, publish_body
-                                    digest = projection_digest()
-                                    events = remember_history_evidence(read_events(fp, digest=digest), key, digest)
-                                    body, complete = harmony_history_body(events)
-                                    if digest.digest() == key:
-                                        return publish_body(key, body, complete)
-                                    return read_report_rows(fp, verify_evidence=False, chart_view=chart_view)
-                        rows = read_report_rows(fp, verify_evidence=False, chart_view=chart_view)
-                        if key is not None and report_key(fp) == key:
-                            return publish(key, rows)
-                        return android_network_chart_rows(rows)
-                    except Exception as error:
-                        return {"error": str(error)}
-                return self._load_cached_rows(name, fp, st)
-
-            def _load_cached_rows(self, name, fp, st, *, android_chart=False):
-                # 按 (mtime_ns, size) 缓存解析结果（2026-08-21）：历史 jsonl 不可变，
-                # 反复点开同一报告不再全文读 + JSON 解析（1MB jsonl ~50ms → 0）。
-                # 缓存读写在 _report_lock 内（2026-08-24）：ThreadingHTTPServer 并发时
-                # 避免 get/set/clear 交叉；同一报告的并发请求串行命中缓存不重复解析。
-                # 淘汰策略为 LRU（2026-08-25）：命中 move_to_end 提升为最近使用，超限
-                # 只 popitem(last=False) 淘汰最久未使用项——旧的整体 clear() 在报告数
-                # 超过上限时会让命中率断崖归零（常看的几份报告每次都被连坐清掉）。
-                def response_rows(entry):
-                    if not android_chart:
-                        return entry[2]
-                    if len(entry) == 3:
-                        entry += (android_network_chart_rows(entry[2]),)
-                        server._report_cache[name] = entry
-                    return entry[3]
-
-                with server._report_lock:
-                    entry = server._report_cache.get(name)
-                    if entry and entry[0] == st.st_mtime_ns and entry[1] == st.st_size:
-                        server._report_cache.move_to_end(name)
-                        return response_rows(entry)
-                    try:
-                        from platform_capture import read_report_rows
-                        rows = read_report_rows(fp)
-                    except Exception as e:
-                        return {"error": str(e)}
-                    # Large diagnostic evidence is read on demand, not retained
-                    # in the row-count-based cache alongside ordinary reports.
-                    if rows and rows[0].get('event_capacity_profile'):
-                        return rows
-                    # 覆盖旧条目（jsonl 被追加写后 mtime/size 变化会走到这里）：先扣旧点数，
-                    # 否则同一点数被重复计入预算，会过早淘汰其他条目
-                    old_entry = server._report_cache.pop(name, None)
-                    if old_entry is not None:
-                        server._report_cache_points -= len(old_entry[2] or [])
-                    entry = (st.st_mtime_ns, st.st_size, rows)
-                    server._report_cache[name] = entry
-                    server._report_cache.move_to_end(name)   # 覆盖旧条目时也要提到队尾
-                    server._report_cache_points += len(rows)
-                    server._report_cache_points = trim_report_cache(
-                        server._report_cache, server._report_cache_points,
-                        server._report_cache_max, server._report_cache_points_max)
-                    return response_rows(entry)
+                try:
+                    return server._report_cache.read(fp, st, chart_view)
+                except Exception as error:
+                    return {"error": str(error)}
 
         return Handler

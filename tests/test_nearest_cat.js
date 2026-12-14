@@ -18,8 +18,7 @@ const path = require('path');
 
 // 无 DOM 环境：造一个 window 壳给 app.js 挂载导出
 globalThis.window = globalThis;
-const APP_JS = path.join(__dirname, '..', 'web', 'assets', 'app.js');
-const APP_SOURCE = fs.readFileSync(APP_JS, 'utf8');
+const APP_SOURCE = require('./dashboard_source.cjs');
 new Function(APP_SOURCE)();
 
 const nearestCat = window.PerfCharts && window.PerfCharts.nearestCat;
@@ -33,6 +32,46 @@ const failures = [];
 function eq(actual, expected, name) {
   if (actual === expected) { passed++; return; }
   failures.push(`${name}: 期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
+}
+
+// Presentation only. Each source gets one native window, never two consecutive ones.
+{
+  const disk='io.process_disk_read_bytes_per_second', cpu='cpu.process_percent_of_device_capacity';
+  const temperature='temperature.battery_c';
+  const draw=(key,platform,dt,extra={},metric={})=>{
+    const points=[0,dt,2*dt].map((time,i)=>({time,instance:'A',values:{gpu_load:20,[key]:i?null:0}}));
+    Object.assign(points[1],extra);
+    return window.PerfPlatformCards.displayPoints(points,1000,[],{[key]:metric},platform);
+  };
+  for(const [key,platform] of [[disk,'harmonyos'],[cpu,'harmonyos'],[temperature,'ios']]) {
+    const p=draw(key,platform,2050);
+    eq(p[1].held?.has(key),true,key+' 低频源按自身周期沿用一次');
+    eq(p[1].values[key],0,key+' 低频源沿用真实零值');
+    eq(p[2].values[key],null,key+' 连续缺测留空');
+    eq(draw(key,platform,3001)[1].values[key],null,key+' 不跨越整段缺口');
+    eq(draw(key,platform,2000,{instance:'B'})[1].values[key],null,key+' 不跨目标');
+    eq(draw(key,platform,2000,{round_gap:true})[1].values[key],null,key+' 不跨整批延迟');
+  }
+  for(const key of [disk,cpu,'cpu.system_total_pct'])
+    eq(draw(key,'ios',2000)[1].values[key],null,key+' iOS Sysmon 仍按 1s');
+  eq(draw(disk,'harmonyos',1800,{}, {sampling:{requested_interval_ms:1000}})[1].values[disk],null,'显式周期优先');
+  for (const reason of ['process_disk_counter_reset','process_disk_first_window','process_disk_source_changed',
+                          'process_disk_window_discontinuity','gpu_reconnecting','Native cumulative disk counter regressed',
+                          'process_disk_device_clock_unavailable','process_disk_wall_arrival_unverified',
+                          'process_cpu_capacity_delta_invalid','process_disk_storage_source_unknown','process_disk_invalid_snapshot']) {
+    const samples=[0,1].map(i=>({source_timestamp:{value:i*1000,unit:'ms'},
+      metrics:{gpu_load:{value:30},[disk]:{value:i?null:500,reason_code:i?reason:null}}}));
+    const model=window.PerfReportModel.fromSamples(samples,{platform:'harmonyos'});
+    const p=window.PerfPlatformCards.displayPoints(model.points,1000,[],model.descriptors,'harmonyos');
+    eq(p[1].values[disk],null,'明确基线或链路失效不沿用 '+reason);
+  }
+  const sparse=[{time:0,values:{[temperature]:31},observation_mode:'metric_update'},
+      {time:1000,values:{'cpu.system_total_pct':23},observation_mode:'metric_update'},
+      {time:2000,values:{[temperature]:null},observation_mode:'metric_update'}];
+  const p=window.PerfPlatformCards.displayPoints(sparse,1000,[],{},'ios');
+  eq(p[1].values[temperature],undefined,'未发布的温度不生成观测');
+  eq(p[2].values[temperature],31,'独立温度源由邻近健康事件确认');
+  eq(sparse[2].values[temperature],null,'原始温度及统计输入不改写');
 }
 
 // Android live, history and offline reports share this chart header.
@@ -673,17 +712,37 @@ if (typeof computeCompleteness !== 'function') {
   cards['chart-gpu']={parentElement:{style:{}}};
   charts.gpu=fakeChart();
   const paintGpu = data => window.PerfCharts.renderAll(charts,data.map((gpu,i)=>({t_ms:i*1000,gpu})),{zoom:true});
-  paintGpu([{load_pct:0,freq_mhz:320,max_freq_mhz:900},{load_pct:null,freq_mhz:480}]);
-  eq(charts.gpu.option.yAxis.map(a=>a.position+':'+a.max).join(','),'left:100,right:900','Android GPU 双轴分别使用百分比和实测硬件上限');
+  paintGpu([{load_pct:0},{load_pct:null}]);
+  eq(charts.gpu.option.yAxis.map(a=>a.position+':'+a.max).join(','),'left:100','Android GPU 单轴显示整机负载');
   eq(JSON.stringify(charts.gpu.option.series[0].data),'[0,null]','Android GPU 保留负载零和缺测');
   const androidRows=[0,null,null,50].map((v,i)=>({t_ms:i*500,cpu:{cpu_proc_pct:10,pid:1},gpu:{load_pct:v}}));
   window.PerfCharts.renderAll(charts,androidRows,{zoom:true});
   eq(charts.gpu.option.series[0].data[1]?.held,true,'安卓半秒窗沿用真实零值');
   eq(charts.gpu.option.series[0].data[2],null,'安卓连续第二次缺测留空');
   eq(androidRows[1].gpu.load_pct,null,'绘图沿用不修改安卓原始观测');
-  paintGpu([{freq_mhz:279}]);
-  eq(charts.gpu.option.series.length,1,'单项 GPU 仅绘出可用指标');
-  eq(charts.gpu.option.yAxis[0].position,'right','只有频率时仍读右轴');
+  eq(charts.gpu.option.series.length,1,'安卓 GPU 使用单一负载图例');
+  eq(charts.gpu.option.legend.right,8,'安卓 GPU 使用中台单轴图例位置');
+  const staggered=Array.from({length:12},(_,i)=>({
+    t_ms:i*500,cpu:{pid:1,cpu_proc_pct:8},
+    gpu:i<6?{load_pct:0}:{load_pct:null,error:'gpu_unavailable'},
+    metric_meta:{gpu:{seq:1+Math.floor(i/2),sampled_at_ms:Math.floor(i/2)*1000,is_reused:!!(i%2)}}}));
+  function paintStaggered(rows){
+    window.PerfCharts.renderAll(charts,rows,{zoom:true});
+    return charts.gpu.option.series[0].data;
+  }
+  const staggeredData=paintStaggered(staggered);
+  eq(staggeredData[6]?.held,true,'安卓 500ms 报告中复用快照不清空 1s GPU 的上一窗');
+  eq(staggeredData[7]?.value,0,'同一缺测序号的重复快照保留零值标记');
+  eq(staggeredData[8],null,'新序号连续缺测仍断开');
+  eq(staggered[6].gpu.load_pct,null,'绘图后缺测原值不变');
+  for(const reason of ['gpu_timeout','gpu_reconnecting','gpu_read_fail','gpu_stopped']){
+    const broken=staggered.slice(); broken[6]={...broken[6],gpu:{load_pct:null,error:reason}};
+    eq(paintStaggered(broken)[6],null,reason+' 不沿用');
+  }
+  const jumped=staggered.slice();jumped[6]={...jumped[6],metric_meta:{gpu:{seq:5,sampled_at_ms:3000}}};
+  eq(paintStaggered(jumped)[6],null,'跳过样本序号不可跨窗沿用');
+  const switched=staggered.slice();switched[6]={...switched[6],cpu:{pid:2,cpu_proc_pct:1}};
+  eq(paintStaggered(switched)[6],null,'换进程不可沿用 GPU');
   paintGpu([null]);
   eq(cards['chart-gpu'].parentElement.style.display,'none','旧 Android 报告无 GPU 图卡');
   eq(charts.fps.resizeCalls, 0, '全缺 FPS：不 resize 隐藏图');
@@ -968,11 +1027,47 @@ const actionChecks = [];
                                            'report_actions.js'), 'utf8');
   new Function('document',source)({querySelectorAll:()=>[]});
   const actions = window.PerfReportActions;
+  actionChecks.push((async function() {
+    function load(hash,protocol='http:',reject=false) {
+      const requests=[];
+      const win={location:{protocol,hostname:'127.0.0.1',hash},PerfHistorySession:Promise.resolve(null),
+        fetch(url){
+          requests.push(url);
+          if(reject && url.includes('/api/report?'))return Promise.reject(new Error('read failure'));
+          return Promise.resolve({json:()=>Promise.resolve(url)});
+        }};
+      new Function('document','window',source)({currentScript:{hasAttribute:key=>key==='data-history-entry'}},win);
+      return {requests,actions:win.PerfReportActions};
+    }
+    const name='android/一局 & #1.jsonl';
+    const hash='#name='+encodeURIComponent(name);
+    const page=load(hash);
+    eq(page.requests.length,2,'指定报告预读与目录同步发起');
+    eq(page.actions.linkedName(),name,'链接中的空格和特殊字符只解码一次');
+    await page.actions.readRuns();
+    const url=await page.actions.readRows(name);
+    eq(page.requests.length,2,'消费首屏结果时不再请求数据');
+    eq(new URL(url,'http://localhost').searchParams.get('name'),name,'预读保留报告名原文');
+    await page.actions.readRuns();
+    await page.actions.readRows(name);
+    eq(page.requests.length,4,'轮询与重开不复用上次的响应');
+    const changed=load(hash);
+    eq((await changed.actions.readRows('other.jsonl')).includes('other.jsonl'),true,'新选择不会消费旧报告');
+    eq(load('').requests.join(''),'/api/runs','无指定报告时只读目录');
+    eq(load('#name=%').requests.length,1,'无效转义不发起报告读取');
+    eq(load(hash,'file:').requests.length,0,'离线报告不预取本地服务');
+    const failed=load(hash,'http:',true);
+    const msg=await failed.actions.readRows(name).catch(error=>error.message);
+    eq(msg,'read failure','保留提前读取报告时的错误');
+  })());
   const loc = (protocol, hostname, pathname, search) =>
     ({protocol, hostname, pathname, search});
   eq(actions.reportNameFromLocation(
     loc('http:', '127.0.0.1', '/api/raw', '?name=%E5%A4%A7%E5%8E%85%2Fperfcollect_1.html')),
     '大厅/perfcollect_1.html', '在线报告取得准确相对路径');
+  eq(actions.reportNameFromLocation(
+    loc('http:', '127.0.0.1', '/api/raw', '?name=ios%2Fperfcollect_1.html&batch=1')),
+    'ios/perfcollect_1.jsonl', '临时批次网页通过主报告定位目录和 ZIP');
   eq(actions.reportNameFromLocation(
     loc('file:', '', '/tmp/report.html', '')), null, '单独打开 HTML 不猜服务端路径');
   eq(actions.reportNameFromLocation(
@@ -1264,6 +1359,12 @@ const actionChecks = [];
   eq(d.nodes['wz-start'].disabled, true, '探测失败时不能开始');
 
   const connectionCode = source.slice(source.indexOf('  function selectedPreparationDevice('), source.indexOf("  wzEl('cp-mode-usb').onclick"));
+  const instruction = new Function(connectionCode.slice(0,connectionCode.indexOf('  function updatePreparationGuide('))+';return preparationInstruction;')();
+  const locked = {state:'unauthorized'};
+  eq(instruction('android','USB',[locked]),'请解锁手机并允许 USB 调试。','发现未授权设备时直接提示授权');
+  eq(instruction('harmonyos','HDC',[locked]),'请解锁设备并允许 HDC 调试。','鸿蒙提示对应权限');
+  eq(instruction('android','USB',[locked,{state:'device'}]),'USB','多机并存保留可用连接选择');
+  eq(instruction('ios','信任和开发者模式',[locked]),'信任和开发者模式','iOS 连接先决条件保留');
   const connect = new Function('document', 'device', 'mode', 'pending', 'platform', 'caps', `
     var currentPlatform = platform || 'android';
     var preparationCapabilities = caps === undefined ? {connection_modes: currentPlatform === 'harmonyos' ? ['usb','wifi','wifi_setup','wifi_endpoint'] : currentPlatform === 'ios' ? ['usb','wifi','wifi_setup'] : ['usb','wifi_setup']} : caps;
@@ -1431,6 +1532,13 @@ const actionChecks = [];
   eq(values[0].animations,0,'相同读数保持稳定');
   eq(values[1].animations,0,'变化读数直接显示，不播放底色动画');
   eq(values[1].textContent,'上行 8','连续换点显示最新读数');
+  const reading=window.PerfCharts.pinItem('网络下行','0 KB/s','cyan','（沿用上一窗）');
+  hook({t:'2.5 秒',groups:[{name:'网络',items:[reading]}]},()=>{});
+  eq(values[0].children[0].textContent.trim(),'网络下行','锁点指标名与数值分栏');
+  eq(values[0].style.color,'','锁点整行不跟随曲线着色');
+  eq(values[0].children[1].textContent,'0 KB/s','真实零值带单位');
+  eq(values[0].children[1].style.color,'cyan','仅锁点数值跟随曲线颜色');
+  eq(values[0].children[2].textContent,'（沿用上一窗）','来源提示另列且不丢失');
   hook(null);
   eq(inspector.inert,true,'收起立即撤销面板交互');
   eq(classes.get('history-inspecting'),false,'解锁恢复主区宽度');
@@ -1441,7 +1549,7 @@ const actionChecks = [];
 
 // 自绘选择器保留设备字符定位及搜索输入框的原生光标操作。
 {
-  const source = fs.readFileSync(path.join(__dirname,'../web/assets/app.js'),'utf8');
+  const source = APP_SOURCE;
   const begin = source.indexOf('    function keydown(e) {');
   const code = source.slice(begin,source.indexOf('    button.onkeydown = keydown;',begin));
   const make = new Function('searchMode', `
@@ -1800,6 +1908,10 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(JSON.stringify(historyModel.points),JSON.stringify(offlineModel.points),'历史与离线HTML共享投影');
     eq(JSON.stringify(liveModel.points),JSON.stringify(offlineModel.points),'实时与历史保留相同原始值');
     eq(historyModel.samples.length,3,'无关诊断的samples不进入公共报告');
+    const withTemp=window.PerfReportModel.fromRows([customRows[0],
+      {event:'diagnostic',payload:{kind:'ios_temperature_point_v1',samples:[{...customSamples[0],metrics:temperature}]}}]);
+    eq(withTemp.sampleCount,3,'未收尾报告也只统计主批次样本');
+    eq(withTemp.samples.length,4,'温度观测仍交给曲线');
     eq(window.PerfPlatformCards.requestKeys(historyModel.descriptors,null).includes('custom.latency'),true,'注册指标自动进入实时请求');
     window.PerfPlatformCards.render(root,liveModel.descriptors,liveModel.points,1,'s',[],false,'custom');
     const customChart=option('custom_latency');
@@ -1927,6 +2039,55 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   }
 }
 
+// Simulate delayed observer callbacks and multiple real-time updates offscreen.
+{
+  const previous=globalThis.IntersectionObserver;
+  let notify,drawn=0,batches=0,removed=0;
+  globalThis.IntersectionObserver=class {
+    constructor(fn){notify=fn;}
+    observe(){}
+    unobserve(){removed++;}
+    disconnect(){}
+  };
+  try {
+    const el={},entry={target:el,isIntersecting:false};
+    const card={pendingDraw(){drawn=1;}};
+    const viewport=window.PerfChartViewport({once:true,afterBatch(){batches++;}});
+    viewport.observe(el,card);
+    notify([entry]);
+    eq(drawn,0,'不可见图卡延迟挂载');
+    card.pendingDraw=()=>{drawn=2;};
+    entry.isIntersecting=true;
+    notify([entry,entry]);
+    eq(drawn,2,'首次入场仅使用最后一批数据');
+    eq(removed,1,'单次挂载取消观察');
+    eq(batches,1,'重复观察只同步一次标注和锁点');
+    viewport.observe(el,{pendingDraw(){drawn=3;}});
+    viewport.disconnect();
+    notify([entry]);
+    eq(drawn,2,'切换报告后不再执行旧回调');
+  } finally {
+    if(previous===undefined)delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver=previous;
+  }
+}
+
+// Display contracts drive both old flat rows and independently sampled events.
+{
+  const {describe}=window.PerfMetricContract;
+  const android=describe('pss_kb',null,'android');
+  eq([android.source,android.sourceUnit,android.unit,android.divisor,android.hold].join('/'),
+    'mem/KB/MB/1024/true','安卓 PSS 的取数块、转换和沿用资格保持一致');
+  const disk=describe('io.process_disk_read_bytes_per_second',{unit:'bytes/s',source:'disk'},'harmonyos');
+  eq([disk.source,disk.unit,disk.divisor,disk.periodSeconds,disk.hold].join('/'),
+    'disk/MB/s/1000000/2/true','鸿蒙进程磁盘区分采样周期与单位');
+  const ios=describe('temperature.battery_c',{unit:'c',sampling:{requested_interval_ms:800}},'ios');
+  eq([ios.unit,ios.periodSeconds,ios.hold].join('/'),'°C/0.8/true','iOS 温度优先采用声明的观测周期');
+  eq(describe('jank.game_frame_intervals',{unit:'count'},'harmonyos').hold,false,'卡顿事件不能沿用');
+  eq(describe('network.process_rx_bytes',{unit:'bytes',statistic:'cumulative_counter'},'ios').hold,false,'累计字节不能沿用');
+  eq(describe('unknown',{},'android').hold,false,'未知旧字段不能沿用');
+}
+
 // Shared renderer: platform parameters must preserve timing, units and gaps.
 {
   const make = window.PerfCharts.metricOption;
@@ -1953,6 +2114,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   eq(cpu.series[0].data[2],155.7,'单核CPU超过100不被绘图钳制');
   eq(cpu.series[0].data[1],0,'绘图保留合法零值');
   eq(cpu.xAxis.type,'category','Android类目轴默认保持');
+  eq(cpu.series[0].sampling,'none','共用类目坐标的曲线不会逐条抽掉气泡所在的点');
   eq(cpu.dataZoom,undefined,'实时绘图不额外开启历史缩放');
   const shifted=[
     {name:'CPU',data:[[0,10],[1,null],[1,20],[2,30]]},
@@ -2351,7 +2513,7 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
   const items=cards.reportSummaryItems(descriptors,points,[]);
   eq(items.find(i=>i.key===key)?.label,'Stutter','iOS 总览使用简洁 Stutter 标题');
   eq(items.find(i=>i.key===key)?.value,'2.50','iOS 总览保留未取整的原生时长权重');
-  eq(items.find(i=>i.key===fps)?.label,'FPS','iOS 帧率总览不重复加权说明');
+  eq(items.find(i=>i.key===fps)?.label,'平均帧率','iOS 帧率总览与其他端同名，不重复加权说明');
   eq(cards.summaryItems(descriptors,points,[]).find(i=>i.key===key)?.label,'Stutter · 时长加权平均','iOS 图表统计说明保留时长加权平均');
   const harmony=cards.reportSummaryItems({},[],[],{harmonyStutter:{source:'smartperf',jankCount:3,bigJankCount:1,stutterPct:2.184}});
   eq(harmony.map(i=>i.label).join(','),'Jank · 合计,BigJank · 合计,Stutter','鸿蒙旧原档完整间隔能够生成三项总览');

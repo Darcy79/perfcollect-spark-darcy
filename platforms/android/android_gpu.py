@@ -9,8 +9,6 @@ import time
 _KGSL = "/sys/class/kgsl/kgsl-3d0"
 _PIXEL_GPU = "/sys/class/misc/mali0/device"
 _LOAD_KEYS = ("kgsl_pct", "kgsl_busy", "pixel_pct")
-_FREQ_KEYS = ("kgsl_hz", "kgsl_devfreq_hz", "pixel_khz")
-# Pixel platform attributes use kHz; KGSL and its devfreq child use Hz.
 _GPU_LOOP = f"""
 read_gpu() {{
     value=
@@ -19,19 +17,14 @@ read_gpu() {{
     fi
 }}
 pixel=
-if [ "$(getprop ro.product.vendor.brand)" = google ] && [ -e {_PIXEL_GPU}/clock_info ]; then
+if [ "$(getprop ro.product.vendor.brand)" = google ]; then
     pixel=1
 fi
-while IFS=' ' read -r -t 70 seq load freq; do
+while IFS=' ' read -r -t 70 seq load; do
     case "$load" in
         kgsl_pct) read_gpu kgsl_pct {_KGSL}/gpu_busy_percentage ;;
         kgsl_busy) read_gpu kgsl_busy {_KGSL}/gpubusy ;;
         pixel_pct) if [ "$pixel" = 1 ]; then read_gpu pixel_pct {_PIXEL_GPU}/utilization; fi ;;
-    esac
-    case "$freq" in
-        kgsl_hz) read_gpu kgsl_hz {_KGSL}/gpuclk ;;
-        kgsl_devfreq_hz) read_gpu kgsl_devfreq_hz {_KGSL}/devfreq/cur_freq ;;
-        pixel_khz) if [ "$pixel" = 1 ]; then read_gpu pixel_khz {_PIXEL_GPU}/cur_freq; fi ;;
     esac
     printf 'end:%s\\n' "$seq"
 done
@@ -41,8 +34,8 @@ done
 class GpuShell:
     """One worker owns the request channel and at most one outstanding reply."""
 
-    def __init__(self, adb, timeout=.7):
-        self.timeout = timeout
+    def __init__(self, adb, *, timeout=.7, grace=.7):
+        self.reply_budget = timeout + grace
         self.sequence = 0
         self.lines = queue.Queue(maxsize=16)
         self.broken = threading.Event()
@@ -65,29 +58,37 @@ class GpuShell:
         finally:
             self.broken.set()
 
-    def query(self, load_key, freq_key):
+    def query(self, load_key, *, is_stopping=lambda: False):
+        if is_stopping():
+            raise InterruptedError("GPU capture stopped")
         if self.broken.is_set():
             raise OSError("GPU shell disconnected")
         self.sequence += 1
-        allowed = {load_key, freq_key} - {None}
-        self.process.stdin.write(f"{self.sequence} {load_key or '-'} {freq_key or '-'}\n".encode("ascii"))
+        self.process.stdin.write(f"{self.sequence} {load_key}\n".encode("ascii"))
         self.process.stdin.flush()
         terminal = f"end:{self.sequence}".encode("ascii")
-        deadline = time.monotonic() + self.timeout
+        # The grace period extends this request's deadline without sending another request.
+        deadline = time.monotonic() + self.reply_budget
         fields = {}
         while (remaining := deadline - time.monotonic()) > 0:
+            if is_stopping():
+                raise InterruptedError("GPU capture stopped")
             try:
                 line = self.lines.get(timeout=min(remaining, .05))
             except queue.Empty:
                 if self.broken.is_set():
                     raise OSError("GPU shell disconnected")
                 continue
+            if is_stopping():
+                raise InterruptedError("GPU capture stopped")
             if self.broken.is_set():
                 raise OSError("GPU shell disconnected or response exceeded limits")
+            if time.monotonic() >= deadline:
+                break
             if line == terminal:
                 return fields
             key, sep, value = line.decode("ascii").partition("=")
-            if not sep or key not in allowed or key in fields:
+            if not sep or key != load_key or key in fields:
                 raise ValueError("invalid GPU shell response")
             fields[key] = value.strip()
         raise TimeoutError("GPU shell response timeout")
@@ -121,13 +122,6 @@ def _busy_ratio(text):
         if 0 < total and busy <= total:
             return round(100 * busy / total, 2)
     return None
-
-
-def _frequency(text, divisor):
-    if not re.fullmatch(r"[0-9]{1,12}", text):
-        return None
-    mhz = int(text) / divisor
-    return mhz if mhz == 0 or 1 <= mhz <= 10000 else None
 
 
 class _NodeChoice:
@@ -166,40 +160,41 @@ class GpuCollector:
         self._channel = None
         self._retry_at = float("-inf")
         self._load = _NodeChoice(_LOAD_KEYS)
-        self._freq = _NodeChoice(_FREQ_KEYS)
+        self._is_stopping = lambda: False
+
+    def set_stop_check(self, is_stopping):
+        self._is_stopping = is_stopping
 
     def sample(self, ts):
         now = self._clock()
-        result = {"load_pct": None, "freq_mhz": None, "scope": "device"}
+        result = {"load_pct": None, "scope": "device"}
+        if self._is_stopping():
+            return {**result, "error": "gpu_stopped"}
         if now < self._retry_at:
             return {**result, "error": "gpu_reconnecting"}
-        load_key, freq_key = self._load.key(now), self._freq.key(now)
-        if not (load_key or freq_key):
+        load_key = self._load.key(now)
+        if load_key is None:
             return {**result, "error": "gpu_unavailable"}
         try:
             if self._channel is None:
                 self._channel = self._factory(self.adb)
-            fields = self._channel.query(load_key, freq_key)
+            fields = self._channel.query(load_key, is_stopping=self._is_stopping)
+        except InterruptedError:
+            self.close()
+            return {**result, "error": "gpu_stopped"}
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.close()
             self._retry_at = self._clock() + 3.0
             reason = "gpu_timeout" if isinstance(error, TimeoutError) else "gpu_read_fail"
             return {**result, "error": reason}
 
-        if load_key:
-            parse = _busy_ratio if load_key == "kgsl_busy" else _percentage
-            result["load_pct"] = load = parse(fields.get(load_key, ""))
-            self._load.observe(now, load)
-            if load is not None:
-                result["load_source"] = load_key
-        if freq_key:
-            result["freq_mhz"] = freq = _frequency(fields.get(freq_key, ""),
-                                                  1e3 if freq_key == "pixel_khz" else 1e6)
-            self._freq.observe(now, freq)
-            if freq is not None:
-                result["freq_source"] = freq_key
-        if result["load_pct"] is None and result["freq_mhz"] is None:
+        parse = _busy_ratio if load_key == "kgsl_busy" else _percentage
+        result["load_pct"] = load = parse(fields.get(load_key, ""))
+        self._load.observe(now, load)
+        if load is None:
             result["error"] = "gpu_unavailable"
+        else:
+            result["load_source"] = load_key
         return result
 
     def close(self):

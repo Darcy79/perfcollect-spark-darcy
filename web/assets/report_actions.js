@@ -18,6 +18,40 @@
       return session;
     }).catch(function () { return null; });
   }
+  // Only the history page starts reads before ECharts runs. A direct link
+  // names exactly one report. With no link, filtering still chooses the report.
+  function linkedName() {
+    var match = window.location.hash.match(/^#name=(.+)$/);
+    try { return match ? decodeURIComponent(match[1]) : ''; }
+    catch (_) { return ''; }
+  }
+  function requestRows(name) {
+    return window.fetch('/api/report?view=charts&name=' + encodeURIComponent(name) + '&compact=1')
+      .then(function (response) { return response.json(); });
+  }
+  function requestRuns() {
+    return window.fetch('/api/runs').then(function (response) { return response.json(); });
+  }
+  var firstList, firstRows, firstName;
+  if (document.currentScript?.hasAttribute('data-history-entry') && window.location.protocol === 'http:') {
+    firstList = requestRuns();
+    firstName = linkedName();
+    if (firstName) firstRows = requestRows(firstName);
+    // Record early failures until report.js attaches its normal error handlers.
+    firstList.catch(function () {});
+    if (firstRows) firstRows.catch(function () {});
+  }
+  function readRuns() {
+    var list = firstList;
+    firstList = null;
+    return list || requestRuns();
+  }
+  function readRows(name) {
+    var rows = name === firstName && firstRows;
+    firstRows = null;
+    return rows || requestRows(name);
+  }
+
   var OFFLINE = '需要在本工具看板中打开报告，才能定位目录或下载 ZIP。';
   var pendingZips = new Map();
   var preparingText = '正在准备 ZIP…';
@@ -26,10 +60,12 @@
     if (!loc || loc.protocol !== 'http:' ||
         ['localhost', '127.0.0.1', '::1'].indexOf(loc.hostname) < 0 ||
         loc.pathname !== '/api/raw') return null;
-    var name = new URLSearchParams(loc.search || '').get('name');
+    var query = new URLSearchParams(loc.search || '');
+    var name = query.get('name');
     if (!name || !name.endsWith('.html') ||
         name.split(/[\\/]/).some(function (part) { return part === '..'; })) return null;
-    return name;
+    // 批次页可临时生成，目录和 ZIP 操作都应定位实际存在的主报告。
+    return query.get('batch') === '1' ? zipName(name) : name;
   }
 
   function zipName(name) { return name.replace(/\.html$/, '.jsonl'); }
@@ -125,6 +161,9 @@
   }
 
   window.PerfReportActions = {
+    linkedName: linkedName,
+    readRuns: readRuns,
+    readRows: readRows,
     offlineMessage: OFFLINE,
     reportNameFromLocation: reportNameFromLocation,
     bindZip: bindZip,

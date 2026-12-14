@@ -501,7 +501,7 @@ class TestReportCacheLru(unittest.TestCase):
                 f.write(_json.dumps({"t_ms": i * 500, "fps": {"fps": 60.0}}) + "\n")
             names.append(name)
         server = WebServer(port=0, output_dir=tmp)
-        server._report_cache_max = cache_max
+        server._report_cache.max_entries = cache_max
         handler_cls = server._make_handler()
         dummy = handler_cls.__new__(handler_cls)          # 不走 socket 初始化
 
@@ -510,23 +510,27 @@ class TestReportCacheLru(unittest.TestCase):
 
         return server, names, load
 
+    @staticmethod
+    def _cached_names(server):
+        return [os.path.basename(key[0]) for key in server._report_cache.entries]
+
     def test_lru_evicts_least_recently_used_only(self):
         server, names, load = self._server_with_reports(4, cache_max=3)
         rows = load(names[0])
         self.assertEqual(rows[0]["t_ms"], 0)
         load(names[1])
         load(names[2])
-        self.assertEqual(list(server._report_cache), names[:3])
+        self.assertEqual(self._cached_names(server), names[:3])
 
         load(names[0])                                     # 命中 → 提升为最近使用
-        self.assertEqual(list(server._report_cache)[-1], names[0])
+        self.assertEqual(self._cached_names(server)[-1], names[0])
 
         load(names[3])                                     # 超上限 → 只淘汰最久未使用的
-        self.assertEqual(len(server._report_cache), 3)
-        self.assertNotIn(names[1], server._report_cache)   # r1 最久未用，被淘汰
-        self.assertIn(names[0], server._report_cache)      # 热点保留（旧实现此处已被清空）
-        self.assertIn(names[2], server._report_cache)
-        self.assertIn(names[3], server._report_cache)
+        self.assertEqual(len(self._cached_names(server)), 3)
+        self.assertNotIn(names[1], self._cached_names(server))   # r1 最久未用，被淘汰
+        self.assertIn(names[0], self._cached_names(server))      # 热点保留（旧实现此处已被清空）
+        self.assertIn(names[2], self._cached_names(server))
+        self.assertIn(names[3], self._cached_names(server))
 
     def test_cache_hit_returns_same_object_and_invalidates_on_change(self):
         server, names, load = self._server_with_reports(1, cache_max=3)
@@ -538,7 +542,7 @@ class TestReportCacheLru(unittest.TestCase):
             f.write('{"t_ms": 0}\n{"t_ms": 500}\n')
         again = load(names[0])
         self.assertEqual(len(again), 2)
-        self.assertEqual(len(server._report_cache), 1)     # 同名只占一条
+        self.assertEqual(len(self._cached_names(server)), 1)     # 同名只占一条
 
     def test_bad_name_and_traversal_rejected(self):
         server, names, load = self._server_with_reports(1, cache_max=3)
@@ -546,14 +550,14 @@ class TestReportCacheLru(unittest.TestCase):
         self.assertEqual(load("x.txt")["error"], "bad name")
         self.assertEqual(load("../x.jsonl")["error"], "bad path")
         self.assertEqual(load("nope.jsonl")["error"], "no such file")
-        self.assertEqual(len(server._report_cache), 0)     # 非法/失败请求不污染缓存
+        self.assertEqual(len(self._cached_names(server)), 0)     # 非法/失败请求不污染缓存
 
 
 class TestRunsMetaCount(unittest.TestCase):
     """/api/runs 行数缓存对 meta 首行的处理（2026-08-26，v41 问题 2）。
 
     v41 起 jsonl 首行是 {"event":"meta","cores":N}，旧逻辑把它计入 points，
-    历史列表"采样点数"比真实多 1。修复后 points = 行数 - (首行为 meta ? 1 : 0)。
+    历史列表和详情都只统计采样点，跳过首行 meta 和采集期间的事件。
     """
 
     def _list_runs_for(self, files):
@@ -589,6 +593,17 @@ class TestRunsMetaCount(unittest.TestCase):
         })
         self.assertEqual(got["a/with_meta.jsonl"], 2)      # 3 行 - 1 meta
         self.assertEqual(got["b/without_meta.jsonl"], 2)   # 老数据无 meta，不受影响
+
+    def test_point_count_excludes_backend_and_switch_events_but_keeps_nested_fields(self):
+        got = self._list_runs_for({"android/events.jsonl": [
+            {"event": "meta", "platform": "android"},
+            {"ts": 1, "event": "cpu_backend"},
+            {"t_ms": 0, "cpu": {"event": "nested"}},
+            {"event": "target_switch", "t_ms": 500},
+            {"t_ms": 1000, "fps": {"fps": 0}},
+            {"ts": 2, "event": "cpu_backend"},
+        ]})
+        self.assertEqual(got, {"android/events.jsonl": 2})
 
     def test_meta_detection_tolerates_space_and_field_order(self):
         # 首行 JSON 含空格/字段序不同，也应正确识别为 meta

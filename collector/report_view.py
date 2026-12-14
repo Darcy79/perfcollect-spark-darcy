@@ -157,7 +157,7 @@ def read_report_facts(jsonl_path, html_path):
     )
 
 
-def enhance_served_report(html_text, jsonl_path, html_path):
+def enhance_served_report(html_text, jsonl_path, html_path, *, batch=False):
     """只增强服务响应，复用已有操作区，旧导出升级 ZIP 入口。"""
     # 图表库脚本中可能含有字符串 '</body>'。只有文档终止标签可作为注入点；
     # 若旧报告结构不完整，宁可原样返回，也不能破坏原有图表脚本。
@@ -176,7 +176,8 @@ def enhance_served_report(html_text, jsonl_path, html_path):
                            html_text, count=1, flags=re.I)
         closing = re.search(r"</body\s*>\s*</html\s*>\s*\Z", html_text, flags=re.I)
         return html_text[:closing.start()] + _MOTION_SCRIPT + html_text[closing.start():]
-    facts = read_report_facts(jsonl_path, html_path)
+    # 公共批次页自带设备与采集信息，不用 Android 行式口径重扫 JSONL。
+    facts = () if batch else read_report_facts(jsonl_path, html_path)
     context = "".join(
         "<span><em>" + escape(label) + "：</em>" + escape(str(value)) + "</span>"
         for label, value in facts)

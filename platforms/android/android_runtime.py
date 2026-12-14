@@ -93,6 +93,9 @@ class AndroidRuntime:
                     gpu = None
                 close_gpu = getattr(gpu, "close", None)
                 if callable(getattr(gpu, "sample", None)) and callable(close_gpu):
+                    set_stop_check = getattr(gpu, "set_stop_check", None)
+                    if callable(set_stop_check):
+                        set_stop_check(lambda session=self.session: session.is_stopping)
                     finalizers["gpu"] = close_gpu
                 else:
                     scheduled.pop("gpu")

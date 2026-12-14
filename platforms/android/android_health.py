@@ -14,7 +14,7 @@ def row_has_any_value(row):
             return True
         for field in (
             "fps", "cpu_total_pct", "cpu_proc_pct", "pss_kb", "vmrss_kb",
-            "rx_kbps", "tx_kbps", "temp_c", "load_pct", "freq_mhz",
+            "rx_kbps", "tx_kbps", "temp_c", "load_pct",
         ):
             if value.get(field) is not None:
                 return True
