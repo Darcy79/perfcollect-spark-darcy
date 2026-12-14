@@ -7,9 +7,9 @@ import unittest
 from platforms.android.android_aggregation import SampleAggregator
 from platforms.android.android_frame_history import restore_android_frame_intervals
 from platforms.android.android_sampling import android_record_sink, project_android_recording
-from capture_storage import report_detail_path
+from perfcollect.storage.capture_storage import report_detail_path
 from platform_capture import read_report_rows
-from sampling import MetricMailbox
+from perfcollect.capture.sampling import MetricMailbox
 
 
 def frames(stamps, gaps, *, layer="SurfaceView[test]#1", generation=1, flags=()):

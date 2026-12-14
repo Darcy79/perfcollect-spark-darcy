@@ -5,6 +5,7 @@ import sys
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+COLLECTOR_DIR = PROJECT_ROOT / "collector"
 
 
 def platform_root(name):

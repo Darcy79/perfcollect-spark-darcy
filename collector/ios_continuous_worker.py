@@ -21,7 +21,7 @@ def write(path, value):
 
 
 def validate_capture_request(request):
-    from ios_backend import validate_worker_policy
+    from perfcollect.adapters.ios.ios_backend import validate_worker_policy
     if (not isinstance(request,dict) or request.get('mode')!='capture' or request.get('target_mode')!='bundle_main' or
             {'selection','selected_process','pid','hosted_scene','receive_audit'} & request.keys()):
         raise ValueError('Public iOS worker requires direct bundle capture')
@@ -35,7 +35,7 @@ async def execute(request, emit, stop, on_selected, on_ready=None, *, await_star
         raise ValueError('Public iOS manual capture requires readiness acknowledgement')
     if not callable(on_selected):
         raise ValueError('Public iOS capture requires a durable target acknowledgement')
-    from ios_backend import verify_sources
+    from perfcollect.adapters.ios.ios_backend import verify_sources
     verify_sources(Path(request['ios_source']))
     from perfcollectios import activity_frame_probe as probe
     from perfcollectios.dvt_api import PmdDvtSDK, open_continuous_dvt
@@ -210,7 +210,7 @@ def main():
     else:
         bootstrap = _read_capture_request(sys.argv[1])
     sys.path.insert(0, str(Path(bootstrap['ios_source']) / 'src'))
-    from ios_backend import verify_sources
+    from perfcollect.adapters.ios.ios_backend import verify_sources
     verify_sources(Path(bootstrap['ios_source']))
     stopped, acknowledgements = threading.Event(), queue.Queue(maxsize=1)
     def controls():

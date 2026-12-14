@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from platforms.android import android_capture
 from platforms.android.android_network_state import snapshot_network_state
 from platforms.android.android_preparation import AndroidPreparation
-from capture_session import CaptureSession
+from perfcollect.capture.capture_session import CaptureSession
 
 
 def _dump(default, first="WIFI", second="CELLULAR"):

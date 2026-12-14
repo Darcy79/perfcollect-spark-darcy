@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import argparse
 import hashlib
 import http.client
+import importlib
 import importlib.util
 import json
 from pathlib import Path
@@ -29,6 +30,23 @@ def save(path, value):
         stream.write(encode(value))
 
 
+def _public_sources(source):
+    collector = source / 'collector'
+    sources = (
+        ('platform_capture', None), ('capture_storage', 'perfcollect.storage.capture_storage'),
+        ('web', 'perfcollect.workbench.web'), ('harmony_backend', 'perfcollect.adapters.harmonyos.harmony_backend'),
+    )
+    resolved = []
+    for name, qualified in sources:
+        if qualified is not None:
+            path = collector.joinpath(*qualified.split('.')).with_suffix('.py')
+            if path.is_file():
+                resolved.append((name, qualified, path))
+                continue
+        resolved.append((name, None, collector / (name + '.py')))
+    return resolved
+
+
 @contextmanager
 def public_modules(source):
     collector = source / 'collector'
@@ -36,9 +54,13 @@ def public_modules(source):
     sys.path.insert(0, str(collector)); sys.dont_write_bytecode = True
     try:
         loaded = []
-        for name in ('platform_capture', 'capture_storage', 'web'):
-            spec = importlib.util.spec_from_file_location('_hosted_public_' + name, collector / (name + '.py'))
-            module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        for name, qualified, path in _public_sources(source)[:3]:
+            if qualified is not None:
+                module = importlib.import_module(qualified)
+                require(Path(module.__file__).resolve() == path.resolve(), 'unexpected public module: ' + qualified)
+            else:
+                spec = importlib.util.spec_from_file_location('_hosted_public_' + name, path)
+                module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
             loaded.append(module)
         yield loaded
     finally:
@@ -62,8 +84,7 @@ def run(public_source, output):
     require(output.is_relative_to(ROOT / 'docs-local') and output != ROOT / 'docs-local',
             'output must be a new directory under this repository docs-local')
     require(not output.is_relative_to(source), 'public project is read-only')
-    source_files = [source / 'collector' / name for name in (
-        'platform_capture.py', 'capture_storage.py', 'web.py', 'harmony_backend.py')]
+    source_files = [path for _, _, path in _public_sources(source)]
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files}
     output.mkdir(parents=True, exist_ok=False)
     history_root = output / 'history'; history_root.mkdir()

@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "collector"))
 
-from device_info import parse_device_info, probe_device_info
+from platforms.android.discovery.device_info import parse_device_info, probe_device_info
 
 
 def device_output(sdk_release="13", prop="", bootconfig="", cmdline="", *,
@@ -53,7 +53,7 @@ class AndroidNominalRamTests(unittest.TestCase):
             ("", "", "foo.androidboot.ddr_size=8GB"),
         ):
             with self.subTest(prop=prop, boot=boot, cmd=cmd):
-                with patch("device_specs._read", return_value={
+                with patch("perfcollect.devices.device_specs._read", return_value={
                     "android:MODEL-A": {"ram_gb": 8, "source": "https://example.test/spec"}
                 }) as catalog:
                     info = parse_device_info(device_output(prop=prop, bootconfig=boot, cmdline=cmd))

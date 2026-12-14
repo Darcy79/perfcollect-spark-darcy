@@ -1,13 +1,24 @@
 """Exercise the actual one-shot Java entrypoint with Android API fixtures."""
+import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 
-_JAVAC = shutil.which("javac")
-_JAVA = shutil.which("java")
+# CI also discovers this test with only collector on PYTHONPATH.
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from tools.checks.dev_environment import find_jdk_bin
+
+
+_JDK_BIN = find_jdk_bin()
+_EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+_JAVAC = _JDK_BIN / f"javac{_EXE_SUFFIX}" if _JDK_BIN is not None else None
+_JAVA = _JDK_BIN / f"java{_EXE_SUFFIX}" if _JDK_BIN is not None else None
 _PROBE = Path(__file__).resolve().parents[1] / "probes" / "PerfCollectAdvertisedRam.java"
 _ANDROID_CLASSES = {
     "android/content/Context.java": "package android.content; public class Context {}",

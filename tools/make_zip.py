@@ -11,7 +11,7 @@
 打包使用仓内已审核的 EXE，不在打包过程中自动编译或发布。
 
 包内不含：采集数据（collector/output/）、本机缓存、内部文档（AGENTS/CHANGELOG/
-评估报告/需求梳理等）、打包脚本自身。
+评估报告/需求梳理等）、测试目录、打包脚本自身。
 """
 
 import hashlib
@@ -37,7 +37,7 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 打进分发包的顶层目录 / 文件（相对项目根）
-INCLUDE_DIRS = ["collector", "web", "sdk", "tests", "platforms/android",
+INCLUDE_DIRS = ["collector", "web", "sdk", "platforms/android",
                 "platforms/ios/src", "platforms/ios/native", "platforms/ios/deployment",
                 "platforms/harmonyos/src"]
 INCLUDE_FILES = [
@@ -61,7 +61,7 @@ LAUNCHER_PINS = os.path.join(ROOT, "tools", "desktop_launcher", "artifact-pins.j
 # 排除规则
 EXCLUDE_DIRS = {
     "docs-local", ".venv-ios", ".venv-ios-wireless", ".uv-cache", "probe-output", "work-pycache",
-    "__pycache__", "output", ".git", ".github", "share", "build", "dist",
+    "__pycache__", "tests", "output", ".git", ".github", "share", "build", "dist",
     "packaging", "staging", "installer_output", ".venv", "venv", ".idea",
 }
 EXCLUDE_FILES = {
@@ -280,7 +280,7 @@ def main():
     low = check_integrity([ROOT, os.path.join(ROOT, "PerfCollect.exe")])
     if low:
         raise SystemExit("以下对象是低完整性，打出来的包会被 Windows 拦截：" + "、".join(low) +
-                         "\n请先运行： powershell -NoProfile -ExecutionPolicy Bypass -File tools\\fix_integrity.ps1")
+                         "\n请先运行： powershell -NoProfile -ExecutionPolicy Bypass -File tools\\checks\\fix_integrity.ps1")
 
     version = args.version or detect_version()
     out_dir = args.out or os.path.join(ROOT, "share")

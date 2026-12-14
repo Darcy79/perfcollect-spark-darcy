@@ -1,8 +1,8 @@
 [
-  "metric_contract.js",
-  "chart_viewport.js",
+  "charts/metric_contract.js",
+  "charts/chart_viewport.js",
   "app.js",
-  "dashboard_controls.js",
-  "platform_charts.js",
-  "report_model.js"
+  "components/dashboard_controls.js",
+  "charts/platform_charts.js",
+  "history/report_model.js"
 ]

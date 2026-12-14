@@ -189,7 +189,7 @@ class BundleTests(unittest.TestCase):
                             for point in points if point['source']!='network'))
         sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'collector'))
         try:
-            from ios_continuous_points import PointAdmission
+            from perfcollect.adapters.ios.ios_continuous_points import PointAdmission
             req=request()
             req['continuous']['duration_s']=3
             target={**network[0]['target'],'process_instance':None}

@@ -9,12 +9,12 @@ from platforms.android.android_backend import create_process_collectors
 from platforms.android.android_preparation import AndroidConnection, AndroidPreparation
 from platforms.android.android_sampling import android_record_sink, sample_android_metric_once
 from platforms.android.android_stop import AndroidCaptureSession, AndroidTargetContext
-from jsonl_writer import JsonlWriter
-from metrics.network import DeviceNetworkCollector
-from metrics.thermal import BATTERY_TEMP_COMMAND, DUMPSYS_TEMP_COMMAND, ThermalCollector
-from sample_recording import SampleRecording, finish_sample_recording
-from sampling import MetricMailbox
-from target_switcher import TargetSwitcher
+from perfcollect.storage.jsonl_writer import JsonlWriter
+from platforms.android.metrics.network import DeviceNetworkCollector
+from platforms.android.metrics.thermal import BATTERY_TEMP_COMMAND, DUMPSYS_TEMP_COMMAND, ThermalCollector
+from perfcollect.storage.sample_recording import SampleRecording, finish_sample_recording
+from perfcollect.capture.sampling import MetricMailbox
+from perfcollect.capture.target_switcher import TargetSwitcher
 
 
 def counters(**interfaces):

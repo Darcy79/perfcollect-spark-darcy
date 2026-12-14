@@ -81,13 +81,13 @@ def check(root: Path = ROOT) -> tuple[list[str], dict]:
         mentioned: set[str] = set()
     else:
         mentioned = set(re.findall(
-            r"(?:src/perfcollectharmony|tools)/[A-Za-z_]\w*\.py", section.group(1)))
+            r"(?:src/perfcollectharmony|tools(?:/[A-Za-z_]\w*)?)/[A-Za-z_]\w*\.py", section.group(1)))
         for path in sorted(mentioned):
             if not (root / path).is_file():
                 errors.append(f"README 目录结构列出不存在的文件：{path}")
-    actual = {path.relative_to(root).as_posix()
-              for folder in (root / "src/perfcollectharmony", root / "tools")
-              if folder.is_dir() for path in folder.glob("*.py")}
+    actual = {path.relative_to(root).as_posix() for path in (root / "src/perfcollectharmony").glob("*.py")}
+    actual.update(path.relative_to(root).as_posix() for path in (root / "tools").glob("*.py"))
+    actual.update(path.relative_to(root).as_posix() for path in (root / "tools").glob("*/*.py"))
     hints = sorted(actual - mentioned)
     return errors, {"versions": versions, "test_count": count, "unlisted": hints}
 

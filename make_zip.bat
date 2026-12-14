@@ -10,7 +10,7 @@ echo.
 
 rem --- 发布前体检：Codex 沙箱可能给目录/exe 打上 Low 完整性标签，
 rem     低完整的 exe 会被 SmartScreen 拦下，这里先体检并自动修复 ---
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\fix_integrity.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\checks\fix_integrity.ps1"
 if errorlevel 1 (
   echo [ERROR] 完整性体检未通过，已中止打包。
   pause

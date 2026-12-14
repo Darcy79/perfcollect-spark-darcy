@@ -14,9 +14,9 @@ from platforms.android.android_preparation import AndroidConnection, AndroidPrep
 from platforms.android.android_runtime import AndroidRuntime
 from platforms.android.android_sampling import android_record_sink, sample_android_metric_once
 from platforms.android.android_stop import AndroidCaptureSession, AndroidTargetContext
-from jsonl_writer import JsonlWriter
-from sample_recording import SampleRecording, finish_sample_recording
-from sampling import MetricMailbox, SamplerScheduler
+from perfcollect.storage.jsonl_writer import JsonlWriter
+from perfcollect.storage.sample_recording import SampleRecording, finish_sample_recording
+from perfcollect.capture.sampling import MetricMailbox, SamplerScheduler
 
 
 def prepare(adb, gpu):

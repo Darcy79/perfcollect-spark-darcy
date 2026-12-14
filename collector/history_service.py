@@ -6,7 +6,7 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 from desktop_runtime import publish_ready
-from web import WebServer, same_origin_ok
+from perfcollect.workbench.web import WebServer, same_origin_ok
 
 
 class HistoryLeases:

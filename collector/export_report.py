@@ -25,12 +25,12 @@ import re
 from datetime import datetime
 from html import escape
 
-from dashboard_assets import dashboard_script
-from capture_storage import report_detail_path
-from network_traffic import android_network_totals
-from data_health import scan_rows, health_summary
-from report_view import report_display_name
-from timeline_annotations import AnnotationStore
+from perfcollect.workbench.dashboard_assets import dashboard_asset, dashboard_script
+from perfcollect.storage.capture_storage import report_detail_path
+from perfcollect.metrics.network_traffic import android_network_totals
+from perfcollect.metrics.data_health import scan_rows, health_summary
+from perfcollect.reports.report_view import report_display_name
+from perfcollect.history.timeline_annotations import AnnotationStore
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(SCRIPT_DIR, "..", "web")
@@ -267,12 +267,12 @@ def export_html(rows, out_path, events=None, annotations=None, csv_failed=False)
             '<span style="opacity:.6;">（自动检测，仅供参考——单点高不等于全程异常）</span>'
             '</div>'
         )
-    echarts = read(os.path.join(ASSETS_DIR, "echarts.min.js"))
+    echarts = read(dashboard_asset(ASSETS_DIR, "echarts.min.js"))
     appjs = re.sub(r'</script', r'<\\/script', dashboard_script(ASSETS_DIR), flags=re.I)
-    actionsjs = read(os.path.join(ASSETS_DIR, "report_actions.js"))
-    motionjs = read(os.path.join(ASSETS_DIR, "report_page_motion.js"))
-    style = read(os.path.join(ASSETS_DIR, "style.css"))
-    motionstyle = read(os.path.join(ASSETS_DIR, "report_page_motion.css"))
+    actionsjs = read(dashboard_asset(ASSETS_DIR, "report_actions.js"))
+    motionjs = read(dashboard_asset(ASSETS_DIR, "report_page_motion.js"))
+    style = read(dashboard_asset(ASSETS_DIR, "style.css"))
+    motionstyle = read(dashboard_asset(ASSETS_DIR, "report_page_motion.css"))
     data = script_safe_json(rows, ensure_ascii=False)
     # 自动探测同目录事件文件 <name>.events.jsonl（logcat 标注层）
     if events is None:

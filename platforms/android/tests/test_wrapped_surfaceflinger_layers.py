@@ -7,11 +7,11 @@ from platforms.android.android_backend import create_target_collectors
 from platforms.android.android_queries import AndroidQueries
 from platforms.android.android_runtime import AndroidRuntime
 from platforms.android.android_targets import AndroidTargetQueries
-from adb import Adb
-from adb_fps import FpsShell
-from fps_probe import FpsProbe
-from probe import pick_game_layer
-from sf_layers import parse_layer_name
+from platforms.android.connection.adb import Adb
+from platforms.android.connection.adb_fps import FpsShell
+from platforms.android.runtime.fps_probe import FpsProbe
+from platforms.android.target.probe import pick_game_layer
+from platforms.android.target.sf_layers import parse_layer_name
 
 
 PACKAGE = "com.tencent.mm"
@@ -91,7 +91,7 @@ class WrappedSurfaceFlingerTests(unittest.TestCase):
         self.assertEqual(adb.shell(ARGS), LATENCY)
         self.assertEqual(shlex.split(" ".join(adb._run.call_args.args[0][1:])), ARGS)
         process = Mock()
-        with patch("adb_fps.subprocess.Popen", return_value=process), patch("adb_fps.threading.Thread"):
+        with patch("platforms.android.connection.adb_fps.subprocess.Popen", return_value=process), patch("platforms.android.connection.adb_fps.threading.Thread"):
             channel = FpsShell(["adb"])
         marker = channel.token + "_1"
         lines = [(marker + "_begin\n").encode(), LATENCY.encode(), (marker + "_end:0\n").encode()]
@@ -107,9 +107,9 @@ class WrappedSurfaceFlingerTests(unittest.TestCase):
         frame = {"v": 1, "kind": "sample", "token": token, "seq": 1, "base_seq": 0,
                  "t0_ns": "2", "t1_ns": "3",
                  "parts": [line.hex() for line in LATENCY.encode().splitlines(keepends=True)]}
-        with patch("fps_probe.probe_artifact_kind", return_value="native_c"), \
-                patch("fps_probe.uuid.uuid4", return_value=SimpleNamespace(hex=token)), \
-                patch("fps_probe.subprocess.Popen") as popen, patch("fps_probe.threading.Thread"), \
+        with patch("platforms.android.runtime.fps_probe.probe_artifact_kind", return_value="native_c"), \
+                patch("platforms.android.runtime.fps_probe.uuid.uuid4", return_value=SimpleNamespace(hex=token)), \
+                patch("platforms.android.runtime.fps_probe.subprocess.Popen") as popen, patch("platforms.android.runtime.fps_probe.threading.Thread"), \
                 patch.object(FpsProbe, "_receive", side_effect=[ready, frame]):
             probe = FpsProbe(Mock(_base=["adb"]), "probe.elf", LAYER)
             command = shlex.split(popen.call_args.args[0][-1])

@@ -6,7 +6,18 @@
 
 ## 源码目录
 
-公共工作台从根目录的 `PerfCollect.exe` 启动。`collector/` 提供公共会话、后端桥接和存储，`web/` 提供三端共用的交互和图表。`platforms/android/` 放置 Android 后端与会话实现，原 `collector/android_*.py` 模块名兼容既有调用；底层探针与指标仍可在 `collector/probes/`、`collector/metrics/` 找到。`platforms/harmonyos/src/perfcollectharmony/` 是内置鸿蒙采集库。`platforms/ios/` 提供 iOS 集成源码，显式配置的开发路径优先。历史数据继续由公共工作台从 `collector/output/` 读取。
+双击项目根目录的 `PerfCollect.exe` 启动工作台。配置和本机缓存保留在 `collector/`，历史数据从 `collector/output/` 读取。
+
+| 功能 | 源码位置 |
+|---|---|
+| 桌面、命令行与独立历史服务 | `collector/desktop.py`、`collector/main.py`、`collector/history_service.py` |
+| 中台 | `collector/perfcollect/` 下的工作台、平台适配、采集、指标、存储、历史、导出与设备信息模块 |
+| Android | `platforms/android/src/perfcollectandroid/`，设备端探针在 `platforms/android/probes/` |
+| iOS、HarmonyOS | `platforms/ios/src/perfcollectios/`、`platforms/harmonyos/src/perfcollectharmony/` |
+| 公共页面与图表 | `web/index.html`、`web/report.html`、`web/assets/` |
+| 开发与验证 | `tools/` 为工程工具，`tests/` 为跨端验收，各平台另有独立测试。用户分发包不含测试目录。 |
+
+Android 的 `collector/android_*.py` 保留旧导入入口。iOS 使用显式配置的开发路径时，该路径优先。
 
 设备别名可以保存在本机 `collector/device_models.local.json`（JSON 对象，型号代码映射到显示名）；设备返回的市场名优先，缺少别名时显示型号。真机录制用于本地回归。发布前可运行 `python tools/check_public_inputs.py --staged` 检查暂存内容，或用 `--zip` 检查分发包。本机隐私词表位于 `docs-local/privacy-review/private-terms.json`，格式为 JSON 字符串数组。
 
@@ -97,7 +108,7 @@ CSV 和 HTML 继续使用原有统计口径。历史看板不会将旁车列成�
 不同时间域，`device_to_host_anchor=null` 表示尚无时钟校准。`buffer_no_overlap`
 表示前后缓冲无交集，不能据此推算丢帧数；`omitted_frames` 仅统计批次容量截断。
 停止记录中的 `unfinished_workers` 非空表示有查询未在停止等待预算内完成。
-分析程序可用 `collector/sample_recording.py` 的 `iter_samples()` 逐条读取。
+分析程序可用 `collector/perfcollect/storage/sample_recording.py` 的 `iter_samples()` 逐条读取。
 
 当前回归基线：Python 636 项、JS 320 断言，前端资源 v116。
 
@@ -147,13 +158,13 @@ uv run --no-project python main.py --web --probe-interval 1
 uv run --no-project python main.py --web --cpu-probe <产物路径>
 ```
 
-自研源码为 `collector/probes/perfcollect_cpu_probe.c`，内置正式产物位于
-`collector/probes/bin/`，随源码/zip提供。使用官方NDK r30构建，运行端不需要NDK或JDK：
+自研源码为 `platforms/android/probes/src/perfcollect_cpu_probe.c`，内置正式产物位于
+`platforms/android/probes/bin/`，随源码/zip提供。使用官方NDK r30构建，运行端不需要NDK或JDK：
 
 ```powershell
 # 在项目根运行，两个ABI分别构建；正式构建不要传--test-root
-uv run --no-project python collector/probes/build_native_cpu_probe.py --ndk "<NDK目录>" --abi arm64-v8a --output collector/probes/bin/perfcollect_cpu_arm64-v8a.elf
-uv run --no-project python collector/probes/build_native_cpu_probe.py --ndk "<NDK目录>" --abi armeabi-v7a --output collector/probes/bin/perfcollect_cpu_armeabi-v7a.elf
+uv run --no-project python platforms/android/probes/build_native_cpu_probe.py --ndk "<NDK目录>" --abi arm64-v8a --output platforms/android/probes/bin/perfcollect_cpu_arm64-v8a.elf
+uv run --no-project python platforms/android/probes/build_native_cpu_probe.py --ndk "<NDK目录>" --abi armeabi-v7a --output platforms/android/probes/bin/perfcollect_cpu_armeabi-v7a.elf
 ```
 
 Java对照源码和构建脚本仍保留，需JDK及Android SDK Build Tools，不默认提供DEX。

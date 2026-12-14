@@ -1,8 +1,8 @@
 """PerfCollect CLI and public workspace bootstrap."""
 import argparse
 from pathlib import Path
-from capture_timing import resolve_capture_timing
-from sampling_config import MIN_ANDROID_INTERVAL_S
+from perfcollect.capture.capture_timing import resolve_capture_timing
+from perfcollect.capture.sampling_config import MIN_ANDROID_INTERVAL_S
 
 
 def main(_prepared_web=None, _prepared_serial=None):
@@ -43,7 +43,7 @@ def main(_prepared_web=None, _prepared_serial=None):
         ap.error("端口必须在0~65535之间")
     # 启动工作台不依赖采集配置、ADB或手机；选择连接后才校验采集参数。
     if args.web and not args.auto and not args.show_foreground and _prepared_web is None:
-        from workspace import run_workspace
+        from perfcollect.workbench.workspace import run_workspace
         return run_workspace(args, lambda web, selected: main(web, selected))
     from android_capture import run_android_capture
     return run_android_capture(args, ap.error, _prepared_web, _prepared_serial)

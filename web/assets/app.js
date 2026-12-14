@@ -3272,7 +3272,7 @@
   // 背景：run 20260911_162353 因主机 adb 通道瞬时失败，63 个采样点里 51 点取不到 FPS，
   // 而报告只呈现"曲线空白"——看不出缺了多少、为什么缺、缺在哪一段，只能人工反查设备日志。
   // 这里逐指标统计无值点（错误码分布 = 缺数原因）与连续缺数区间，报告顶部明示；
-  // computeCompleteness 为纯函数，导出供 tests/test_nearest_cat.js 断言。
+  // computeCompleteness 为纯函数，导出供 tests/frontend/test_nearest_cat.js 断言。
   var COMPLETENESS_METRICS = [
     { key: 'fps', label: 'FPS',
       get: function (r) { return r.fps ? r.fps.fps : null; },
@@ -3785,7 +3785,7 @@
   // ECharts 类目轴中找不到对应值会静默不渲染（大部分事件线丢失）。
   // 改为二分找最近采样点，保证标注线一定落在曲线窗口内。
   // v40：抽成纯函数并导出（window.PerfCharts.nearestCat），便于脱离浏览器做边界断言
-  // （见 tests/test_nearest_cat.js）。times 必须是递增的 t_ms 数组。
+  // （见 tests/frontend/test_nearest_cat.js）。times 必须是递增的 t_ms 数组。
   // 返回类目轴取值（秒，1 位小数）；times 为空或 ms 无效返回 null。
   function nearestCat(times, ms) {
     if (ms == null || !times || !times.length) return null;
@@ -4011,7 +4011,7 @@
     renderAnnotationList: renderAnnotationList,
     renderLabelTimeline: renderLabelTimeline,
     annotationMarkAreas: annotationMarkAreas,
-    nearestCat: nearestCat,   // 纯函数，导出供 tests/test_nearest_cat.js 断言
+    nearestCat: nearestCat,   // 纯函数，导出供 tests/frontend/test_nearest_cat.js 断言
     pixelToIdx: pixelToIdx,   // v66：grid-aware 像素 → 显示索引（纯函数，供回归测试）
     idxToPixel: idxToPixel,   // v66：显示索引 → grid 内像素（与 pixelToIdx 同一套数学）
     timeToCategoryIndex: timeToCategoryIndex, // v99：Label 时间 → 连续类目索引

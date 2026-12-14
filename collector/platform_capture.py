@@ -88,7 +88,7 @@ class BatchReceiver:
         self.admission = None
         self.public_file_limit = None
         if capacity_profile == IOS_CONTINUOUS_PROFILE:
-            from ios_continuous_contract import validate_request, public_event_ceiling
+            from perfcollect.adapters.ios.ios_continuous_contract import validate_request, public_event_ceiling
             self.continuous_request = validate_request(continuous_request)
             policy = self.continuous_request['continuous']
             if policy['run_id'] != session_id:
@@ -181,7 +181,7 @@ class BatchReceiver:
             raise ValueError("session_info must be first and unique")
         pending_admission = None
         if kind=='diagnostic' and payload.get('kind')=='ios_sidecar_status_v1':
-            from ios_continuous_contract import SIDECAR_POINT_LIMITS
+            from perfcollect.adapters.ios.ios_continuous_contract import SIDECAR_POINT_LIMITS
             source=payload.get('source')
             observed=self.temperature_count if source=='temperature' else self.network_count
             if (self.platform!='ios' or self.admission is None or
@@ -192,17 +192,17 @@ class BatchReceiver:
                 raise ValueError('Invalid iOS sidecar capacity status')
         network_clock=None
         if kind=='diagnostic' and payload.get('kind')=='ios_network_state_v1':
-            from ios_network_state import validate
+            from perfcollect.adapters.ios.ios_network_state import validate
             if self.platform!='ios' or self.admission is None:raise ValueError('Network requires a bound iOS session')
             network_clock=validate(payload.get('observation'),self.network_count,self.network_clock)
         temperature_clock=None
         if kind=='diagnostic' and payload.get('kind')=='ios_temperature_point_v1':
-            from ios_temperature import validate_payload
+            from perfcollect.adapters.ios.ios_temperature import validate_payload
             if self.platform!='ios' or self.admission is None:raise ValueError('Temperature requires a bound iOS session')
             temperature_clock=validate_payload(payload,self.session_id,self.admission.target,
                                                self.temperature_count,self.temperature_clock)
         if kind == 'session_info' and self.continuous_request is not None:
-            from ios_continuous_points import PointAdmission
+            from perfcollect.adapters.ios.ios_continuous_points import PointAdmission
             if payload.get('target_resolution_failed') is not True:
                 pending_admission = PointAdmission(self.continuous_request, payload.get('selected_target') or {})
         if kind == "session_end":
@@ -341,7 +341,7 @@ class BatchReceiver:
                             ("value", "unit", "scope", "source", "semantic_status", "quality")):
                         raise ValueError("missing metric semantics")
                     if 'view' in metric:
-                        from metric_registry import validate_view
+                        from perfcollect.metrics.metric_registry import validate_view
                         validate_view(metric['view'])
                 ids.append(sid)
         if self.continuous_request is not None and kind == 'sample_batch':
@@ -458,26 +458,26 @@ def read_report_rows(path, *, verify_evidence=True, chart_view=False):
             if chart_view:
                 if verify_evidence:
                     raise ValueError('完整证据校验需要原始报告行')
-                from platform_export import chart_report_rows
+                from perfcollect.reports.platform_export import chart_report_rows
                 rows = chart_report_rows(read_events(path), compact=compact)
             else:
                 rows = list(read_events(path))
             if not chart_view and rows[0].get("platform") == "harmonyos":
-                from platform_live import harmony_cpu_device
+                from perfcollect.capture.platform_live import harmony_cpu_device
                 rows[0]["device_info"] = harmony_cpu_device(rows[0].get("device_info"),
                     (s for row in rows for s in row.get("payload", {}).get("samples", [])))
             if rows[0].get("platform") == "ios":
-                from platform_live import device_cpu_observation
+                from perfcollect.capture.platform_live import device_cpu_observation
                 rows[0]["device_info"] = device_cpu_observation(rows[0].get("device_info"),
                     (sample for row in rows for sample in row.get("payload", {}).get("samples", [])),
                     chart_templates=rows[0]['chart_metric_templates'] if compact else None)
-            from platform_evidence import pending_chart_verification, requires_archive
+            from perfcollect.storage.platform_evidence import pending_chart_verification, requires_archive
             if requires_archive(rows):
-                from platform_evidence import evidence_status
+                from perfcollect.storage.platform_evidence import evidence_status
                 rows[0]['evidence_status'] = (evidence_status(path, rows) if verify_evidence
                                               else pending_chart_verification())
             return rows
         stream.seek(0)
         rows = [json.loads(line) for line in stream if line.strip()]
-    from builtin_platforms import restore_legacy_report_rows
+    from perfcollect.adapters.builtin_platforms import restore_legacy_report_rows
     return restore_legacy_report_rows(path, rows)

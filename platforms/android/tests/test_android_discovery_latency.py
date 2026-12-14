@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from platforms.android.android_discovery import AndroidDiscovery, prepare_device
-from adb import AdbError
+from platforms.android.connection.adb import AdbError
 
 
 def endpoint(serial, transport="usb", state="device"):

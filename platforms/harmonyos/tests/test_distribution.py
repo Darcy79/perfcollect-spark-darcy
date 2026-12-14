@@ -19,6 +19,12 @@ class DistributionTests(unittest.TestCase):
                     self.assertEqual(entry['sha256'],hashlib.sha256(data).hexdigest())
                     self.assertEqual(entry['bytes'],len(data))
                 self.assertIn('PerfCollectHarmony/tools/dashboard.py',names)
+                for category, name in (
+                    ('diagnostics', 'inspect_app_labels.py'), ('validation', 'replay_harmony.py'),
+                    ('research', 'preview_incremental.py'), ('benchmarks', 'compare_batch_profiles.py'),
+                ):
+                    self.assertIn('PerfCollectHarmony/tools/' + name, names)
+                    self.assertIn(f'PerfCollectHarmony/tools/{category}/{name}', names)
                 self.assertTrue(all(not any(segment in name.split('/') for segment in ('docs-local','probe-output','collector','.git','.github','__pycache__','.codex','.agents')) for name in names))
                 self.assertFalse(any(name.endswith('AGENTS.md') for name in names))
 

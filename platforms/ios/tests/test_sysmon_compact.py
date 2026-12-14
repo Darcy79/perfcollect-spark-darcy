@@ -1,4 +1,4 @@
-"""Native Sysmon equivalence on synthetic DATA, with opt-in local replay."""
+"""Native Sysmon equivalence on synthetic DATA and available local recordings."""
 import base64
 import json
 import os
@@ -23,8 +23,9 @@ from pymobiledevice3.dtx.ns_types import NSMutableArray
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_REPLAY = 'PERFCOLLECT_IOS_LOCAL_SYSMON_FIXTURE'
-# 真机快照，仅本机保留；CI 没有该文件时跳过，不当作失败。
+# Only these reviewed recordings are considered for automatic local replay.
 PRIVATE_BATCH = ROOT / 'fixtures/sysmon-three-snapshot-large-20261106.json'
+PRIVATE_STOP_TAIL = ROOT / 'fixtures/sysmon-stop-tail-20261106.json'
 SELECTED_PID, SERVICE_PID = 42, 84
 SERVICE_IDENTITY = {'uniqueID': 601, 'startAbsTime': 120}
 PROCESS_ATTRIBUTES = ('pid', 'uniqueID', 'startAbsTime', 'cpuUsage', 'physFootprint', 'memResidentSize',
@@ -127,23 +128,57 @@ class NativeSysmonTests(unittest.TestCase):
         self.assertEqual(decoder.receipt()['native_packets'], 2)
         self.assertEqual(decoder.receipt()['fallback_packets'], 0)
 
-    @unittest.skipUnless(os.environ.get(LOCAL_REPLAY), f'Set {LOCAL_REPLAY} to opt in to local device DATA')
     def test_optional_local_original_data_matches_sdk(self):
-        fixture = json.loads(Path(os.environ[LOCAL_REPLAY]).read_bytes())
+        if LOCAL_REPLAY in os.environ:
+            fixtures = [Path(os.environ[LOCAL_REPLAY])]
+        else:
+            fixtures = []
+            for path in (PRIVATE_BATCH, PRIVATE_STOP_TAIL):
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    continue
+                fixtures.append(path)
+            if not fixtures:
+                self.skipTest('No known local original Sysmon DATA fixture is present')
+
+        for path in fixtures:
+            with self.subTest(fixture=path.name):
+                self.check_original_fixture(path)
+
+    def check_original_fixture(self, path):
+        try:
+            fixture = json.loads(path.read_bytes())
+        except OSError:
+            self.fail('Unable to read local Sysmon fixture')
+        except ValueError:
+            self.fail('Invalid JSON in local Sysmon fixture')
+        self.assertTrue(type(fixture) is dict, 'Local Sysmon fixture must be a JSON object')
         pid = fixture.get('pid', fixture.get('selected_pid'))
+        self.assertTrue(type(pid) is int and pid > 0, 'Local fixture must identify the selected PID')
+        keys = [key for key in ('initial_DATA_base64', 'batch_DATA_base64') if key in fixture]
+        self.assertTrue(keys, 'Local fixture must contain original Sysmon DATA')
+
         decoder = CompactSysmon([pid])
-        keys = ('initial_DATA_base64', 'batch_DATA_base64')
-        count = 0
+        target_found = False
         for key in keys:
-            if key not in fixture:
-                continue
             with self.subTest(packet=key):
-                wire = base64.b64decode(fixture[key], validate=True)
+                try:
+                    wire = base64.b64decode(fixture[key], validate=True)
+                    original = _decode_packet('data', wire)
+                except Exception:
+                    raise self.failureException('Invalid encoded Sysmon DATA in local fixture') from None
+                rows = original if isinstance(original, list) else [original]
+                self.assertTrue(rows and all(isinstance(row, dict) for row in rows), 'Invalid Sysmon row shape')
+                for row in rows:
+                    processes = row.get('Processes', {})
+                    self.assertTrue(isinstance(processes, dict), 'Invalid Sysmon process map')
+                    target_found |= pid in processes or str(pid) in processes
                 kept = decoder.project(wire)
                 self.assertIsNotNone(kept, decoder.receipt())
-                self.assertEqual(encode(kept), encode(reduced(_decode_packet('data', wire), [pid])))
-                count += 1
-        self.assertGreater(count, 0, 'Local fixture must contain original Sysmon DATA')
+                self.assertTrue(encode(kept) == encode(reduced(original, [pid])),
+                                'Native Sysmon projection differs from SDK')
+        self.assertTrue(target_found, 'Selected PID is absent from the original Sysmon DATA')
 
     def test_synthetic_projection_evidence_identity_windows_and_overhead_match(self):
         declared = [{'pid': SERVICE_PID, 'role': 'collector_service', 'label': 'offline fixture',

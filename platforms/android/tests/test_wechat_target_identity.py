@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from platforms.android.android_queries import AndroidQueries
 from platforms.android.android_runtime import AndroidRuntime
 from platforms.android.android_targets import AndroidTargetQueries
-from probe import parse_ps_candidates, parse_vmrss_kb, pick_game_layer
+from platforms.android.target.probe import parse_ps_candidates, parse_vmrss_kb, pick_game_layer
 
 
 WECHAT = "com.tencent.mm"

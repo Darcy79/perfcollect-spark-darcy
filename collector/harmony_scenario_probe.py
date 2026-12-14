@@ -218,7 +218,7 @@ def main(argv=None):
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args(argv)
-    from harmony_backend import HarmonyBackend
+    from perfcollect.adapters.harmonyos.harmony_backend import HarmonyBackend
     root = Path(__file__).resolve().parents[1]/'docs-local'/('harmony-scenario-'+datetime.now().strftime('%Y%m%d_%H%M%S')+'-'+secrets.token_hex(3))
     probe = ScenarioProbe(HarmonyBackend(), root)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), handler_for(probe, secrets.token_urlsafe(24)))

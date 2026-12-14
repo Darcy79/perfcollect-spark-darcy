@@ -13,13 +13,13 @@ from platforms.android import android_capture
 from platforms.android.android_preparation import AndroidPreparation
 from platforms.android.android_sampling import project_android_recording
 from platforms.android.android_stop import AndroidCaptureSession
-from adb import AdbError
-from capture_storage import compress_closed_file, existing_sample_detail, open_detail_text, report_detail_path
-from metrics.fps import FpsCollector
-from metrics.mem import MemCollector
-from metrics.network import NetworkCollector
-from metrics.thermal import ThermalCollector
-from report_outputs import ArtifactResult, ReportExportResult
+from platforms.android.connection.adb import AdbError
+from perfcollect.storage.capture_storage import compress_closed_file, existing_sample_detail, open_detail_text, report_detail_path
+from platforms.android.metrics.fps import FpsCollector
+from platforms.android.metrics.mem import MemCollector
+from platforms.android.metrics.network import NetworkCollector
+from platforms.android.metrics.thermal import ThermalCollector
+from perfcollect.reports.report_outputs import ArtifactResult, ReportExportResult
 
 
 class AndroidDataCorrectnessTests(unittest.TestCase):

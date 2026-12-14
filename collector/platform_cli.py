@@ -9,9 +9,9 @@ import threading
 import uuid
 from datetime import datetime
 
-from capture_storage import capture_paths
+from perfcollect.storage.capture_storage import capture_paths
 from platform_capture import BatchReceiver, read_events
-from run_lock import CaptureRunLock
+from perfcollect.storage.run_lock import CaptureRunLock
 
 
 def main(argv=None):
@@ -65,9 +65,9 @@ def main(argv=None):
             adapter.collect(request, receiver.emit, stop)
         if not receiver.ended:
             raise RuntimeError("缺少终态，采集文件不完整")
-        from platform_evidence import requires_archive
+        from perfcollect.storage.platform_evidence import requires_archive
         if events is not None and requires_archive(list(read_events(args.replay))):
-            from platform_evidence import archive_files, manifest_path
+            from perfcollect.storage.platform_evidence import archive_files, manifest_path
             from platform_capture import read_report_rows
             import shutil
             source_rows = read_report_rows(args.replay)
@@ -81,7 +81,7 @@ def main(argv=None):
                     destination.flush()
                     os.fsync(destination.fileno())
             archive_files(paths.jsonl, read_report_rows(paths.jsonl))
-        from platform_export import ensure_report_exports
+        from perfcollect.reports.platform_export import ensure_report_exports
         ensure_report_exports(paths.jsonl)
         print(json.dumps({"report_name": paths.report_name, "samples": receiver.count,
                           "path": paths.jsonl, "status": receiver.end_status}, ensure_ascii=False))

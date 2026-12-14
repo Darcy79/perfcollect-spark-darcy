@@ -49,7 +49,7 @@ class Desktop:
     def activate(self):
         if self.window and (self.page_visible or self.loading_view):
             if os.name == 'nt':
-                from desktop_window import bring_to_front
+                from perfcollect.workbench.desktop_window import bring_to_front
                 bring_to_front(self.window)
             else:
                 self.window.restore()
@@ -61,7 +61,7 @@ class Desktop:
 
     def before_show(self):
         if os.name == 'nt':
-            from desktop_window import StartupView
+            from perfcollect.workbench.desktop_window import StartupView
             self.loading_view = StartupView(self.window)
 
     def prepare_capture_service(self):
@@ -165,7 +165,7 @@ class Desktop:
             self.update_lock.release()
 
     def prepare_device_tool(self, platform, use_local=False):
-        from desktop_device_tools import EXECUTABLES, prepare_device_tool
+        from perfcollect.workbench.desktop_device_tools import EXECUTABLES, prepare_device_tool
         if platform not in EXECUTABLES or type(use_local) is not bool or not self.workstation_origin():
             return {'ok': False, 'error': '请在设备准备页选择平台。'}
         if not self.update_lock.acquire(blocking=False):

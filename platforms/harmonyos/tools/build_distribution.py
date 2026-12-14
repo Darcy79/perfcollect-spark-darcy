@@ -20,7 +20,8 @@ def distribution_files(root: Path) -> list[Path]:
     """Only explicit roots/extensions; no arbitrary fixture or local files."""
     root = root.resolve()
     paths = [root / name for name in FIXED]
-    for folder in ('src/perfcollectharmony', 'tools', 'tests'):
+    for folder in ('src/perfcollectharmony', 'tools', 'tests', 'tools/diagnostics',
+                   'tools/validation', 'tools/research', 'tools/benchmarks'):
         paths.extend((root / folder).glob('*.py'))
     paths.extend(root / 'tests' / 'fixtures' / name for name in FIXTURES)
     for path in paths:

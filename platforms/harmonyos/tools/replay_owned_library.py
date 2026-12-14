@@ -270,8 +270,20 @@ def replay_one(modules, directory, definition):
 
 def replay_cases(public_root, output):
     collector = Path(public_root).resolve() / 'collector'
-    names = ('harmony_backend', 'platform_capture', 'platform_evidence')
-    paths = [collector / (name + '.py') for name in names]
+    sources = (
+        ('harmony_backend', 'perfcollect.adapters.harmonyos.harmony_backend'),
+        ('platform_capture', 'platform_capture'),
+        ('platform_evidence', 'perfcollect.storage.platform_evidence'),
+    )
+    names, paths = [], []
+    for legacy, qualified in sources:
+        path = collector.joinpath(*qualified.split('.')).with_suffix('.py')
+        if path.is_file():
+            names.append(qualified)
+            paths.append(path)
+        else:
+            names.append(legacy)
+            paths.append(collector / (legacy + '.py'))
     hashes = {str(path): file_sha256(path) for path in paths}
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)

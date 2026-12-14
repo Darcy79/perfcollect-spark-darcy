@@ -105,7 +105,7 @@ class MultiSDKTests(unittest.TestCase):
                     import sys
                     sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'collector'))
                     try:
-                        from ios_continuous_points import PointAdmission
+                        from perfcollect.adapters.ios.ios_continuous_points import PointAdmission
                         admit=PointAdmission(params,{'device_id':config['transport']['serial'],'app_id':config['app_id'],
                             'process_id':config['pid'],'target_generation':0,'process_instance':None})
                     finally:sys.path.pop(0)

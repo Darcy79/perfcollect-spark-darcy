@@ -561,6 +561,18 @@ class ActivityFrameProbeTests(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
 
 
+def offline_dtx_connection(**overrides):
+    from pymobiledevice3.dtx.connection import DTXConnection
+
+    writer = mock.Mock()
+    writer.wait_closed = mock.AsyncMock()
+    writer.get_extra_info.return_value = None
+    connection = DTXConnection(asyncio.StreamReader(), writer)
+    for name, value in overrides.items():
+        setattr(connection, name, value)
+    return connection
+
+
 class ActivityOverflowTests(unittest.TestCase):
     def test_pending_count_and_bytes_include_inflight_until_confirmation(self):
         async def scenario():
@@ -636,7 +648,7 @@ class ActivityOverflowTests(unittest.TestCase):
         async def scenario():
             session=probe._make_sdk_session(None,probe.Limits(queue_wait_s=.01))
             process=mock.AsyncMock();normalize=mock.Mock(side_effect=lambda e:e)
-            connection=SimpleNamespace(_process_message=process,_normalize_reader_exception=normalize)
+            connection=offline_dtx_connection(_process_message=process,_normalize_reader_exception=normalize)
             channel=SimpleNamespace(code=2,_closed=False,_queue=asyncio.Queue(maxsize=2),_connection=connection)
             channel._queue.put_nowait(1);channel._queue.put_nowait(2)
             session.service=SimpleNamespace(_channel=channel)
@@ -658,14 +670,15 @@ class ActivityOverflowTests(unittest.TestCase):
         async def scenario():
             session=probe._make_sdk_session(None,probe.Limits())
             process=mock.AsyncMock();normalize=lambda e:e
-            connection=SimpleNamespace(_process_message=process,_normalize_reader_exception=normalize)
+            connection=offline_dtx_connection(_process_message=process,_normalize_reader_exception=normalize)
             channel=SimpleNamespace(code=2,_closed=False,_queue=asyncio.Queue(maxsize=2),_connection=connection)
             channel._queue.put_nowait(1);channel._queue.put_nowait(2)
             session.service=SimpleNamespace(_channel=channel);session.install_read_gate()
             async def release():await asyncio.sleep(.005);channel._queue.get_nowait()
-            await asyncio.gather(release(),connection._process_message(b'x',SimpleNamespace(channel_code=-2,conversation_index=0)))
-            process.assert_awaited_once();self.assertEqual(session.source_waits,1)
-            session.restore_read_gate()
+            try:
+                await asyncio.gather(release(),connection._process_message(b'x',SimpleNamespace(channel_code=-2,conversation_index=0)))
+                process.assert_awaited_once();self.assertEqual(session.source_waits,1)
+            finally:session.restore_read_gate()
         asyncio.run(scenario())
 
     def test_actual_sdk_stop_failure_still_closes_channel_once(self):
@@ -681,7 +694,7 @@ class ActivityOverflowTests(unittest.TestCase):
     def test_sdk_guard_queuefull_is_retained_before_normalized_eof(self):
         async def scenario():
             session=probe._make_sdk_session(None,probe.Limits())
-            connection=SimpleNamespace(_process_message=mock.AsyncMock(side_effect=asyncio.QueueFull()),
+            connection=offline_dtx_connection(_process_message=mock.AsyncMock(side_effect=asyncio.QueueFull()),
                                        _normalize_reader_exception=lambda e:EOFError('normalized closure'))
             channel=SimpleNamespace(code=2,_closed=False,_queue=asyncio.Queue(maxsize=2),_connection=connection)
             session.service=SimpleNamespace(_channel=channel);session.install_read_gate()
@@ -696,11 +709,13 @@ class ActivityOverflowTests(unittest.TestCase):
 
     def test_recorded_sdk_guard_burst_replays_all_confirmed_rows(self):
         root=Path(__file__).resolve().parents[1]
-        phase='wire-test-recorded-'+str(time.monotonic_ns())
         script=root/'docs-local/ios-activity-overflow-20261030/replay.py'
-        result=subprocess.run([sys.executable,'-B',str(script),phase],capture_output=True,text=True,timeout=40,cwd=root)
-        self.assertEqual(result.returncode,0,result.stderr)
-        receipt=json.loads((script.parent/phase/'result.json').read_text(encoding='utf-8'))
+        with tempfile.TemporaryDirectory(prefix='ios-activity-overflow-') as directory:
+            output=Path(directory)/'replay'
+            result=subprocess.run([sys.executable,'-B',str(script),'wire-test-recorded','--output-dir',str(output)],
+                                  capture_output=True,text=True,timeout=40,cwd=root)
+            self.assertEqual(result.returncode,0,result.stderr)
+            receipt=json.loads((output/'result.json').read_text(encoding='utf-8'))
         report=receipt['manifest']
         self.assertTrue(receipt['full_fragment_read_pump'])
         self.assertGreater(receipt['wire_budget']['fragments'],0)

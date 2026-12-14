@@ -170,15 +170,15 @@ tools/build_contract_fixtures.py   # 可重复的离线 JSON 联调夹具（真�
 tools/build_bridge_fixtures.py     # 准备/失败/停止顺序的 synthetic 桥接夹具
 tools/build_monitor_fixtures.py    # 中文名/TCP与芯片功耗关闭状态的离线夹具
 tools/build_reliability_fixtures.py # 有界客户端契约、停止边界与现行联验夹具
-tools/inspect_app_labels.py       # 离线解析已保存的名称查询证据及资源引用原因
+tools/diagnostics/inspect_app_labels.py # 离线解析已保存的名称查询证据及资源引用原因
 tools/analyze_batch_timing.py     # 离线分开分析源时间与主机命令间隙
 tools/build_platform_fixtures.py  # 名称证据和批次时钟联验夹具，无UI依赖
-tools/compare_batch_profiles.py   # 离线比较N=10/5完整批次，拒绝覆盖
+tools/benchmarks/compare_batch_profiles.py # 离线比较N=10/5完整批次，拒绝覆盖
 tools/build_hosted_fixtures.py    # 离线宿主绑定与小程序场景边界夹具，不执行HDC
 tools/verify_hosted_history.py    # 只读导入公共接收器/历史HTTP，同步宿主采集离线联验
-tools/analyze_target_failure.py   # 只读分析已保存首批目标与源/主机时钟证据
-tools/plan_pid_probe.py          # 由已存真机help/ps生成PID专项计划，无设备执行选项
-tools/analyze_testing_log.py     # Testing已有产物的有界只读快照与转换日志分析
+tools/diagnostics/analyze_target_failure.py # 只读分析已保存首批目标与源/主机时钟证据
+tools/diagnostics/plan_pid_probe.py # 由已存真机help/ps生成PID专项计划，无设备执行选项
+tools/research/analyze_testing_log.py # Testing已有产物的有界只读快照与转换日志分析
 tools/native_stream.py          # 独立原生SP精确PID探针/有限增量采集，默认计划模式
 tools/exercise_native_stream.py # 原生格式生产者经实际stream API与公共接收器离线联验
 tools/capture_app_labels.py       # 默认计划模式；显式授权后单次保存bm原文
@@ -187,8 +187,8 @@ src/perfcollectharmony/page_index.py # 历史分页稀疏索引与容量预算
 src/perfcollectharmony/app_discovery.py # 运行中应用与前台状态解析
 tools/verify.py                    # 本地与 CI 统一检查入口
 tools/acceptance_harmony.py        # 准入记录模板、显式准备的批次验收及只读复评
-tools/preview_incremental.py       # 既有原文的离线分块设计验证
-tools/replay_harmony.py            # 真实 raw 原文的 N0 批次事件离线回放
+tools/research/preview_incremental.py # 既有原文的离线分块设计验证
+tools/validation/replay_harmony.py # 真实 raw 原文的 N0 批次事件离线回放
 src/perfcollectharmony/core.py     # 不依赖文件、HTML、Web 的同步完整批次核心
 src/perfcollectharmony/adapter.py  # 草案 v0.1 的显式平台事件薄映射
 src/perfcollectharmony/failures.py # 机器可读失败分类与停止等待状态
@@ -346,7 +346,7 @@ CSV 原列名和原单位保持不变，语义与置信边界以同份 JSONL 的
 `python tools/acceptance_harmony.py plan --out plan.json` 生成两个设备/系统组合、每组三次长测和人工故障/准确性案例模板。
 `review --capture <capture.jsonl> --out review.json` 只读复评，缺少呈现/时钟映射/清理证据时保持 unknown，整体不自动判定 D1。
 `run` 需要显式 `--device-ready`、设备、包名、场景和一个全新输出目录，执行有限批次验收，不安装、重启应用或主动断连。
-离线 `preview_incremental.py` 仅重放既有原文，输出暂定轮次和 accepted_samples=0，不启用设备持续采集。
+离线 `tools/research/preview_incremental.py` 仅重放既有原文，输出暂定轮次和 accepted_samples=0，不启用设备持续采集。
 
 程序化采集使用 `core.collect_core(client, CaptureRequest(...), emit, stop_event)`；核心不创建输出目录，
 通过同步事件交给调用方，完整批次全部校验后才发出 sample_batch。emit 抛异常或返回 False 时终止，调用方负责持久化与背压。

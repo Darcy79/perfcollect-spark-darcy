@@ -45,29 +45,9 @@ jobs:
       - name: Syntax check (py_compile)
         shell: pwsh
         run: |
-          python -m py_compile `
-            collector\main.py collector\web.py collector\adb.py `
-            collector\dashboard_assets.py collector\history_catalog.py collector\history_report_cache.py `
-            collector\android_capture.py collector\android_aggregation.py collector\capture_timing.py `
-            collector\capture_ui.py collector\android_web_bridge.py collector\capture_output_scope.py `
-            collector\report_outputs.py collector\android_report_outputs.py `
-              collector\android_runtime.py collector\platform_capture.py collector\platform_evidence.py collector\platform_cli.py `
-            collector\android_health.py collector\android_sampling.py collector\platform_live.py `
-            collector\android_preparation.py collector\android_discovery.py collector\harmony_backend.py collector\platform_workspace.py `
-            collector\adb_connection.py collector\wireless.py collector\workspace.py `
-            collector\pidresolver.py collector\probe.py collector\apk_label.py `
-            collector\logcat.py collector\export_report.py `
-            collector\data_health.py collector\sampling.py collector\target_context.py `
-            collector\target_monitor.py collector\target_switcher.py `
-            collector\android_backend.py collector\android_queries.py collector\android_targets.py collector\android_applications.py `
-            collector\android_web_services.py collector\workspace_targets.py collector\workspace_platforms.py `
-            collector\jsonl_writer.py collector\runtime_health.py `
-            collector\capture_session.py collector\capture_outcome.py collector\console_output.py `
-            collector\event_sink.py collector\timeline_annotations.py `
-            tools\check_consistency.py tools\browser_smoke_server.py `
-            collector\metrics\fps.py collector\metrics\cpu.py `
-            collector\metrics\mem.py collector\metrics\network.py `
-            collector\metrics\thermal.py
+          $sources = git ls-files -- '*.py'
+          if ($LASTEXITCODE -ne 0 -or -not $sources) { throw 'Cannot list Python sources' }
+          $sources | python -c "import py_compile, sys; [py_compile.compile(p.rstrip(), doraise=True) for p in sys.stdin]"
 
       - name: Python unit tests
         shell: pwsh
@@ -87,14 +67,14 @@ jobs:
 
       - name: JS assertions (web/assets/app.js pure functions)
         shell: pwsh
-        run: bun run tests/test_nearest_cat.js
+        run: bun run tests/frontend/test_nearest_cat.js
 
       - name: Frame-time viewport (bundled ECharts)
         shell: pwsh
-        run: bun run tests/test_frame_time_viewport.js
+        run: bun run tests/frontend/test_frame_time_viewport.js
 
       - name: Network indicator state
-        run: bun run tests/test_network_status.js
+        run: bun run tests/frontend/test_network_status.js
 
   harmony:
     runs-on: windows-latest
@@ -137,7 +117,7 @@ jobs:
           git -c core.autocrlf=false checkout-index --force --all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PYTHONPATH = @("collector","platforms/ios/src","platforms/ios/tests") | ForEach-Object {(Resolve-Path $_).Path} | Join-String -Separator ';'
-          python -B -c "from platform_paths import platform_root; from ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
+          python -B -c "from platform_paths import platform_root; from perfcollect.adapters.ios.ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B -m unittest test_core test_workspace_apps test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests test_sysmon_compact test_temperature_sidecar.TemperatureSidecarTests.test_two_second_committed_points_replay_and_seal_past_native_file_limit test_temperature_sidecar.TemperatureSidecarTests.test_reference_rejects_records_crossing_their_file_budget test_coreprofile_graphics.NativeRecordFilterTests test_coreprofile_graphics.OwnedCaptureTests.test_manual_entry_calls_native_batch_and_preserves_logical_record_positions
 

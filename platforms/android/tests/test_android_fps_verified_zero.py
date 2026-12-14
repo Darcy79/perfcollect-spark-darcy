@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 
 from platforms.android import android_backend
-from metrics.fps import FpsCollector
+from platforms.android.metrics.fps import FpsCollector
 
 
 LAYER = "SurfaceView[com.tencent.mm/com.tencent.mm.plugin.appbrand.ui.AppBrandUI1](BLAST)#42"
