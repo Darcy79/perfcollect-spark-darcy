@@ -86,18 +86,22 @@ async function check(base, name) {
     const diskEl = await charts[2].elementHandle();
     await diskEl.evaluate(el => {
       const chart = echarts.getInstanceByDom(el);
-      const layer = chart.getZr().painter.getViewportRoot();
+      // Measure the actual destination rect of the plot, not the hidden
+      // source canvas or a predicted scale from the production code.
+      const draw = CanvasRenderingContext2D.prototype.drawImage;
       window.plotMotionSamples = [];
-      new ResizeObserver(() => {
+      CanvasRenderingContext2D.prototype.drawImage = function(...args) {
+        const result = draw.apply(this, args);
+        if (this.canvas.closest('.history-plot-motion')?.parentElement !== el || args.length !== 9) return result;
         const grid = chart.getModel().getComponent('grid').coordinateSystem.getRect();
-        const previousWidth = chart.getWidth();
-        const delta = el.clientWidth - previousWidth;
-        if (Math.abs(delta) < 2) return;
-        const scale = layer.getBoundingClientRect().width / previousWidth;
-        const visualRight = layer.getBoundingClientRect().left + (grid.x + grid.width) * scale;
-        const expectedRight = el.getBoundingClientRect().left + grid.x + grid.width + delta;
-        window.plotMotionSamples.push({delta, error:Math.abs(visualRight - expectedRight)});
-      }).observe(el);
+        const ratio = args[0].width / chart.getWidth();
+        const delta = el.clientWidth - chart.getWidth();
+        if (Math.abs(delta) >= 2 && Math.abs(args[3] / ratio - grid.width) < 1 && args[4] / ratio >= grid.height) {
+          const right = (args[5] + args[7]) / ratio;
+          window.plotMotionSamples.push({delta, error:Math.abs(right - grid.x - grid.width - delta)});
+        }
+        return result;
+      };
     });
     await charts[2].click({position:{x:260,y:100}});
     await page.waitForFunction(el => document.body.classList.contains('history-inspecting') &&

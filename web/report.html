@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>perfcollect·历史看板</title>
-<link rel="stylesheet" href="/assets/style.css?v=303">
+<link rel="stylesheet" href="/assets/style.css?v=309">
 </head>
 <body class="workbench-ui history-ui">
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -60,13 +60,32 @@
         </div>
       </section>
     </div>
+    <section id="compare-slots" class="slots" aria-label="已选对比报告" hidden>
+      <h3>对比已选 <span id="cmp-count"></span></h3>
+      <div id="cmp-slots" aria-live="polite"></div>
+    </section>
     <div id="runs"></div>
   </aside>
 
   <section class="report-main">
     <div id="report-placeholder" class="placeholder">← 左侧选择一条采集记录查看报告</div>
-    <!-- v49（需求 C）：双报告对比轻量面板——独立于 report-body，切换单报告时不闪失/不冲突 -->
-    <div id="compare-panel" class="compare-panel" style="display:none"></div>
+    <div id="compare-stage">
+      <section id="compare-panel" class="compare-panel" aria-labelledby="cmp-title" hidden>
+        <div class="compare-head">
+          <h1 id="cmp-title">报告对比</h1>
+          <div class="tools">
+            <label><input type="checkbox" id="cmp-only">只看变化</label>
+            <button type="button" data-action="swap">
+              <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5H17L13.5 3"/><path d="M17 13.5H3L6.5 17"/></svg>交换 A / B
+            </button>
+            <button type="button" id="cmp-close" class="cmp-close">关闭对比</button>
+          </div>
+        </div>
+        <p class="note"></p>
+        <div class="cmp-loading" role="status"></div>
+        <div class="scroll"></div>
+      </section>
+    </div>
     <div id="platform-report" style="display:none"></div>
     <div id="report-body" style="display:none">
       <div class="report-meta" id="report-meta"></div>
@@ -118,6 +137,17 @@
 
 <footer><span>自研 PerfCollect · 报告数据来自本地 output/*.jsonl，不传云端</span></footer>
 <!-- v48（UI优化 3.4）：深色 toast 浮层（替代失败类 alert） -->
+<dialog id="compare-replace" aria-labelledby="cmp-replace-title" aria-describedby="cmp-replacement">
+  <form method="dialog">
+    <h2 id="cmp-replace-title">替换哪一份报告？</h2>
+    <p id="cmp-replacement"></p>
+    <menu>
+      <button value="" autofocus>取消</button>
+      <button value="A">替换 A 基准</button>
+      <button value="B">替换 B 对照</button>
+    </menu>
+  </form>
+</dialog>
 <dialog id="delete-report-dialog" aria-labelledby="delete-report-title" aria-describedby="delete-report-message">
   <form method="dialog">
     <h2 id="delete-report-title">删除这份报告？</h2>
@@ -130,9 +160,9 @@
 </dialog>
 <div class="pd-toast" id="pd-toast" role="status"></div>
 
-<script data-history-entry src="/assets/report_actions.js?v=303"></script>
-<script src="/assets/echarts.min.js?v=303"></script>
-<script src="/assets/app.js?v=303"></script>
-<script src="/assets/report.js?v=303"></script>
+<script data-history-entry src="/assets/report_actions.js?v=309"></script>
+<script src="/assets/echarts.min.js?v=309"></script>
+<script src="/assets/app.js?v=309"></script>
+<script src="/assets/report.js?v=309"></script>
 </body>
 </html>

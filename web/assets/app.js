@@ -7,6 +7,8 @@
   'use strict';
 
   var {diskRate,metricSignature,metricIsFresh,heldLabel,gaugeWindowReader,androidDisplayRows}=window.PerfMetricContract;
+  var downLabel = window.PerfMetricContract.networkDirection('rx_kbps');
+  var upLabel = window.PerfMetricContract.networkDirection('tx_kbps');
 
   window.PerfDesktopToast = function (message, error) {
     var box = document.getElementById('desktop-notices');
@@ -664,8 +666,8 @@
       [m.vmrss_kb != null ? m.vmrss_kb / 1024 : null, m.vmrss_kb != null ? 'RSS ' + (m.vmrss_kb / 1024).toFixed(1) + 'MB' : null],
     ]); },
     'chart-net':       function (r) { var n = r.net || {}; return _pinSortParts([
-      [n.rx_kbps, '↓' + n.rx_kbps],
-      [n.tx_kbps, '↑' + n.tx_kbps],
+      [n.rx_kbps, downLabel + ' ' + n.rx_kbps],
+      [n.tx_kbps, upLabel + ' ' + n.tx_kbps],
     ], ' KB/s'); },
     'chart-temp':      function (r) { var t = r.therm || {}; return _pinSortParts([
       [t.temp_c, t.temp_c + '°C'],
@@ -717,8 +719,8 @@
     function push(arr, v, color, label, value, key) {
       if (v != null && isFinite(v)) arr.push([v,pinItem(label,value,color,row.held?.has(key)?heldLabel:'')]);
     }
-    function group(name, arr) {
-      arr.sort(function (a, b) { return b[0] - a[0]; });
+    function group(name, arr, fixedOrder) {
+      if (!fixedOrder) arr.sort(function (a, b) { return b[0] - a[0]; });
       var items = arr.map(function (it) { return it[1]; });
       return items.length ? {name:name, items:items, text:items.map(item=>item.text).join(' · ')} : null;
     }
@@ -737,12 +739,12 @@
     if(row.gpu) {
       push(gpuG,row.gpu.load_pct,COLORS.gpuLoad,'GPU 负载',row.gpu.load_pct+' %','load_pct');
     }
-    push(netG, n.rx_kbps, COLORS.rx, '↓',n.rx_kbps+'KB/s','rx_kbps');
-    push(netG, n.tx_kbps, COLORS.tx, '↑',n.tx_kbps+'KB/s','tx_kbps');
+    push(netG, n.rx_kbps, COLORS.rx, downLabel,n.rx_kbps+' KB/s','rx_kbps');
+    push(netG, n.tx_kbps, COLORS.tx, upLabel,n.tx_kbps+' KB/s','tx_kbps');
     push(tempG, th.temp_c, COLORS.temp, '',th.temp_c+'°C','temp_c');
 
     var groups = [frame ? framePinGroup('帧率与卡顿', frame) : null, group('帧时间', ftG), group('CPU', cpuG),
-                  group('内存', memG), group('网络', netG), group('温度', tempG), group('整机 GPU',gpuG)]
+                  group('内存', memG), group('网络', netG, true), group('温度', tempG), group('整机 GPU',gpuG)]
                  .filter(Boolean);
     if (!groups.length) return null;
     var timeMs = framePoint ? framePoint.time * 1000 : row.t_ms;
@@ -839,7 +841,21 @@
       var w = dom.clientWidth || dom.getBoundingClientRect().width;
       x = Math.round(idxToPixel(idx, w, n, GRID_PAD.left, GRID_PAD.right));
     }
-    line.style.left = (x | 0) + 'px';
+    if (window.PerfCharts.presentHistoryPin) placeHistoryLine(chart, line, x);
+    else line.style.left = (x | 0) + 'px';
+  }
+
+  // History grids have fixed margins. Express a selected pixel as a fraction
+  // of the plot so the line follows both directions of a dock transition.
+  function placeHistoryLine(chart, line, x) {
+    var grid = chart.getModel().getComponent('grid')?.coordinateSystem?.getRect();
+    if (!grid?.width || !Number.isFinite(x) || x < grid.x - .5 || x > grid.x + grid.width + .5) {
+      line.style.left = '-9999px';
+      return;
+    }
+    var fraction = (x - grid.x) / grid.width;
+    var margin = grid.x - fraction * (chart.getWidth() - grid.width);
+    line.style.left = 'calc(' + (fraction * 100) + '% + ' + margin + 'px)';
   }
 
   function _pinUnlockAll() {
@@ -2719,8 +2735,8 @@
       yAxis: { type: 'value', name: 'KB/s', nameLocation: 'middle', nameGap: 36,
                min: 0, axisLabel: { fontSize: 10 } },
       series: [
-        { name: '下行↓', rateDirection:'下行', data: rx, color: COLORS.rx, lineStyle: { width: 1.6, color: COLORS.rx } },
-        { name: '上行↑', rateDirection:'上行', data: tx, color: COLORS.tx, lineStyle: { width: 1.6, color: COLORS.tx } },
+        { name: downLabel, rateDirection:downLabel, data: rx, color: COLORS.rx, lineStyle: { width: 1.6, color: COLORS.rx } },
+        { name: upLabel, rateDirection:upLabel, data: tx, color: COLORS.tx, lineStyle: { width: 1.6, color: COLORS.tx } },
       ],
     });
   }
@@ -4004,6 +4020,8 @@
     enableClickPin: enableClickPin,
     clearPin: _pinUnlockAll,
     refreshPinPosition: _refreshPinAfterZoom,
+    placeHistoryLine: placeHistoryLine,
+    plotLocalX: plotLocalX,
     createTimeSliders: createTimeSliders,
     clearTimeSliders: clearTimeSliders,
     renderEvents: renderEvents,

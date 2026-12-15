@@ -33,7 +33,7 @@
   function gameLayerFps(metric) {
     return metric && metric.source==='RenderService.wagame_buffer' && metric.scope==='game_render_layer' && metric.unit==='fps';
   }
-  var {gameJankKeys,smartPerfJankKeys}=window.PerfMetricContract;
+  var {gameJankKeys,smartPerfJankKeys,networkDirection}=window.PerfMetricContract;
   function harmonyJankKeys(descriptors) {
     var fps=descriptors.fps || {};
     if(gameLayerFps(fps) || gameJankKeys.some(k=>descriptors[k]))return gameJankKeys;
@@ -186,6 +186,8 @@
     return attributedLabel(metricBaseName(key,m,descriptors),m);
   }
   function metricBaseName(key,m,descriptors) {
+    var direction=networkDirection(key,m);
+    if(direction)return direction;
     var view=metricView(key,m);if(view)return view.label;
     if(/^fps\.object_[a-f0-9]{12}$/.test(key)){
       if(m&&m.label&&!/PID|[a-f0-9]{6}$/i.test(m.label))return m.label;
@@ -196,8 +198,6 @@
       return {'gpu.device_utilization':'GPU设备利用率（整机）','gpu.renderer_utilization':'GPU Renderer（整机引擎）','gpu.tiler_utilization':'GPU Tiler（整机引擎）'}[key]||key;
     if(key==='fps'&&m&&m.scope==='display')return String(m.source||'').includes('CoreAnimationFramesPerSecond')?'CoreAnimation FPS（参考）':'FPS（全屏）';
     if(key==='fps'&&m&&m.scope==='unknown')return 'FPS';
-    if(m&&m.statistic==='native_rate'&&m.unit==='bytes/s'&&(key==='net_down_delta'||key==='net_up_delta'))return key==='net_down_delta'?'网络下行':'网络上行';
-    if(m&&m.statistic==='counter_rate'&&(key==='network.process_rx_bytes'||key==='network.process_tx_bytes'))return key==='network.process_rx_bytes'?'下行':'上行';
     return titles[key]||key;
   }
   function scopeLabel(scope) {
@@ -442,10 +442,10 @@
     includeMissingJank(result);
     add(descriptors['cpu.process_percent_of_core']?'cpu.process_percent_of_core':'cpu_process_pct','进程 CPU');
     add(descriptors['memory.phys_footprint_bytes']?'memory.phys_footprint_bytes':descriptors.mem_pss_kb?'mem_pss_kb':'memory.resident_bytes');
-    add('network.process_rx_bytes','网络接收');
+    add('network.process_rx_bytes',descriptors['network.process_rx_bytes']?.statistic==='counter_rate'?'网络下行':'网络接收');
     add('gpu_load','GPU');
     add(descriptors.therm_battery_c?'therm_battery_c':'temperature.battery_c','温度');
-    if(descriptors.net_down_delta?.statistic==='native_rate')add('net_down_delta');
+    if(descriptors.net_down_delta?.statistic==='native_rate')add('net_down_delta','网络下行');
     if(!result.length)return summaryItems(descriptors,points,changed).filter(function(item){
       return item.key!=='net_up_delta' && item.key!=='network.process_tx_bytes';
     });
@@ -504,6 +504,22 @@
       })
       .catch(function(){if(!state.disposed){state.labels.classList.remove('label-pending');state.labelNote.textContent='Label 读取失败，请刷新后重试';}});
   }
+  // The interactive history page shares Android's DOM overlay. Moving a
+  // readout must not update every series on every previously visited chart.
+  function positionHistoryLines(state) {
+    var sec=state.pinTime==null?null:(state.pinTime-state.origin)/state.scale;
+    state.cards.forEach(function(c){
+      if(!c.chart)return;
+      var line=c.plot.querySelector('.pin-line');
+      if(sec===null){if(line)line.remove();return;}
+      if(!line)line=node('div','pin-line',null,c.plot);
+      var chart=c.chart, grid=chart.getModel().getComponent('grid')?.coordinateSystem?.getRect();
+      if(!grid || !chart.__rangeSource)return;
+      line.style.top=grid.y+'px';
+      line.style.bottom=(chart.getHeight()-grid.y-grid.height)+'px';
+      window.PerfCharts.placeHistoryLine(chart,line,chart.__rangeSource.pixel(sec));
+    });
+  }
   function setPin(state, time, clicked) {
     if (!state.snapshot) return;
     var previous=state.pinTime;
@@ -537,6 +553,8 @@
     if(state.labelHistory && window.PerfCharts.presentHistoryPin){
       state.snapshot.hidden=true;
       if(previous!==state.pinTime)window.PerfCharts.presentHistoryPin(snapshot,()=>setPin(state,null));
+      positionHistoryLines(state);
+      return;
     }else{
       state.snapshot.classList.toggle('show',!!point);
       state.snapshot.hidden=!point;
@@ -557,6 +575,7 @@
   function zoom(state,start,end) {
     state.start=Math.max(0,Math.min(95,start));state.end=Math.max(state.start+5,Math.min(100,end));sliderUI(state);
     state.cards.forEach(function(c){if(c.chart)c.chart.dispatchAction({type:'dataZoom',start:state.start,end:state.end,escapeConnect:true},{silent:true});});
+    if(state.pinTime!=null && state.labelHistory && window.PerfCharts.presentHistoryPin)positionHistoryLines(state);
     drawLabels(state);
   }
   function makeSlider(state, root) {
@@ -941,9 +960,12 @@
           c.chart=window.PerfCharts.makeChart(c.plot.id,state.group);
           if(history){
             window.PerfCharts.linkPlatformPointer(state,c.chart);
-            c.chart.getZr().on('click',function(e){var pos=[e.offsetX,e.offsetY];
+            c.chart.getZr().on('click',function(e){
+              var x=c.plot.__historyGridMotion && finite(e.event?.clientX)
+                ? window.PerfCharts.plotLocalX(c.plot,e.event.clientX) : e.offsetX;
+              var pos=[x,e.offsetY];
               if(!c.chart.containPixel({gridIndex:0},pos))return;
-              var value=c.chart.convertFromPixel({xAxisIndex:0},e.offsetX);
+              var value=c.chart.convertFromPixel({xAxisIndex:0},x);
               value=c.tooltipTime(value);
               setPin(state,state.origin+value*state.scale,true);});
             c.chart.getZr().on('dblclick',function(){setPin(state,null);});
@@ -1030,10 +1052,7 @@
               line.gpuAxis=item.key==='gpu_load'?'load':'frequency';
               line.valueFormatter=v=>displayChartValue(v,m,item.key);
             }
-            if(displayUnit(m,item.key)==='KB/s'){
-              if(item.key==='network.process_rx_bytes'||item.key==='net_down_delta')line.rateDirection='下行';
-              if(item.key==='network.process_tx_bytes'||item.key==='net_up_delta')line.rateDirection='上行';
-            }
+            if(displayUnit(m,item.key)==='KB/s')line.rateDirection=networkDirection(item.key,m);
             return line;
           })
         }, {replaceMerge:['series']});

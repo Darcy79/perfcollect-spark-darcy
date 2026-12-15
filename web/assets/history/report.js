@@ -13,19 +13,24 @@
   var allRuns = [];
   var lastRunsSig = null;   // 历史列表变化签名（v36：无变化时不重建 DOM，避免每 5s 轮询闪动）
   var loadingSeq = 0;       // 报告加载序号：连续快速切换时，慢响应回来不再覆盖新报告
-  // v49（需求 C）：对比选择状态——最多选 2 条，按选中先后顺序存放（不自动排序，面板内再按 mtime 排）
-  var compareSel = [];
   var platformLabels = {android: 'Android', ios: 'iOS', harmonyos: 'HarmonyOS'};
   window.PerfSelect.mount(document.getElementById('filter-platform'), '系统筛选');
-  var compareSeq = 0;       // 对比加载序号：快速切换时丢弃慢响应（同 loadingSeq）
+  var comparison = createComparison();
   // 报告区加载状态（v38 "加载完再显示"：切换期间报告区显示加载文字，渲染完成后一次性显示）
   var PH_LOADING = '⏳ 正在加载报告…';
   var PH_DEFAULT = '← 左侧选择一条采集记录查看报告';
+  var placeholderWanted = true;
+
+  // The single report owns its loading/empty state, independent of the renderer.
+  function syncPlaceholder() {
+    document.getElementById('report-placeholder').style.display =
+      placeholderWanted && !comparison.isOpen() ? 'flex' : 'none';
+  }
 
   function setPlaceholder(text, show) {
-    var el = document.getElementById('report-placeholder');
-    el.textContent = text;
-    el.style.display = show ? 'flex' : 'none';
+    document.getElementById('report-placeholder').textContent = text;
+    placeholderWanted = show;
+    syncPlaceholder();
   }
 
   // v49（需求 A）：秒 → 时长文本。≥1h 用 H:MM:SS，<1h 用 MM:SS；无/异常显示 00:00
@@ -191,6 +196,7 @@
         }
       }
       allRuns = next;
+      comparison.syncRuns();
       // 分享链接会并行读取列表和图表；列表晚到时只更新标题。
       document.querySelectorAll('[data-report-title]').forEach(function (title) {
         if (title.dataset.reportTitle === selected) updateReportTitle(title);
@@ -328,14 +334,13 @@
     };
     actions.appendChild(renameBtn);
     actions.appendChild(favoriteButton(run));
-    // v49（需求 C）：对比选择入口——☑ 图标，stopPropagation 避免触发 selectRun
     var cmpBtn = document.createElement('span');
     cmpBtn.className = 'compare-btn';
-    cmpBtn.title = '选择加入对比（最多 2 条）';
+    cmpBtn.appendChild(document.createElement('span'));
     enableReportAction(cmpBtn, '对比报告 ' + title.textContent);
     cmpBtn.onclick = function (e) {
       e.stopPropagation();
-      toggleCompare(run.name);
+      comparison.toggle(run.name);
     };
     actions.appendChild(cmpBtn);
     el.appendChild(nameRow);
@@ -371,7 +376,11 @@
       deleteSlot.appendChild(trash);
       controls.appendChild(deleteSlot);
     }
-    el.onclick = function () { if (!pinned) openDrawer(false); selectRun(run.name); };
+    el.onclick = function () {
+      if (!pinned) openDrawer(false);
+      comparison.close();
+      selectRun(run.name);
+    };
     return el;
   }
 
@@ -496,11 +505,7 @@
       row.classList.toggle('active', selected === run.name);
       var reportLink = row.querySelector('.run-name > span:first-child[role=button]');
       if (reportLink) reportLink.setAttribute('aria-current', String(selected === run.name));
-      var compare = row.querySelector('.compare-btn'), comparing = compareSel.includes(run.name);
-      compare.classList.toggle('on', comparing);
-      compare.setAttribute('aria-pressed',String(comparing));
-      var symbol = comparing ? '☑' : '☐';
-      if (compare.textContent !== symbol) compare.textContent = symbol;
+      comparison.syncPick(row.querySelector('.compare-btn'), run.name);
       var pending = favoriteWrites.get(run.name);
       var favorite = row.querySelector('.report-favorite');
       var isFavorite = pending ? pending.desired : run.favorite === true;
@@ -584,11 +589,7 @@
       var index = visible.indexOf(run.name);
       var following = index < 0 ? [] : visible.slice(index + 1);
       allRuns = allRuns.filter(function (row) { return row.name !== run.name; });
-      if (compareSel.includes(run.name)) {
-        ++compareSeq;
-        compareSel = compareSel.filter(function (name) { return name !== run.name; });
-        document.getElementById('compare-panel').style.display = 'none';
-      }
+      comparison.syncRuns();
       if (selected === run.name) {
         var next = following[0] || visible[index - 1];
         if (next) selectRun(next);
@@ -667,10 +668,9 @@
           if (reply.status === 200 && res && res.ok) {
             var renamed = res.name || name;
             var wasSelected = selected === name;
-            compareSel = compareSel.map(function (item) { return item === name ? renamed : item; });
+            comparison.rename(name, renamed);
             if (wasSelected) selected = renamed;
             loadRuns().then(function () {
-              if (compareSel.length === 2) renderCompare();
               if (wasSelected && selected === renamed) selectRun(renamed);
             });
             return;
@@ -962,9 +962,6 @@
     container.appendChild(actions);
   }
 
-  // ============ v49（需求 C）：双报告对比（轻量版：两列 KPI + 差值着色） ============
-  // 轻量版只做并排 KPI 对比 + Δ 方向着色，不做曲线同图叠加（完整版后续再说）。
-  // 排序约定：按采集时间戳排序，较旧 = "上次"（左列），较新 = "本次"（右列）。
   function renderPlatformReport(rows, name) {
     var box = document.getElementById('platform-report');
     var oldCards=box.querySelector('.platform-metric-grid');if(oldCards)window.PerfPlatformCards.dispose(oldCards);
@@ -1002,180 +999,532 @@
 
   }
 
-  function toggleCompare(name) {
-    ++compareSeq;
-    var idx = compareSel.indexOf(name);
-    if (idx >= 0) {
-      compareSel.splice(idx, 1);   // 取消选择
-    } else {
-      if (compareSel.length >= 2) compareSel.shift();   // 已满 2 条 → 替换最早选中的那条
-      compareSel.push(name);
+  // 对比使用报告统计结果。只保留两份摘要，不持有原始行、绘图点或图表实例。
+  function comparisonSummary(rows, name) {
+    if (!Array.isArray(rows) || !rows.length || !window.PerfFormats.report(rows[0])) {
+      throw new Error('报告数据无效');
     }
-    renderRuns();                    // 刷新列表项 ☑ 状态
-    if (compareSel.length === 2) renderCompare();
-    else {
-      var panel = document.getElementById('compare-panel');
-      if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
-      // v49 补漏：对比收起后，若尚未打开任何单报告，恢复占位提示（避免报告区空白）
-      var bodyEl = document.getElementById('report-body');
-      if (bodyEl && bodyEl.style.display !== 'block') setPlaceholder(PH_DEFAULT, true);
+    const platform = reportPlatform(rows[0], name);
+    if (rows[0].format !== 'perfcollect-platform-v1') {
+      const data = window.PerfCharts.prepareRows(rows);
+      const stats = window.PerfCharts.computeStats(data.rows, data.targetSwitched);
+      return {platform, stats, tails:stats.frame_tails, seconds:stats.durS, points:stats.count};
     }
+    const model = window.PerfReportModel.fromRows(rows);
+    const points = model.points, scale = {ns:1e-9, us:1e-6, ms:.001, s:1}[model.unit];
+    const items = window.PerfPlatformCards.reportSummaryItems(
+      model.descriptors, points, model.changed, model.aggregates);
+    return {
+      platform, items:window.PerfCharts.orderedReportItems(items), tails:window.PerfCharts.frameTails(points),
+      seconds:points.length && scale ? (points[points.length - 1].time - points[0].time) * scale : null,
+      points:model.sampleCount
+    };
   }
 
-  function clearCompare() {
-    ++compareSeq;
-    compareSel = [];
-    renderRuns();
-    var panel = document.getElementById('compare-panel');
-    if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
-    // v49 补漏：同上——未开单报告时恢复占位提示
-    var bodyEl = document.getElementById('report-body');
-    if (bodyEl && bodyEl.style.display !== 'block') setPlaceholder(PH_DEFAULT, true);
-  }
-
-  // 差值着色容差：|Δ| 相对基准(上次值)的 1%，低于此视为"基本持平"用中性灰，避免抖动变色
-  function _cmpDeltaClass(delta, base, higherBetter) {
-    if (delta == null || base == null || !isFinite(delta) || !isFinite(base)) return 'cmp-neutral';
-    var tol = Math.abs(base) * 0.01;
-    if (Math.abs(delta) <= tol) return 'cmp-neutral';
-    var improved = higherBetter ? delta > 0 : delta < 0;
-    return improved ? 'cmp-good' : 'cmp-bad';
-  }
-
-  function _cmpCell(v, unit, digits) {
-    if (v == null || !isFinite(v)) return '-';
-    return Number(v).toFixed(digits != null ? digits : 1) + (unit || '');
-  }
-
-  // v49 补漏：对比面板头部标题含用户备注/文件名（rename 备注来自用户输入），
-  // innerHTML 拼接前必须转义——与全站"createElement + textContent 免疫注入"策略一致。
-  function escHtml(s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-    });
-  }
-
-  function renderCompare() {
-    var panel = document.getElementById('compare-panel');
-    if (!panel) return;
-    // 对比面板显示时收起占位提示（未选单报告时占位符会与面板重叠）
-    setPlaceholder(PH_DEFAULT, false);
-    var seq = ++compareSeq;
-    // 按采集时间戳排序；旧报告无法解析时间时保留用户选择顺序。
-    var sel = compareSel.slice().sort(function (a, b) {
-      var ra = allRuns.filter(function (r) { return r.name === a; })[0];
-      var rb = allRuns.filter(function (r) { return r.name === b; })[0];
-      return (ra && rb && ra.run_id && rb.run_id)
-        ? (ra.run_id < rb.run_id ? -1 : ra.run_id > rb.run_id ? 1 : 0) : 0;
-    });
-    var oldName = sel[0], newName = sel[1];
-    panel.innerHTML = '<div class="cmp-loading">⏳ 正在加载对比数据…</div>';
-    panel.style.display = 'block';
-
-    var loads = sel.map(function (name) {
-      return window.PerfReportActions.readRows(name);
-    });
-    Promise.all(loads).then(function (results) {
-      if (seq !== compareSeq) return;   // 已有更新的对比请求，丢弃慢响应
-      if (!Array.isArray(results[0]) || !Array.isArray(results[1])) {
-        throw new Error('报告数据无效');
-      }
-      var stats = results.map(function(rows){
-        if (!rows.length) throw new Error('报告为空');
-        if (rows[0].format !== 'perfcollect-platform-v1') {
-          var prepared = window.PerfCharts.prepareRows(rows);
-          return window.PerfCharts.computeStats(prepared.rows, prepared.targetSwitched);
+  function comparisonMetrics(a, b) {
+    const frames = [], resources = [], range = [];
+    // better 为 1 表示越大越好，-1 表示越小越好，0 只报差值。
+    function add(group, key, label, unit, digits, better, read) {
+      // 以两列可见的精度做减法，保证差值与“只看变化”使用同一标准。
+      const values = [a, b].map(read).map(value => Number.isFinite(value) ? Number(value.toFixed(digits)) : null);
+      group.push({key, label, unit, digits, better, values});
+    }
+    if (a.stats && b.stats) {
+      add(frames, 'fps', '平均帧率', 'FPS', 1, 1, s => s.stats.fps_avg);
+      add(frames, 'fps_min', '最低帧率(除静止)', 'FPS', 1, 1, s => s.stats.fps_min_active ?? s.stats.fps_min);
+      if ([a,b].every(s => Number.isFinite(s.stats.big_jank_count))) {
+        if ([a,b].every(s => Number.isFinite(s.stats.jank_count))) {
+          add(frames, 'jank', 'Jank', '次', 0, -1, s => s.stats.jank_count);
         }
-        var model = window.PerfReportModel.fromRows(rows), points = model.points;
-        var scale = {ns:1e-9,us:1e-6,ms:.001,s:1}[model.unit];
-        return {platform:rows[0].platform, frame_tails:window.PerfCharts.frameTails(points),
-          count:model.sampleCount, durS:points.length && scale ? (points[points.length-1].time-points[0].time)*scale : 0,
-          summaries:window.PerfPlatformCards.reportSummaryItems(model.descriptors,points,model.changed,model.aggregates)};
+        add(frames, 'big_jank', 'BigJank', '次', 0, -1, s => s.stats.big_jank_count);
+      }
+      if ([a,b].every(s => Number.isFinite(s.stats.stutter_pct))) {
+        add(frames, 'stutter', 'Stutter 时长占比', '%', 2, -1, s => s.stats.stutter_pct);
+      }
+      add(resources, 'cpu', '平均进程 CPU', '%', 1, 0, s => s.stats.cpu_avg);
+      add(resources, 'pss', '峰值内存 (PSS)', 'MB', 1, 0, s => s.stats.pss_peak);
+      add(resources, 'temp', '平均温度', '°C', 1, -1, s => s.stats.temp_avg);
+    } else if (a.items && b.items && a.platform && a.platform === b.platform) {
+      // 同名指标也可能来自不同图层或使用不同的聚合方法。
+      for (const item of a.items) {
+        const {key, field, label, unit, signature} = item;
+        const match = b.items.find(x => x.key === key && x.field === field && x.label === label &&
+          x.unit === unit && x.signature === signature);
+        if (!match) continue;
+        const fps = /^fps(?:\.|$)/.test(key), jank = /^(?:big_)?jank(?:\.|$)/.test(key);
+        const stutter = key.startsWith('stutter.'), temp = /^(therm_battery_c|temperature\.battery_c)$/.test(key);
+        const displayLabel = stutter ? 'Stutter 时长占比' : jank ? label.replace(/ · 合计$/, '') : label;
+        add(fps || jank || stutter ? frames : resources, key + ':' + field, displayLabel, fps ? 'FPS' : unit,
+          stutter ? 2 : jank ? 0 : 1, fps ? 1 : jank || stutter || temp ? -1 : 0,
+          s => (s === a ? item : match).numericValue);
+      }
+    }
+    add(frames, 'p95', '帧时间 P95', 'ms', 1, -1, s => s.tails.p95_ms);
+    add(frames, 'low1', '1% Low', 'FPS', 1, 1, s => s.tails.low1);
+    add(frames, 'low5', '5% Low', 'FPS', 1, 1, s => s.tails.low5);
+    add(range, 'seconds', '时长', '秒', 0, 0, s => s.seconds);
+    add(range, 'points', '采样点数', '点', 0, 0, s => s.points);
+    return [['帧表现', frames], ['资源与温度', resources], ['报告范围', range]];
+  }
+
+  function createComparison() {
+    const stage = document.getElementById('compare-stage');
+    const panel = document.getElementById('compare-panel');
+    const slots = document.getElementById('cmp-slots');
+    const selection = document.getElementById('compare-slots');
+    const count = document.getElementById('cmp-count');
+    const only = document.getElementById('cmp-only');
+    const swap = panel.querySelector('[data-action=swap]');
+    const dialog = document.getElementById('compare-replace');
+    const note = panel.querySelector('.note'), status = panel.querySelector('.cmp-loading');
+    const scroll = panel.querySelector('.scroll');
+    const motion = matchMedia('(prefers-reduced-motion: no-preference)');
+    const cache = new Map();
+    let names = [], groups = [], origin = null, candidate = null, sequence = 0, flight = null;
+    let reportMotion = null;
+    const lookup = name => allRuns.find(run => run.name === name);
+    const title = run => run.remark || run.name.replace(/^.*\//, '');
+    const role = i => i ? 'B 对照' : 'A 基准';
+    const isOpen = () => names.length === 2;
+    const revision = run => JSON.stringify([run.mtime, run.size_kb, run.points, run.format, run.platform, !!run.is_recording]);
+    const pick = name => document.querySelector('#runs .run-item[data-name="' + CSS.escape(name) + '"] .compare-btn');
+
+    function node(tag, text, className) {
+      const el = document.createElement(tag);
+      if (text != null) el.textContent = text;
+      if (className) el.className = className;
+      return el;
+    }
+
+    function syncPick(button, name, animate = false) {
+      const index = names.indexOf(name), active = index >= 0;
+      const mark = button.firstElementChild;
+      const symbol = active ? 'AB'[index] : '☐';
+      if (mark.textContent === symbol) return;
+      button.classList.toggle('on', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.title = active ? '移出对比 ' + role(index) : '选择加入对比';
+      mark.textContent = symbol;
+      if (animate && motion.matches) {
+        mark.animate([{clipPath:'inset(0 0 0 100%)'}, {clipPath:'inset(0)'}], {duration:145, easing:'ease-out'});
+      }
+    }
+
+    function syncSlots() {
+      const opening = selection.hidden && names.length > 0;
+      selection.hidden = !names.length;
+      const n = names.length + ' / 2';
+      if (count.textContent !== n && motion.matches) count.animate([{opacity:.58}, {opacity:1}], {duration:140});
+      count.textContent = n;
+      [0,1].forEach(i => {
+        let line = slots.children[i];
+        if (!line) {
+          line = node('div', null, 'slot');
+          const remove = node('button', '×');
+          remove.type = 'button';
+          remove.onclick = () => {
+            toggle(names[i]);
+            (names.length ? slots.querySelector('button') : document.getElementById('filter-keyword')).focus({preventScroll:true});
+          };
+          line.append(node('strong', role(i)), node('span', null, 'slot-name'), remove);
+          slots.append(line);
+        }
+        const run = names[i] && lookup(names[i]);
+        const label = line.children[1], remove = line.lastElementChild;
+        const text = run ? title(run) : '未选择';
+        if (label.textContent !== text && motion.matches) label.animate([{opacity:.62}, {opacity:1}], {duration:155});
+        label.textContent = text;
+        label.title = run ? text : '';
+        remove.hidden = !run;
+        remove.title = '移除 ' + role(i) + '：' + text;
+        remove.setAttribute('aria-label', remove.title);
       });
-      var s0=stats[0], s1=stats[1];
-      var meta0 = allRuns.filter(function (r) { return r.name === oldName; })[0] || {};
-      var meta1 = allRuns.filter(function (r) { return r.name === newName; })[0] || {};
+      // 首次展开按当前字号和内容的实际高度让列表同步下移。
+      if (opening && motion.matches) {
+        selection.style.setProperty('--cmp-slots-height', selection.offsetHeight + 'px');
+      }
+    }
 
-      // 指标行定义：{label, get(stats), unit, digits, higherBetter}；higherBetter=null 表示不方向着色
-      var ROWS = [
-        { label: '平均帧率', get: function (s) { return s.fps_avg; }, unit: '', digits: 1, higherBetter: true },
-        { label: 'Jank', get: function (s) { return Number.isFinite(s.big_jank_count) ? s.jank_count : null; }, unit: ' 次', digits: 0, higherBetter: false, needBoth: true },
-        { label: 'BigJank', get: function (s) { return s.big_jank_count; }, unit: ' 次', digits: 0, higherBetter: false, needBoth: true },
-        { label: 'Stutter', get: function (s) { return s.stutter_pct; }, unit: '%', digits: 2, higherBetter: false, needBoth: true },
-        { label: '帧时间 P95', get: function (s) { return s.frame_tails.p95_ms; }, unit: 'ms', digits: 1, higherBetter: false },
-        { label: '最低帧率(除静止)', get: function (s) { return s.fps_min_active != null ? s.fps_min_active : s.fps_min; }, unit: 'FPS', digits: 1, higherBetter: true },
-        { label: '平均进程CPU', get: function (s) { return s.cpu_avg; }, unit: '%', digits: 1, higherBetter: null },
-        { label: '峰值内存(PSS)', get: function (s) { return s.pss_peak; }, unit: 'MB', digits: 1, higherBetter: null },
-        { label: '平均温度', get: function (s) { return s.temp_avg; }, unit: '°C', digits: 1, higherBetter: false },
-        { label: '采集时长', get: function (s) { return s.durS; }, unit: '', digits: null, higherBetter: null, asDuration: true },
-        { label: '采样点数', get: function (s) { return s.count; }, unit: '', digits: 0, higherBetter: null },
-      ];
+    function toggle(name) {
+      if (names.includes(name)) {
+        select(names.filter(n => n !== name));
+      } else if (isOpen()) {
+        candidate = name;
+        document.getElementById('cmp-replacement').textContent = '加入「' + title(lookup(name)) + '」。另一份报告保持不变。';
+        dialog.returnValue = '';
+        dialog.showModal();
+      } else {
+        const next = names.concat(name);
+        // 只在首次凑成一对时按采集时间排序。用户交换、指定替换或改名后保留角色。
+        if (next.length === 2) {
+          const [a,b] = next.map(lookup);
+          if (a.run_id && b.run_id && a.run_id > b.run_id) next.reverse();
+          origin = {seq:loadingSeq, top:reportMain.scrollTop, trigger:name};
+        }
+        select(next);
+      }
+    }
 
-      if (s0.platform || s1.platform) {
-        ROWS = ROWS.filter(function(row){return row.asDuration || row.label==='帧时间 P95' || row.label==='采样点数';});
-        ['low1','low5'].forEach(function(key,i){
-          ROWS.push({label:i?'5% Low':'1% Low', get:function(s){return s.frame_tails[key];},unit:' FPS',higherBetter:true});
-        });
-        if (s0.platform && s0.platform===s1.platform) {
-          s0.summaries.forEach(function(item){
-            var match=s1.summaries.find(function(x){return x.key===item.key && x.field===item.field &&
-              x.label===item.label && x.unit===item.unit && x.signature===item.signature;});
-            if(match)ROWS.push({label:item.label,get:function(s){return s===s0?item.numericValue:match.numericValue;},
-              unit:item.unit,digits:item.key.startsWith('stutter.')?2:undefined,higherBetter:item.key.startsWith('stutter.')?false:null});
-          });
+    dialog.addEventListener('close', () => {
+      if (dialog.open) return;
+      const name = candidate;
+      candidate = null;
+      if (!name || !lookup(name) || !isOpen()) return;
+      const index = ['A','B'].indexOf(dialog.returnValue);
+      if (index >= 0) select(names.map((n, i) => i === index ? name : n), index);
+      if (!drawer.inert) pick(name)?.focus({preventScroll:true});
+    });
+
+    function select(next, replacement = -1) {
+      endSwap();
+      const previous = names;
+      names = next;
+      for (const name of new Set([...previous, ...names])) {
+        const button = pick(name);
+        if (button) syncPick(button, name, true);
+      }
+      syncSlots();
+      syncPlaceholder();
+      if (isOpen()) {
+        if (!pinned && !matchMedia('(min-width:900px)').matches) openDrawer(false);
+        show(replacement);
+        return;
+      }
+      ++sequence;
+      cache.clear();
+      if (!origin) return;
+      candidate = null;
+      if (dialog.open) dialog.close();
+      groups = [];
+      only.checked = false;
+      panel.getAnimations({subtree:true}).forEach(animation => animation.cancel());
+      stage.classList.remove('is-opening');
+      panel.hidden = true;
+      scroll.replaceChildren();
+      reportMotion?.cancel();
+      if (origin.seq === loadingSeq) {
+        reportMain.scrollTop = origin.top;
+        const current = reportMain.querySelector('.report-reveal');
+        if (current && motion.matches) {
+          reportMotion = current.animate([{opacity:.9, translate:'-8px 0'}, {opacity:1, translate:'0 0'}],
+            {duration:165, easing:'cubic-bezier(.2,.75,.25,1)'});
         }
       }
+      origin = null;
+    }
 
-      function cellHtml(s, row) {
-        if (row.asDuration) return fmtDuration(row.get(s));
-        return _cmpCell(row.get(s), row.unit, row.digits);
+    function syncRuns() {
+      if (candidate && !lookup(candidate)) {
+        candidate = null;
+        dialog.close();
       }
-
-      var rowsHtml = ROWS.filter(row => !row.needBoth || (Number.isFinite(row.get(s0)) && Number.isFinite(row.get(s1)))).map(function (row) {
-        var v0 = row.get(s0), v1 = row.get(s1);
-        var delta = (v0 != null && v1 != null && isFinite(v0) && isFinite(v1) && !row.asDuration)
-          ? v1 - v0 : null;
-        var dClass = row.higherBetter != null && delta != null
-          ? _cmpDeltaClass(delta, v0, row.higherBetter)
-          : 'cmp-neutral';
-        var dText = row.asDuration
-          ? ''   // 时长差值省略（头部已显示各自时长）
-          : (delta == null ? '—' : (delta > 0 ? '+' : '') + Number(delta).toFixed(row.digits != null ? row.digits : 1));
-        return '<div class="cmp-row">' +
-          '<div class="cmp-label">' + escHtml(row.label) + '</div>' +
-          '<div class="cmp-val">' + escHtml(cellHtml(s0, row)) + '</div>' +
-          '<div class="cmp-val">' + escHtml(cellHtml(s1, row)) + '</div>' +
-          '<div class="cmp-delta ' + dClass + '">' + dText + '</div>' +
-          '</div>';
-      }).join('');
-
-      var title0 = escHtml(meta0.remark || oldName.replace(/^.*\//, '')) + ' <span class="cmp-meta">' + escHtml(meta0.mtime || '') + '</span>';
-      var title1 = escHtml(meta1.remark || newName.replace(/^.*\//, '')) + ' <span class="cmp-meta">' + escHtml(meta1.mtime || '') + '</span>';
-
-      panel.innerHTML =
-        '<div class="cmp-head">' +
-          '<strong class="cmp-title">📊 报告对比</strong>' +
-          '<span class="cmp-hint">上次 → 本次 · 绿=改善 红=退化</span>' +
-          '<span class="cmp-close" id="cmp-close" title="关闭对比">✕</span>' +
-        '</div>' +
-        '<div class="cmp-grid">' +
-          '<div class="cmp-cols-head">' +
-            '<div class="cmp-label"></div>' +
-            '<div class="cmp-col-head">上次<br>' + title0 + '</div>' +
-            '<div class="cmp-col-head">本次<br>' + title1 + '</div>' +
-            '<div class="cmp-col-head cmp-delta">Δ</div>' +
-          '</div>' +
-          rowsHtml +
-        '</div>';
-      var closeBtn = document.getElementById('cmp-close');
-      if (closeBtn) {
-        enableReportAction(closeBtn, closeBtn.title);
-        closeBtn.onclick = clearCompare;
+      if (!names.length) return;
+      const runs = names.map(lookup);
+      if (runs.some(run => !run)) {
+        select(names.filter(lookup));
+        return;
       }
-    }).catch(function (e) {
-      if (seq !== compareSeq) return;
-      panel.textContent = '对比数据读取失败';
+      const changed = runs.some((run, i) => slots.children[i].children[1].textContent !== title(run));
+      if (changed) syncSlots();
+      if (isOpen() && (changed || runs.some(run => cache.get(run.name)?.revision !== revision(run)))) show();
+    }
+
+    // 加载卡暂时覆盖原报告。结果或错误就绪时一次排版，避免逐帧推移下方图表。
+    function finishOpening() {
+      if (!stage.classList.contains('is-opening')) return;
+      stage.classList.remove('is-opening');
+      reportMain.scrollTop = 0;
+      if (!motion.matches) return;
+      const current = reportMain.querySelector('.report-reveal');
+      if (current) {
+        reportMotion = current.animate([{opacity:0}, {opacity:1}], {duration:170, easing:'ease-out'});
+      }
+      if (scroll.firstChild) {
+        scroll.animate([{opacity:0, translate:'0 6px'}, {opacity:1, translate:'0 0'}],
+          {id:'compare-results-enter', duration:220, easing:'cubic-bezier(.22,.6,.3,1)', fill:'backwards'});
+      }
+    }
+
+    function summary(run) {
+      const name = run.name, version = revision(run);
+      const previous = cache.get(name);
+      if (previous?.revision === version) return previous.promise;
+      const entry = {revision:version};
+      cache.set(name, entry);
+      entry.promise = window.PerfReportActions.readRows(name).then(rows => {
+        if (cache.get(name) === entry) return comparisonSummary(rows, name);
+      }).catch(error => {
+        if (cache.get(name) === entry) cache.delete(name);
+        throw error;
+      });
+      return entry.promise;
+    }
+
+    async function show(replacement = -1) {
+      const seq = ++sequence;
+      if (panel.hidden) {
+        reportMotion?.cancel();
+        stage.classList.add('is-opening');
+        panel.hidden = false;
+        if (motion.matches) {
+          // 保持卡片底色不透明，避免加载时两组标题叠在一起。
+          for (const el of [panel.querySelector('.compare-head'), status]) {
+            el.animate([{opacity:.15}, {opacity:1}], {duration:150, easing:'ease-out'});
+          }
+        }
+      }
+      swap.disabled = only.disabled = true;
+      panel.setAttribute('aria-busy', 'true');
+      status.hidden = !!scroll.firstChild;
+      status.textContent = '正在加载对比数据…';
+      note.hidden = !scroll.firstChild;
+      for (const name of cache.keys()) if (!names.includes(name)) cache.delete(name);
+      try {
+        const [a, b] = await Promise.all(names.map(name => summary(lookup(name))));
+        if (seq !== sequence) return;
+        groups = comparisonMetrics(a, b);
+        note.textContent = (a.platform === b.platform ? '同系统按相同口径比较。' : '跨系统仅展示两份报告共同可比的指标。') +
+          ' 绿色为改善，红色为退步，灰色不作判断。';
+        note.hidden = false;
+        status.hidden = true;
+        renderTable(false, replacement);
+        swap.disabled = only.disabled = false;
+      } catch (error) {
+        if (seq !== sequence) return;
+        scroll.replaceChildren();
+        note.hidden = true;
+        status.hidden = false;
+        status.textContent = '对比数据读取失败';
+      } finally {
+        if (seq === sequence) {
+          finishOpening();
+          panel.removeAttribute('aria-busy');
+        }
+      }
+    }
+
+    function identity(el, run) {
+      el.querySelector('.column-name').textContent = title(run);
+      el.querySelector('.platform').textContent = [platformLabels[run.platform] || '平台信息未记录', run.mtime].filter(Boolean).join(' · ');
+    }
+
+    const fmt = (value, digits) => value.toLocaleString('zh-CN', {minimumFractionDigits:digits, maximumFractionDigits:digits});
+    function difference(metric) {
+      const [a, b] = metric.values;
+      return Number.isFinite(a) && Number.isFinite(b) ? Number((b - a).toFixed(metric.digits)) : null;
+    }
+    function setDifference(cell, m, delta) {
+      const direction = Math.sign(delta || 0);
+      const color = Math.abs(delta) <= Math.abs(m.values[0]) * .01 ? 0 : direction * m.better;
+      cell.className = 'cmp-delta ' + (delta === null ? 'missing' : color > 0 ? 'better' : color < 0 ? 'worse' : 'neutral');
+      cell.textContent = delta === null ? '—' : (direction > 0 ? '↑ +' : direction < 0 ? '↓ −' : '') +
+        fmt(Math.abs(delta), m.digits) + ' ' + (m.unit === '%' ? '百分点' : m.unit);
+    }
+
+    function buildTable() {
+      const table = node('table');
+      table.setAttribute('aria-label', '报告差异');
+      const head = table.createTHead().insertRow();
+      head.append(node('th', '指标'));
+      names.forEach((name, i) => {
+        const th = node('th'), info = node('div', null, 'report-identity');
+        info.append(node('span', null, 'column-name'), node('span', null, 'platform'));
+        identity(info, lookup(name));
+        th.append(node('span', role(i), 'role'), info);
+        head.append(th);
+      });
+      head.append(node('th', '差值  B − A'));
+      for (const th of head.cells) th.scope = 'col';
+      const body = table.createTBody();
+      for (const [group, metrics] of groups) {
+        let heading;
+        for (const m of metrics) {
+          const delta = difference(m);
+          if (only.checked && (delta === null || delta === 0)) continue;
+          if (!heading) {
+            heading = body.insertRow();
+            heading.className = 'group';
+            const label = node('th', group);
+            label.colSpan = 4;
+            heading.append(label);
+          }
+          const row = body.insertRow(), label = node('th', m.label);
+          row.dataset.metric = m.key;
+          row.className = 'cmp-row';
+          label.scope = 'row';
+          row.append(label);
+          for (const value of m.values) {
+            const text = Number.isFinite(value) ? fmt(value, m.digits) + ' ' + m.unit : '—';
+            row.insertCell().append(node('span', text, 'pair-value'));
+          }
+          setDifference(row.insertCell(), m, delta);
+        }
+      }
+      if (!body.rows.length) {
+        const empty = body.insertRow().insertCell();
+        empty.colSpan = 4;
+        empty.className = 'empty';
+        empty.textContent = '没有数值变化';
+      }
+      return table;
+    }
+
+    // 筛选从可见高度和行位置续播。原生横向滚动留在同一容器，纵向交给报告主区。
+    function renderTable(filter, replacement = -1) {
+      endSwap();
+      // 首次加载没有旧表。仅在更新现有表格时测量位置。
+      const left = scroll.firstChild ? scroll.scrollLeft : 0;
+      const start = filter && motion.matches ? scroll.getBoundingClientRect() : null;
+      const previous = new Map();
+      if (motion.matches && (filter || replacement >= 0)) {
+        for (const row of scroll.querySelectorAll('tbody tr')) {
+          previous.set(row.dataset.metric || row.textContent, row);
+        }
+      }
+      const tops = new Map();
+      if (filter) previous.forEach((row, key) => tops.set(key, row.getBoundingClientRect().top - start.top));
+      if (scroll.firstChild) scroll.getAnimations().forEach(animation => animation.cancel());
+      const table = buildTable();
+      scroll.replaceChildren(table);
+      if (left) scroll.scrollLeft = left;
+      if (!motion.matches) return;
+      if (filter) {
+        const end = scroll.getBoundingClientRect();
+        const timing = {duration:160, easing:'ease-out', fill:'backwards'};
+        if (Math.abs(start.height - end.height) > .5) {
+          scroll.animate([{height:start.height + 'px'}, {height:end.height + 'px'}], timing);
+        }
+        for (const row of table.tBodies[0].rows) {
+          const old = tops.get(row.dataset.metric || row.textContent);
+          if (old == null) row.animate([{opacity:.24}, {opacity:1}], {duration:140, easing:'ease-out'});
+          else {
+            const shift = old - (row.getBoundingClientRect().top - end.top);
+            if (Math.abs(shift) > 1) row.animate([{transform:'translateY(' + shift + 'px)'}, {transform:'none'}], timing);
+          }
+        }
+      } else if (replacement >= 0) {
+        const fade = el => el.animate([{opacity:.62}, {opacity:1}], {duration:155, easing:'ease-out'});
+        const index = replacement + 1;
+        fade(table.tHead.rows[0].cells[index].querySelector('.report-identity'));
+        for (const row of table.querySelectorAll('.cmp-row')) {
+          const before = previous.get(row.dataset.metric);
+          for (const i of [index, 3]) {
+            if (before?.cells[i].textContent !== row.cells[i].textContent) fade(row.cells[i]);
+          }
+        }
+      }
+    }
+
+    function endSwap() {
+      if (!flight) return;
+      for (const animation of flight.animations) animation.cancel();
+      flight = null;
+    }
+
+    function swapReports() {
+      const table = scroll.querySelector('table');
+      if (!table || swap.disabled) return;
+      const headers = table.querySelectorAll('.report-identity');
+      const labels = slots.querySelectorAll('.slot-name');
+      const span = headers[1].parentElement.getBoundingClientRect().right - headers[0].parentElement.getBoundingClientRect().right;
+      const rise = labels[1].parentElement.getBoundingClientRect().top - labels[0].parentElement.getBoundingClientRect().top;
+      const progress = flight?.clock.effect.getComputedTiming().progress;
+      const from = progress == null ? 0 : 1 - progress;
+      const front = flight?.front || names[0];
+      endSwap();
+
+      names.reverse();
+      const columns = [[],[]], deltas = [], picks = [], metrics = new Map();
+      // 一并交换当前被筛掉的行，恢复全部指标时沿用新的 A/B 方向。
+      for (const [,items] of groups) for (const item of items) {
+        item.values.reverse();
+        metrics.set(item.key, item);
+      }
+      for (const row of table.querySelectorAll('.cmp-row')) {
+        const m = metrics.get(row.dataset.metric);
+        const left = row.cells[1].firstElementChild, right = row.cells[2].firstElementChild;
+        [left.textContent, right.textContent] = [right.textContent, left.textContent];
+        columns[0].push(left);
+        columns[1].push(right);
+        const cell = row.cells[3], delta = difference(m);
+        setDifference(cell, m, delta);
+        if (delta) deltas.push(cell);
+      }
+      names.forEach((name, i) => {
+        const run = lookup(name);
+        identity(headers[i], run);
+        labels[i].textContent = labels[i].title = title(run);
+        const remove = labels[i].nextElementSibling;
+        remove.title = '移除 ' + role(i) + '：' + title(run);
+        remove.setAttribute('aria-label', remove.title);
+        const button = pick(name);
+        if (button) {
+          syncPick(button, name);
+          picks.push(button.firstElementChild);
+        }
+      });
+      if (!motion.matches || from > .995) return;
+      // 两列数值沿相反方向走弧线，表头和左栏名称同步。连点时从当前进度折返。
+      const compact=span<180;
+
+      const duration=Math.round(230*Math.sqrt(1-from));
+      const timing={duration,easing:from?'cubic-bezier(.16,.64,.28,1)':'cubic-bezier(.36,.01,.22,1)'};
+      const animations=[];
+      function play(el,frames){
+        const anim=el.animate(frames,timing);
+        animations.push(anim);
+        return anim;
+      }
+      const path=fn=>Array.from({length:17},(_,i)=>{
+        const p=from+(1-from)*i/16;
+        return fn(1-p,Math.sin(Math.PI*p)**2);
+      });
+      names.forEach((name,i)=>{
+        const direction=i?-1:1, ahead=name===front;
+        const values=path((remaining,cross)=>({
+          transform:'translate3d('+direction*span*remaining+'px,'+(ahead?-8:8)*(compact?1-(1-cross)**4:cross)+'px,0)',
+          opacity:ahead?1:1-.34*cross
+        }));
+        for(const el of columns[i])play(el,values);
+        // Let the leading heading pass in front without superimposing two names.
+        play(headers[i],path((remaining,cross)=>({
+          transform:'translate3d('+direction*span*remaining+'px,'+(ahead?-2:2)*cross+'px,0)',
+          zIndex:ahead?2:1,opacity:ahead?1:Math.max(0,1-(compact?4:2.1)*cross)
+        })));
+        play(labels[i],path((remaining,cross)=>({
+          transform:'translate3d('+(ahead?4:-4)*cross+'px,'+direction*rise*remaining+'px,0)',
+          zIndex:ahead?2:1,opacity:ahead?1:Math.max(0,1-2.25*cross)
+        })));
+      });
+      for(const cell of deltas)play(cell,[{opacity:.32},{opacity:.46,offset:.42},{opacity:1}]);
+      for(const mark of picks)play(mark,[{opacity:.32},{opacity:1}]);
+      const spin=front===names[1]?1:-1;
+      const clock=play(swap.querySelector('svg'),[{transform:'rotate('+(-180*spin*(1-from))+'deg)'},{transform:'rotate(0)'}]);
+      flight={front,clock,animations};
+      clock.finished.then(()=>{if(flight?.clock===clock)flight=null;},()=>{});
+    }
+
+    motion.addEventListener('change', () => {
+      if (motion.matches) return;
+      endSwap();
+      reportMotion?.cancel();
+      for (const root of [panel, selection]) root.getAnimations({subtree:true}).forEach(a => a.cancel());
     });
+    only.onchange = () => renderTable(true);
+    swap.onclick = swapReports;
+    document.getElementById('cmp-close').onclick = () => {
+      const trigger = origin?.trigger;
+      select([]);
+      const target = !drawer.inert && trigger && pick(trigger);
+      (target || drawerToggle).focus({preventScroll:true});
+    };
+    return {
+      isOpen, toggle, syncPick, syncRuns,
+      close() { if (isOpen()) select([]); },
+      rename(oldName, newName) {
+        names = names.map(name => name === oldName ? newName : name);
+      }
+    };
   }
 
   // 筛选控件：输入、切换和清除均即时过滤。
@@ -1475,6 +1824,7 @@
     try { localStorage.setItem('perfcollect_history_drawer_pinned', pinned ? '1' : '0'); } catch (_) {}
   };
   document.addEventListener('pointerdown', function(e) {
+    if (e.target.closest('#compare-panel') && matchMedia('(min-width:900px)').matches) return;
     if (!pinned && !drawer.inert && !drawer.contains(e.target) && !drawerToggle.contains(e.target)
         && !e.target.closest('dialog,[role="dialog"],.perf-select-menu')) openDrawer(false);
   });
@@ -1544,19 +1894,162 @@
     if(unlock)unlock();else if(!drawer.inert)openDrawer(false);
   });
 
-  // During the transition, map the existing grid into the current plot width.
-  // Fixed grid margins keep the final axis positions aligned with the resized chart.
+  // During a dock transition ECharts retains its own coordinate space for
+  // picking. Only the plot interior changes scale. Move text at native width.
   var reportMain = document.querySelector('.report-main');
   var lastMainWidth = reportMain.clientWidth;
   var settleTimer;
   var movingPlots = new Map();
-  function clearPlotTransform(el) {
+  function finishPlotMotion(el) {
     var motion = movingPlots.get(el);
     if (!motion) return;
-    motion.layer.style.removeProperty('transform');
-    if (motion.line) motion.line.style.removeProperty('translate');
+    motion.layer.style.opacity = motion.opacity;
+    motion.cover.remove();
+    motion.ctx.canvas.width = 0;
     delete el.__historyGridMotion;
     movingPlots.delete(el);
+  }
+  function plotTicks(model,grid) {
+    // Android FPS uses a hidden numeric axis for the frame windows and a
+    // visible category axis for the timeline. Slice at the latter's ticks.
+    var primary = model.getComponent('xAxis');
+    var axis = (primary?.get('show') === false ? model.getComponent('xAxis',1) : primary)?.axis;
+    if (!axis) return [];
+    return axis.getViewLabels().map(label => ({
+      x:axis.toGlobalCoord(axis.dataToCoord(label.tickValue)),
+      text:label.formattedLabel
+    })).filter(t => t.x >= grid.x - 1 && t.x <= grid.x + grid.width + 1);
+  }
+
+  // A new ECharts tick interval is available only after the final resize.
+  // Animate narrow text strips independently, never the plot or its readings.
+  var tickTransitions = new WeakMap();
+  function transitionTicks(chart, motion) {
+    var model = chart.getModel(), grid = model.getComponent('grid')?.coordinateSystem?.getRect();
+    if (!grid?.width || !motion.ticks.length || !motion.cover.animate) return;
+    var ticks = plotTicks(model,grid), width = chart.getWidth();
+    var previous = motion.ticks.map(t => ({
+      x:grid.x + (t.x-motion.left) * grid.width / motion.grid.width, text:t.text
+    }));
+    function same(a,b) { return a.text === b.text && Math.abs(a.x-b.x) < 1; }
+    if (!ticks.length || (ticks.length === previous.length && ticks.every((t,i) => same(t,previous[i])))) return;
+
+    var el = chart.getDom(), layer = motion.layer, ratio = motion.ratio;
+    var y = Math.round(grid.y + grid.height) + 1, h = chart.getHeight() - y;
+    if (h <= 0 || layer.parentElement !== el) return;
+    var band = document.createElement('div');
+    band.className = 'history-tick-motion';
+    band.style.height = h + 'px';
+    band.setAttribute('aria-hidden','true');
+    function strip() {
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(h * ratio);
+      band.appendChild(canvas);
+      return canvas.getContext('2d');
+    }
+    var fixed = strip(), outgoing = strip(), incoming = strip();
+    if (!fixed || !outgoing || !incoming) return;
+    // Keep common anchors stationary. Slice between neighboring ticks so
+    // even asynchronous axes use their own native formatter and pixel ratio.
+    function copy(labels,other,sources,target) {
+      var from = 0;
+      labels.forEach(function(label,i) {
+        var to = i+1 < labels.length ? Math.round((label.x+labels[i+1].x)*ratio/2) : fixed.canvas.width;
+        var shared = other.some(t => same(label,t));
+        var ctx = shared ? fixed : target;
+        if ((!shared || target === incoming) && to > from) {
+          sources.forEach(function(source) {
+            ctx.drawImage(source,from,source.height-ctx.canvas.height,to-from,ctx.canvas.height,
+              from,0,to-from,ctx.canvas.height);
+          });
+        }
+        from = to;
+      });
+    }
+    copy(previous,ticks,[motion.ctx.canvas],outgoing);
+    // resize updates the model before ZRender repaints. Finish its queued
+    // paint once, or the incoming strip would still contain the old ticks.
+    chart.getZr().flush();
+    copy(ticks,previous,Array.from(layer.querySelectorAll('canvas')),incoming);
+    var clip = layer.style.clipPath;
+    layer.style.clipPath = 'inset(0 0 '+h+'px)';
+    el.appendChild(band);
+    var leave = outgoing.canvas.animate([{opacity:1},{opacity:0,transform:'translateY(-2px)'}],
+      {duration:70,easing:'ease-in',fill:'forwards'});
+    var enter = incoming.canvas.animate([{opacity:0,transform:'translateY(2px)'},{opacity:1,transform:'none'}],
+      {delay:65,duration:105,easing:'ease-out',fill:'both'});
+    function finish() {
+      if (tickTransitions.get(el) !== finish) return;
+      tickTransitions.delete(el);
+      layer.style.clipPath = clip;
+      chart.off('datazoom',finish);
+      leave.cancel();
+      enter.cancel();
+      band.remove();
+    }
+    tickTransitions.set(el,finish);
+    chart.on('datazoom',finish);
+    enter.finished.then(finish,finish);
+  }
+  function startPlotMotion(chart, el) {
+    tickTransitions.get(el)?.();
+    var model = chart.getModel();
+    var grid = model.getComponent('grid')?.coordinateSystem?.getRect();
+    var layer = chart.getZr().painter.getViewportRoot();
+    var sources = Array.from(layer.querySelectorAll('canvas')).filter(c => c.width && c.height);
+    if (!grid?.width || !sources.length) return;
+    var width = chart.getWidth(), height = chart.getHeight();
+    if (!width || !height) return;
+    var ratio = sources[0].width / width;
+    var cover = document.createElement('div'), canvas = document.createElement('canvas');
+    cover.className = 'history-plot-motion';
+    cover.setAttribute('aria-hidden','true');
+    // One reusable buffer for the widest frame, clipped to the moving card.
+    canvas.width = Math.ceil(Math.max(width,reportMain.parentElement.clientWidth) * ratio);
+    canvas.height = sources[0].height;
+    canvas.style.width = canvas.width / ratio + 'px';
+    canvas.style.height = height + 'px';
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    var ticks = plotTicks(model,grid);
+    var motion = {width, height, left:grid.x, scale:1, grid, ticks, layer, sources, cover, ctx, ratio, opacity:layer.style.opacity};
+    cover.appendChild(canvas);
+    el.appendChild(cover);
+    layer.style.opacity = '0';
+    movingPlots.set(el,motion);
+    el.__historyGridMotion = motion;
+    return motion;
+  }
+  function paintPlotMotion(motion, delta) {
+    var {ctx, ratio, width, height, grid, ticks} = motion;
+    var left = Math.round(grid.x), right = Math.round(grid.x + grid.width);
+    // Leave the outermost y tick labels intact on both sides of the grid.
+    var top = Math.round(grid.y) - 7, bottom = Math.round(grid.y + grid.height) + 7;
+    motion.scale = 1 + delta / grid.width;
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    motion.sources.forEach(function(source) {
+      function strip(x, y, w, h, to, span = w) {
+        if (w <= 0 || h <= 0) return;
+        ctx.drawImage(source, x*ratio,y*ratio,w*ratio,h*ratio, Math.round(to*ratio),y*ratio,span*ratio,h*ratio);
+      }
+      // Header contains the left axis title, then a right-aligned legend and unit.
+      var split = left + 80;
+      strip(split,0,width-split,top,split+delta);
+      strip(0,0,split,top,0);
+      strip(0,top,left,bottom-top,0);
+      strip(left,top,right-left,bottom-top,left,right-left+delta);
+      strip(right,top,width-right,bottom-top,right+delta);
+      // Move each label by its tick's share of the width change.
+      var from = 0;
+      ticks.forEach(function(tick,i) {
+        var x = tick.x;
+        var end = i+1 < ticks.length ? Math.round((x+ticks[i+1].x)/2) : width;
+        strip(from,bottom,end-from,height-bottom,from+(x-grid.x)*delta/grid.width);
+        from = end;
+      });
+      if (!ticks.length) strip(0,bottom,width,height-bottom,delta);
+    });
   }
   function fitVisiblePlots() {
     var view = reportMain.getBoundingClientRect();
@@ -1566,31 +2059,28 @@
       var bounds = el.getBoundingClientRect();
       if (bounds.bottom < view.top || bounds.top > view.bottom) return;
       var motion = movingPlots.get(el);
-      if (!motion) {
-        var grid = chart.getModel()?.getComponent('grid')?.coordinateSystem?.getRect();
-        var layer = chart.getZr().painter.getViewportRoot();
-        if (!grid || !grid.width || !layer) return;
-        motion = {layer:layer, left:grid.x, gridWidth:grid.width, width:chart.getWidth()};
-        movingPlots.set(el, motion);
+      if (motion && (motion.layer.parentElement !== el || motion.ctx.canvas.width < el.clientWidth * motion.ratio)) {
+        finishPlotMotion(el);
+        motion = null;
       }
-      var scale = 1 + (el.clientWidth - motion.width) / motion.gridWidth;
-      if (scale <= 0) return;
-      var shift = motion.left * (1 - scale);
-      motion.layer.style.transform = 'matrix(' + scale + ',0,0,1,' + shift + ',0)';
-      motion.scale = scale;
-      el.__historyGridMotion = motion;
-      motion.line = el.querySelector('.pin-line');
-      if (motion.line) {
-        var lineX = parseFloat(motion.line.style.left);
-        if (Number.isFinite(lineX)) motion.line.style.translate = ((lineX - motion.left) * (scale - 1)) + 'px';
-      }
+      if (!motion) motion = startPlotMotion(chart,el);
+      if (motion && motion.grid.width + el.clientWidth > motion.width)
+        paintPlotMotion(motion,el.clientWidth - motion.width);
     });
   }
   function resizePlot(el) {
-    clearPlotTransform(el);
-    var chart = echarts.getInstanceByDom(el);
-    if (chart && el.clientWidth && chart.getWidth() !== el.clientWidth) {
+    var chart = echarts.getInstanceByDom(el), motion = movingPlots.get(el);
+    if (!chart || !el.clientWidth || chart.getWidth() === el.clientWidth) {
+      finishPlotMotion(el);
+      return;
+    }
+    tickTransitions.get(el)?.();
+    try {
       window.PerfCharts.resizeChart(chart,{animation:{duration:0}});
+      if (motion && !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+        transitionTicks(chart,motion);
+    } finally {
+      finishPlotMotion(el);
     }
   }
   var deferredPlots = new IntersectionObserver(function(entries) {
@@ -1604,7 +2094,6 @@
   function settlePlotWidths() {
     clearTimeout(settleTimer);
     lastMainWidth = reportMain.clientWidth;
-    movingPlots.forEach((_, el) => clearPlotTransform(el));
     deferredPlots.disconnect();
     var view = reportMain.getBoundingClientRect();
     reportMain.querySelectorAll('.chart').forEach(function(el) {
@@ -1613,6 +2102,7 @@
       if (bounds.bottom >= view.top && bounds.top <= view.bottom) resizePlot(el);
       else deferredPlots.observe(el);
     });
+    movingPlots.forEach((_, el) => finishPlotMotion(el));
     window.PerfCharts.refreshPinPosition();
   }
   new ResizeObserver(function () {

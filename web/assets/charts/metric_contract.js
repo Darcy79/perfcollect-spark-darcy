@@ -44,12 +44,27 @@
   function displayUnit(m,key) { return conversion(m,key)[0]; }
   function factor(m,key) { return conversion(m,key)[1]; }
 
+  // Only rate series share direction labels. Retain original counter and delta names.
+  function networkDirection(key, metric) {
+    if (key === 'rx_kbps') return '下行';
+    if (key === 'tx_kbps') return '上行';
+    if (metric?.statistic === 'counter_rate') {
+      if (key === 'network.process_rx_bytes') return '下行';
+      if (key === 'network.process_tx_bytes') return '上行';
+    }
+    if (metric?.statistic === 'native_rate' && metric.unit === 'bytes/s') {
+      if (key === 'net_down_delta') return '下行';
+      if (key === 'net_up_delta') return '上行';
+    }
+    return '';
+  }
+
   // Legacy flat keys are qualified by their block. Unknown metrics stay raw
   // unless their descriptor explicitly carries a supported conversion.
   var androidFields={
     cpu:[['进程','cpu_proc_pct','%'],['整机','cpu_total_pct','%']],
     mem:[['PSS','pss_kb','KB'],['RSS','vmrss_kb','KB']],
-    net:[['下行','rx_kbps','KB/s'],['上行','tx_kbps','KB/s']],
+    net:['rx_kbps','tx_kbps'].map(key => [networkDirection(key),key,'KB/s']),
     gpu:[['GPU 负载','load_pct','%']],
     therm:[['温度','temp_c','°C']]
   };
@@ -206,7 +221,7 @@
   }
   window.PerfMetricContract=Object.freeze({
     describe, displayUnit, factor, diskRate, metricSignature, smartPerfMemory, gameJankKeys, smartPerfJankKeys,
-    metricIsFresh, heldLabel, gaugeWindowReader, androidRangeFields, androidDisplayRows,
+    metricIsFresh, heldLabel, gaugeWindowReader, androidRangeFields, androidDisplayRows, networkDirection,
     androidPoint:row=>androidDisplayByRaw.get(row)||row, processResourceObserved, platformDisplayPoints
   });
 })();

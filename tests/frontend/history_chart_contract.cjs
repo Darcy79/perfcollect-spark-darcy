@@ -93,6 +93,11 @@ async function verifyPin(panel, expected) {
   });
   assert.equal(state.overflow, false, 'inspector must fit even with long metric names');
   assert.deepEqual(state.errors, []);
+  for (const group of state.groups.filter(g => /^(进程)?网络/.test(g.title))) {
+    const labels = group.values.map(value => value.label);
+    if (labels.some(label => /累计|增量/.test(label))) continue;
+    assert.deepEqual(labels, ['下行', '上行'].filter(dir => labels.includes(dir)), 'network directions in axis order');
+  }
   for (const group of expected) {
     const pin = state.groups.find(g => g.title.startsWith(group.title) ||
       (group.title === 'CPU 占用' && g.title === 'CPU'));

@@ -2244,6 +2244,14 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
  eq(cards.keys.includes('network.process_rx_bytes'),true,'公共登记进程累计接收字段');
  eq(cards.keys.includes('network.process_tx_bytes'),true,'公共登记进程累计发送字段');
  eq(cards.metricName('network.process_rx_bytes',{}),'进程网络累计接收','网络累计量不标为速率');
+ eq(cards.metricName('net_down_delta',{unit:'bytes',statistic:'delta'}),'网络接收增量','鸿蒙原始增量不冒充下行速率');
+ eq(window.PerfMetricContract.androidRangeFields('net').map(item=>item[0]).join('/'),'下行/上行','Android 网络方向使用通用名称');
+ for(const [system,keys,descriptor] of [
+   ['iOS',['network.process_rx_bytes','network.process_tx_bytes'],{unit:'KB/s',statistic:'counter_rate'}],
+   ['鸿蒙',['net_down_delta','net_up_delta'],{unit:'bytes/s',statistic:'native_rate'}]
+ ]){
+   eq(keys.map(key=>cards.metricName(key,descriptor)).join('/'),'下行/上行',system+' 网络速率使用通用方向名');
+ }
  eq(JSON.stringify(cards.data([{time:0,values:{'network.process_rx_bytes':0},observation_mode:'metric_update'},
    {time:1,values:{fps:60},observation_mode:'metric_update'}],'network.process_rx_bytes',0,'s')),JSON.stringify([[0,0]]),'网络有效0保留且不被FPS事件插入缺失');
 }
@@ -2571,6 +2579,7 @@ Promise.all(actionChecks).then(() => {
  const down={unit:'bytes/s',statistic:'native_rate',source:'SP_daemon.networkDown',value:0};
  const up={...down,source:'SP_daemon.networkUp',value:2048};
  const network={net_down_delta:down,net_up_delta:up};
+ eq(c.overviewItems(network,[],[],false)[0].label,'网络下行','独立实时总览保留网络上下文');
  eq(c.overviewItems(network,[],[],false).map(item=>item.key+'='+item.value).join(','),'net_down_delta=0','实时总览只列下行，保留有效零');
  const view={version:1,label:'上行',group:'网络流量',color:'#fc6790',summary:['mean']};
  eq(c.overviewItems({net_up_delta:{...up,view}},[{values:{net_up_delta:2048}}],[],false).length,0,'只有上行的旧描述也不回填实时总览');
