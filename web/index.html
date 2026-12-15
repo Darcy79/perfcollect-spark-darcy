@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=309">
+<link rel="stylesheet" href="/assets/style.css?v=311">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -52,12 +52,17 @@
   <ol class="workspace-steps" aria-label="采集准备步骤"><li id="step-connect" aria-current="step"><span>1</span>连接手机</li><li id="step-target"><span>2</span>选择目标</li><li id="step-capture"><span>3</span>开始采集</li></ol>
 <section id="connection-prepare" hidden>
   <div class="wizard-head"><h2 id="cp-title" tabindex="-1">连接手机</h2></div>
-  <div class="connection-progress"><span id="cp-spinner" class="workspace-spinner" hidden aria-hidden="true"></span><p id="cp-message" role="status" aria-live="polite">正在检查手机连接…</p></div>
-  <button id="cp-runtime-setup" class="wz-btn primary" type="button" hidden>准备 iOS 环境</button>
-  <button id="cp-runtime-import" class="wz-btn ghost" type="button" hidden>选择官方 ZIP</button>
-  <a id="cp-runtime-source" target="_blank" rel="noopener noreferrer" hidden>官方说明</a>
-  <a id="cp-runtime-download" target="_blank" rel="noopener noreferrer" hidden>下载官方 ZIP</a>
+  <div class="connection-progress"><span id="cp-spinner" class="workspace-spinner" hidden aria-hidden="true"></span><p id="cp-message" role="status" aria-live="polite">正在检查手机连接…</p><span id="cp-elapsed" hidden></span></div>
+  <p id="cp-progress-note" hidden></p>
+  <div id="cp-download-progress" hidden><progress id="cp-download-meter" aria-label="下载进度"></progress><span id="cp-download-amount"></span></div>
+  <div class="cp-runtime-actions">
+    <button id="cp-runtime-setup" class="wz-btn primary" type="button" hidden>一键准备环境</button>
+    <button id="cp-runtime-import" class="wz-btn ghost" type="button" hidden>选择官方 ZIP</button>
+    <a id="cp-runtime-source" target="_blank" rel="noopener noreferrer" hidden>官方说明</a>
+    <a id="cp-runtime-download" target="_blank" rel="noopener noreferrer" hidden>下载官方 ZIP</a>
+  </div>
   <p id="cp-guide">首次使用请打开手机的「开发者选项 → USB调试」，插线后在手机上允许调试。手机连接Wi-Fi后可一键转无线。</p>
+  <details id="cp-connection-help" class="connection-note" hidden><summary id="cp-help-title">连接帮助</summary><ol id="cp-help-steps"></ol></details>
   <div id="cp-controls">
     <label class="workspace-field" for="cp-platform">被测系统</label>
     <select id="cp-platform" aria-label="被测系统"><option value="android">Android</option><option value="harmonyos">HarmonyOS</option></select>
@@ -136,7 +141,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=309" src="/assets/app.js?v=309"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=311" src="/assets/app.js?v=311"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -843,13 +848,27 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     );
     guide.hidden = !visible || text === status || explained;
   }
+  function iosConnectionPlan(device) {
+    var ipad = /^iPad/i.test(device.model || '') || /^iPad/i.test(device.market_name || '');
+    var parts = /^(\d+)\.(\d+)(?:\.\d+)?$/.exec(device.os_version || '');
+    var major = parts && Number(parts[1]);
+    var supported = [15, 16, 17, 18, 26, 27].includes(major);
+    return {
+      usbUnsupported: parts ? !supported : ipad,
+      wifiUnsupported: major === 15,
+      prepareUsb: supported && (ipad || major === 15 || major === 16 || major === 27 ||
+        (major === 17 && Number(parts[2]) < 4))
+    };
+  }
   function renderConnectionChoices() {
     var selected = selectedPreparationDevice();
     var group = selectedPreparationGroup();
     var kind = selected && selected.transport;
     var hasUsb = group ? group.connections.some(function(d) { return d.transport === 'usb' && d.state === 'device'; }) : kind === 'usb';
     var hasWifi = group ? group.connections.some(function(d) { return d.transport === 'wifi' && d.state === 'device'; }) : kind === 'wifi';
-    var blocked = !preparationCapabilities || !preparationAvailable || preparationBusy || preparePending || !selected || selected.state !== 'device';
+    var runtimeBusy = (typeof setupBusy !== 'undefined' && setupBusy) ||
+      (typeof waitingForPreparationDiscovery === 'function' && waitingForPreparationDiscovery());
+    var blocked = runtimeBusy || !preparationCapabilities || !preparationAvailable || preparationBusy || preparePending || !selected || selected.state !== 'device';
     var modes = preparationCapabilities && preparationCapabilities.connection_modes || [];
     var usesExisting = modes.length === 1 && modes[0] === 'existing';
     var supportsWifiSetup = modes.indexOf('wifi_setup') >= 0;
@@ -864,19 +883,19 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       : preparationPrompt;
     wzEl('cp-mode-usb').disabled = blocked || (!usesExisting && modes.indexOf('usb') < 0) || !hasUsb;
     wzEl('cp-mode-wifi').disabled = blocked || !(existingWifi && hasWifi || supportsWifiSetup && (hasUsb || hasWifi));
-    wzEl('cp-platform').disabled = !preparationAvailable || preparationBusy || preparePending;
+    wzEl('cp-platform').disabled = runtimeBusy || !preparationAvailable || preparationBusy || preparePending;
     wzEl('cp-mode-usb').setAttribute('aria-pressed', String(usesExisting ? hasUsb : connectionMode === 'usb'));
     wzEl('cp-mode-wifi').setAttribute('aria-pressed', String(connectionMode === 'wifi'));
     wzEl('cp-usb-state').textContent = !selected ? '请先选择设备' : hasUsb ? '连接可用' : '请插入USB线';
     wzEl('cp-wifi-state').textContent = !supportsWifiSetup && !existingWifi ? '暂不支持' : !selected ? '请先选择设备' : hasWifi ? '连接可用' : supportsWifiSetup && hasUsb ? '需准备连接' : existingWifi ? '未检测到无线连接' : hasUsb ? '需准备连接' : '需USB引导';
     wzEl('cp-usb').hidden = wirelessSetup;
     wzEl('cp-usb').disabled = blocked;
-    wzEl('cp-usb').textContent = preparePending || preparationBusy ? '正在验证连接…' : '继续选择应用 →';
+    wzEl('cp-usb').textContent = '继续选择应用 →';
     wzEl('cp-wifi').hidden = !wirelessSetup;
     wzEl('cp-wifi').disabled = blocked;
-    wzEl('cp-wifi').textContent = preparePending || preparationBusy ? '正在准备无线…' : '准备无线连接 →';
-    wzEl('cp-controls').setAttribute('aria-busy', String(preparePending || preparationBusy));
-    wzEl('cp-spinner').hidden = !(preparePending || preparationBusy);
+    wzEl('cp-wifi').textContent = '准备无线连接 →';
+    wzEl('cp-controls').setAttribute('aria-busy', String(runtimeBusy || preparePending || preparationBusy));
+    wzEl('cp-spinner').hidden = !(runtimeBusy || preparePending || preparationBusy);
     var reveal = wzEl('cp-wireless-details');
     reveal.classList.toggle('is-open', wirelessSetup);
     reveal.setAttribute('aria-hidden', String(!wirelessSetup));
@@ -897,14 +916,11 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     if (preparationCapabilities && !supportsWifiSetup && !existingWifi && !usesExisting) wzEl('cp-guide').textContent = selected ? '可使用当前连接继续选择应用；此平台未提供无线配置。' : preparationPrompt;
     if (!preparationCapabilities) wzEl('cp-guide').textContent = preparationPrompt;
     if (currentPlatform === 'ios' && selected && selected.state === 'device') {
-      var ipad = /^iPad/i.test(selected.model || selected.market_name || '');
-      var version = selected.os_version || '';
-      var parts = /^(\d+)\.(\d+)(?:\.\d+)?$/.exec(version);
-      var major = parts && Number(parts[1]);
-      var usbUnsupported = ipad || (parts && !(major === 16 || major === 18 || major === 26 || major === 27 || major === 17));
-      var wifiUnsupported = major === 15;
+      var plan = iosConnectionPlan(selected);
+      var usbUnsupported = plan.usbUnsupported, wifiUnsupported = plan.wifiUnsupported;
       if (usbUnsupported) wzEl('cp-usb-state').textContent = '暂不支持采集';
       if (wifiUnsupported) wzEl('cp-wifi-state').textContent = '暂不支持配对';
+      if (wifiUnsupported && connectionMode === 'usb' && hasUsb) wzEl('cp-guide').textContent = '请保留 USB 连接，继续选择应用。';
       if ((connectionMode === 'usb' && usbUnsupported) || (connectionMode === 'wifi' && wifiUnsupported)) {
         wzEl('cp-guide').textContent = connectionMode === 'usb'
           ? '已识别设备，当前版本的 PerfCollect 尚未支持这台设备的 USB 性能采集。'
@@ -912,12 +928,12 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         wzEl('cp-usb').disabled = true;
         wzEl('cp-wifi').disabled = true;
       }
-      if (!usbUnsupported && connectionMode === 'usb' && window.pywebview?.api?.prepare_ios_device &&
-          (major === 27 || (major === 17 && Number(parts[2]) < 4))) {
-        wzEl('cp-usb').textContent = preparePending || preparationBusy ? '正在准备设备…' : '准备设备并继续 →';
+      if (plan.prepareUsb && connectionMode === 'usb' && window.pywebview?.api?.prepare_ios_device) {
+        wzEl('cp-usb').textContent = '准备设备并继续 →';
       }
     }
-    updatePreparationGuide(!wzEl('cp-controls').hidden);
+    updatePreparationGuide(!wzEl('cp-controls').hidden && !runtimeBusy && !preparePending && !preparationBusy);
+    if (typeof updateConnectionHelp === 'function') updateConnectionHelp();
     syncSelects();
   }
   function selectConnectionMode(mode) {
@@ -928,6 +944,10 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     renderConnectionChoices();
   }
   wzEl('cp-platform').onchange = function() {
+    clearInitialPreparation();
+    stopPreparationProgress();
+    connectionHelpContext = null;
+    setupDiscovery = null;
     setupError = '';
     for (var id of ['cp-runtime-setup','cp-runtime-import','cp-runtime-source','cp-runtime-download']) wzEl(id).hidden = true;
     var platform = this.value;
@@ -941,22 +961,218 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   };
   wzEl('cp-mode-usb').onclick = function() { selectConnectionMode('usb'); };
   var setupLabels = {android:'Android', ios:'iOS', harmonyos:'鸿蒙'};
+  var preparationProgressTask = null;
+  var preparationProgressInFlight = false;
+  var connectionHelpContext = null;
+  var setupDiscovery = null;
+  var initialSetupRequested = false;
+  var initialSetupIntent = '';
+  var initialSetupDiscarded = false;
+  var initialSetupSnapshot = null;
+  function clearInitialPreparation() {
+    initialSetupDiscarded = true;
+    initialSetupIntent = '';
+    initialSetupSnapshot = null;
+  }
+  function applyInitialPreparation() {
+    var view = initialSetupSnapshot;
+    if (!initialSetupIntent || initialSetupDiscarded || !view || workspacePhase !== 'prepare' ||
+        view.platform !== initialSetupIntent || view.platform !== currentPlatform || view.pending) return;
+    var api = window.pywebview?.api;
+    var canInstall = typeof api?.[view.platform === 'ios' ? 'prepare_ios_usb' : 'prepare_device_tool'] === 'function';
+    clearInitialPreparation();
+    if (view.needsRuntime && canInstall && !setupBusy && !preparePending && !setupError && !connectionError) {
+      prepareSelectedRuntime(false);
+    }
+  }
+  async function readInitialPreparation() {
+    var api = window.pywebview?.api;
+    if (initialSetupRequested || typeof api?.take_initial_setup !== 'function') return;
+    initialSetupRequested = true;
+    try {
+      var platform = await api.take_initial_setup();
+      if (!initialSetupDiscarded && Object.prototype.hasOwnProperty.call(setupLabels,platform)) {
+        initialSetupIntent = platform;
+        applyInitialPreparation();
+      }
+    } catch (_) {
+      clearInitialPreparation();
+    }
+  }
+  window.addEventListener('pywebviewready', readInitialPreparation);
+  readInitialPreparation();
+  function waitingForPreparationDiscovery() {
+    return setupDiscovery?.platform === currentPlatform && Date.now() < setupDiscovery.until;
+  }
+  var preparationStageLabels = {
+    tool:{check:'正在检查现有工具',select:'请选择本地工具包',download:'正在下载连接工具',
+      verify:'正在校验工具包',install:'正在解压工具包',validate:'正在检查连接工具',discover:'正在识别设备'},
+    ios_usb:{check:'正在检查 iOS USB 环境',runtime:'正在准备运行环境',components:'正在下载并安装 iOS 组件',
+      download:'正在下载 iOS 组件',verify:'正在校验 iOS 组件',install:'正在安装 iOS 组件',
+      validate:'正在检查 iOS 环境',discover:'正在重新识别设备',device:'正在检查 USB 设备'},
+    ios_wireless:{check:'正在检查无线准备条件',runtime:'正在准备无线运行环境',
+      components:'正在下载并安装 iOS 无线组件',download:'正在下载 iOS 无线组件',verify:'正在校验无线组件',
+      install:'正在安装 iOS 无线组件',validate:'正在验证无线连接',discover:'正在识别无线设备',device:'正在检查并配对设备'},
+    ios_device:{check:'正在检查 USB 采集条件',runtime:'正在准备设备运行环境',components:'正在下载并安装设备组件',
+      validate:'正在验证 USB 采集服务',discover:'正在重新识别设备',device:'正在检查 USB 设备'}
+  };
+  function writePreparationMessage(text, animate) {
+    var root = wzEl('cp-message');
+    if (root.textContent === text && !root.childElementCount) return;
+    root.textContent = text;
+    if (animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      root.getAnimations().forEach(animation => animation.cancel());
+      root.animate([{opacity:.58},{opacity:1}], {duration:150,easing:'ease-out'});
+    }
+  }
+  function redactPreparationMessage(text, devices) {
+    devices.forEach(function (device) {
+      [device.serial, device.identity].forEach(function (id) {
+        if (id) text = text.split(id).join('所选设备');
+      });
+    });
+    return text;
+  }
+  function stopPreparationProgress(owner) {
+    if (owner && owner !== preparationProgressTask) return;
+    if (preparationProgressTask) clearInterval(preparationProgressTask.timer);
+    preparationProgressTask = null;
+    for (var id of ['cp-elapsed','cp-download-progress','cp-progress-note']) wzEl(id).hidden = true;
+  }
+  function renderPreparationProgress() {
+    var task = preparationProgressTask;
+    if (!task || task.platform !== currentPlatform || workspacePhase !== 'prepare') return false;
+    var progress = task.progress;
+    writePreparationMessage(progress ? preparationStageLabels[task.operation][progress.stage] : task.fallback, true);
+    wzEl('cp-message').classList.remove('is-error');
+    wzEl('cp-spinner').hidden = false;
+    var elapsed = wzEl('cp-elapsed');
+    elapsed.hidden = false;
+    var seconds = Math.floor((performance.now() - task.started) / 1000);
+    var time = '已用 ' + seconds + ' 秒';
+    if (elapsed.textContent !== time) elapsed.textContent = time;
+    var note = wzEl('cp-progress-note');
+    note.hidden = task.operation !== 'ios_wireless';
+    note.textContent = note.hidden ? '' : '无线连接就绪前请保留 USB 线。';
+    var hasTotal = progress?.stage === 'download' && Number.isSafeInteger(progress.total) && progress.total > 0 &&
+      Number.isSafeInteger(progress.received) && progress.received >= 0 && progress.received <= progress.total;
+    wzEl('cp-download-progress').hidden = !hasTotal;
+    if (hasTotal) {
+      var meter = wzEl('cp-download-meter');
+      meter.max = progress.total;
+      meter.value = progress.received;
+      var unit = progress.total < 1024 * 1024 ? 1024 : 1024 * 1024;
+      wzEl('cp-download-amount').textContent = (progress.received / unit).toFixed(1) + ' / ' +
+        (progress.total / unit).toFixed(1) + (unit === 1024 ? ' KB' : ' MB');
+    }
+    return true;
+  }
+  async function withPreparationProgress(api, platform, operation, fallback, invoke) {
+    stopPreparationProgress();
+    var task = {platform, operation, fallback, started:performance.now(), nextPoll:performance.now()+450};
+    preparationProgressTask = task;
+    updateConnectionHelp();
+    renderPreparationProgress();
+    task.timer = setInterval(async function () {
+      if (preparationProgressTask !== task || platform !== currentPlatform || workspacePhase !== 'prepare') {
+        stopPreparationProgress(task);
+        return;
+      }
+      renderPreparationProgress();
+      if (preparationProgressInFlight || performance.now() < task.nextPoll || typeof api.preparation_progress !== 'function') return;
+      preparationProgressInFlight = true;
+      task.nextPoll = performance.now() + 500;
+      try {
+        var progress = await api.preparation_progress();
+        if (preparationProgressTask !== task || platform !== currentPlatform || workspacePhase !== 'prepare') return;
+        if (progress?.platform === platform && progress.operation === operation &&
+            Object.prototype.hasOwnProperty.call(preparationStageLabels[operation],progress.stage)) {
+          task.progress = progress;
+          renderPreparationProgress();
+        }
+      } catch (_) {
+        // The native request still owns completion and any actionable error.
+      } finally {
+        preparationProgressInFlight = false;
+      }
+    }, 250);
+    try { return await invoke(); }
+    finally { stopPreparationProgress(task); }
+  }
+  window.addEventListener('pagehide', function () { clearInitialPreparation(); stopPreparationProgress(); });
+
+  var connectionHelp = {
+    android:['如何开启 USB 调试？', '在手机「设置 → 关于手机」中找到版本号或软件版本，连续点 7 次。', '打开「开发者选项 → USB 调试」，再用数据线连接电脑。'],
+    androidAuth:['没有弹出授权提示？', '解锁手机并确认已打开 USB 调试，再拔插 USB 数据线。', '仍无提示时，换一根支持数据传输的 USB 线或换一个电脑 USB 接口。'],
+    harmonyos:['如何开启 USB 调试？', '在手机「设置 → 关于手机」中连续点击版本号，按提示开启开发者模式。', '在「设置 → 系统（或系统和更新） → 开发者选项」开启 USB 调试。'],
+    harmonyosAuth:['没有弹出调试提示？', '解锁设备，在「设置 → 系统（或系统和更新） → 开发者选项」确认 USB 调试已打开，再重新连接。'],
+    ios:['连接帮助', '用 USB 数据线连接并解锁设备。弹出提示后，点「信任」并输入锁屏密码。'],
+    iosAuth:['没有弹出信任提示？', '保持设备解锁，重新连接 USB 线。若仍无提示，换一个 USB 接口或换一根数据线。'],
+    iosDeveloper:['如何开启开发者模式？', '打开「设置 → 隐私与安全性 → 开发者模式」，按提示开启并重启。', '重启后解锁设备并确认开启，再回到工作台重试。']
+  };
+  function updateConnectionHelp() {
+    var details = wzEl('cp-connection-help'), context = connectionHelpContext;
+    var key = '';
+    if (workspacePhase === 'prepare' && context?.platform === currentPlatform && !context.pending &&
+        !context.needsRuntime && !setupBusy && !preparePending && !preparationProgressTask && !waitingForPreparationDiscovery()) {
+      var devices = preparationDevices, usable = devices.some(device=>device.state==='device');
+      var unauthorized = devices.some(device=>device.state==='unauthorized');
+      var status = wzEl('cp-message').textContent;
+      var selected = selectedPreparationDevice();
+      var version = selected?.os_version || (devices.length === 1 && devices[0].os_version) || '';
+      if (currentPlatform === 'ios' && !/^15(?:\.|$)/.test(version) &&
+          /(?:请|需要|必须|未|尚未|没有)[^，。；]{0,20}(?:开启|启用|打开)\s*开发者模式|开发者模式\s*(?:未开启|未启用|未打开|关闭)/.test(status)) key = 'iosDeveloper';
+      else if (!usable && context.normalDiscovery) key = unauthorized ? currentPlatform+'Auth' : currentPlatform;
+      else if (currentPlatform === 'ios' && connectionError && /(?:未信任|没有信任|请在设备上.*信任)/.test(status)) key = 'iosAuth';
+    }
+    var copy = connectionHelp[key];
+    if (details.dataset.guide !== key) {
+      var wasFocused = details.contains(document.activeElement);
+      details.dataset.guide = key;
+      details.open = false;
+      if (copy) {
+        wzEl('cp-help-title').textContent = copy[0];
+        wzEl('cp-help-steps').replaceChildren(...copy.slice(1).map(text=>Object.assign(document.createElement('li'),{textContent:text})));
+      } else if (wasFocused && !wzEl('cp-controls').hidden) {
+        (wzEl('cp-platform').disabled ? wzEl('cp-title') : wzEl('cp-platform')).focus({preventScroll:true});
+      }
+    }
+    details.hidden = !copy;
+  }
   async function prepareSelectedRuntime(useLocal) {
-    if (setupBusy) return;
+    clearInitialPreparation();
+    if (setupBusy || waitingForPreparationDiscovery()) return;
     var platform = currentPlatform;
+    var control = wzEl(useLocal ? 'cp-runtime-import' : 'cp-runtime-setup');
     setupBusy = true;
     setupError = '';
     for (var id of ['cp-runtime-setup', 'cp-runtime-import']) wzEl(id).disabled = true;
-    wzEl('cp-message').textContent = '正在准备' + setupLabels[platform] + '环境，完成后将自动识别设备…';
+    renderConnectionChoices();
     try {
       var api = window.pywebview.api;
-      var result = platform === 'ios' ? await api.prepare_ios_usb() : await api.prepare_device_tool(platform, useLocal);
+      var result = await withPreparationProgress(api, platform, platform === 'ios' ? 'ios_usb' : 'tool',
+        '正在准备 ' + setupLabels[platform] + ' 环境', function () {
+          return platform === 'ios' ? api.prepare_ios_usb() : api.prepare_device_tool(platform, useLocal);
+        });
       if (!result.ok && currentPlatform === platform) setupError = result.error;
+      if (result.ok && result.installed === true && currentPlatform === platform && workspacePhase === 'prepare') {
+        setupDiscovery = {platform,until:Date.now()+12000};
+        preparationFastUntil = setupDiscovery.until;
+        writePreparationMessage('正在识别设备…', true);
+      }
     } catch (error) {
       if (currentPlatform === platform) setupError = '无法完成环境准备，请重试。';
     } finally {
       setupBusy = false;
-      for (var id of ['cp-runtime-setup', 'cp-runtime-import']) wzEl(id).disabled = false;
+      for (var id of ['cp-runtime-setup', 'cp-runtime-import']) wzEl(id).disabled = !!waitingForPreparationDiscovery();
+      if (platform === currentPlatform && workspacePhase === 'prepare') {
+        if (setupError) {
+          writePreparationMessage(redactPreparationMessage(setupError, preparationDevices), true);
+          wzEl('cp-message').classList.add('is-error');
+          if (document.activeElement === document.body && !control.hidden) control.focus({preventScroll:true});
+        }
+        renderConnectionChoices();
+      }
       refreshStatus();
     }
   }
@@ -965,39 +1181,50 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   wzEl('cp-mode-wifi').onclick = function() { selectConnectionMode('wifi'); };
   var usbDeviceSetup = false;
   async function chooseConnection(wireless) {
-    if (preparePending || !preparationAvailable || preparationBusy || !preparationCapabilities) return;
+    clearInitialPreparation();
+    if (setupBusy || waitingForPreparationDiscovery() || preparePending || !preparationAvailable || preparationBusy || !preparationCapabilities) return;
     if (wireless && !preparationCapabilities.connection_modes.includes('wifi_setup')) return;
     var device = selectedPreparationDevice();
     var serial = device && device.serial;
     if (!serial) return;
+    var platform = currentPlatform;
+    var control = wzEl(wireless ? 'cp-wifi' : 'cp-usb');
+    var plan = currentPlatform === 'ios' && iosConnectionPlan(device);
+    if (plan && (connectionMode === 'usb' ? plan.usbUnsupported : plan.wifiUnsupported)) return;
     preparationFastUntil = Date.now() + 6000;
     preparePending = true;
     connectionError = '';
     renderConnectionChoices();
-    document.getElementById('cp-message').textContent = wireless
-      ? '正在准备并验证无线连接，请保留USB线…' : '正在验证手机连接…';
+    writePreparationMessage(wireless ? '正在准备并验证无线连接，请保留 USB 线…' : '正在验证手机连接…', true);
     document.getElementById('cp-usb').disabled = true;
     document.getElementById('cp-wifi').disabled = true;
     try {
       var api = window.pywebview?.api;
-      if (currentPlatform === 'ios' && connectionMode === 'usb' && !wireless && device.transport === 'usb' &&
-          /^(?:17\.[0-3]|27\.\d+)(?:\.\d+)?$/.test(device.os_version || '') && typeof api?.prepare_ios_device === 'function') {
-        usbDeviceSetup = true;
-        wzEl('cp-message').textContent = '正在检查并准备 iPhone 的 USB 采集服务…';
-        var prepared = await api.prepare_ios_device(serial);
-        if (!prepared.ok) throw new Error(prepared.error || 'USB 设备准备未完成。');
+      var setup = wireless ? 'prepare_ios_wireless' : 'prepare_ios_device';
+      if (plan && device.transport === 'usb' && typeof api?.[setup] === 'function' &&
+          (wireless || (connectionMode === 'usb' && plan.prepareUsb))) {
+        usbDeviceSetup = !wireless;
+        var prepared = await withPreparationProgress(api, platform, wireless ? 'ios_wireless' : 'ios_device',
+          wireless ? '正在准备 iOS 无线连接' : '正在检查 USB 采集服务', function () { return api[setup](serial); });
+        if (!prepared.ok) throw new Error(prepared.error || '设备准备未完成。');
         if (currentPlatform !== 'ios' || selectedPreparationDevice()?.serial !== serial) throw new Error('设备已变化，请重新选择。');
       }
       var response = await fetch('/api/prepare-device?platform=' + encodeURIComponent(currentPlatform) +
         '&serial=' + encodeURIComponent(serial) + (wireless ? '&wireless=1' : '') +
         (device.identity ? '&identity=' + encodeURIComponent(device.identity) : ''), {method:'POST'});
       var result = await response.json();
-      if (!result.ok) connectionError = result.error || '连接准备失败';
+      if (!result.ok && platform === currentPlatform) connectionError = result.error || '连接准备失败';
     } catch (error) {
-      connectionError = error.message || '连接准备失败，请重试。';
+      if (platform === currentPlatform) connectionError = error.message || '连接准备失败，请重试。';
     } finally {
       usbDeviceSetup = false;
       preparePending = false;
+      if (platform === currentPlatform && workspacePhase === 'prepare' && connectionError) {
+        writePreparationMessage(redactPreparationMessage(connectionError, preparationDevices), true);
+        wzEl('cp-message').classList.add('is-error');
+        renderConnectionChoices();
+        if (document.activeElement === document.body && !control.hidden && !control.disabled) control.focus({preventScroll:true});
+      }
       refreshStatus();
     }
   }
@@ -1068,7 +1295,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     panel.hidden = !preparing;
     document.getElementById('cp-reset').hidden = phase !== 'waiting';
     document.getElementById('cp-title').textContent = phase === 'prepare' ? '连接手机' : phase === 'waiting' ? '✓ 手机已连接' : '请稍候';
-    updatePreparationGuide(phase === 'prepare');
+    updatePreparationGuide(phase === 'prepare' && !setupBusy && !preparePending && !preparationBusy && !waitingForPreparationDiscovery());
     document.getElementById('cp-controls').hidden = phase !== 'prepare';
     document.getElementById('tb-select').disabled = !canSelectTarget(phase);
     document.getElementById('tb-refresh').disabled = phase !== 'waiting' && phase !== 'running';
@@ -1076,6 +1303,12 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     var previousPhase = workspacePhase;
     workspacePhase = phase;
     if (previousPhase !== phase) {
+      if (phase !== 'prepare') {
+        clearInitialPreparation();
+        stopPreparationProgress();
+        setupDiscovery = null;
+        updateConnectionHelp();
+      }
       ++preparationRequest; ++appRequest; ++targetRequest;
       ++candidateRequest; candidatePending = false; wzData = null;
       clearTimeout(loadApps._timer);
@@ -1156,22 +1389,22 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         message = connectionMode === 'wifi' && pendingDevice && pendingDevice.transport === 'usb'
           ? '正在准备并验证无线连接，请保留USB线…' : '正在验证手机连接…';
       }
-      if (usbDeviceSetup) message = '正在检查并准备 iPhone 的 USB 采集服务…';
+      if (usbDeviceSetup) message = '正在检查并准备 USB 采集服务…';
       var publicMessage = connectionError || message;
-      preparationDevices.concat(d.devices || []).forEach(function(device) {
-        [device.serial, device.identity].forEach(function(id) {
-          if (id) publicMessage = publicMessage.split(id).join('所选设备');
-        });
-      });
       var messageRoot = wzEl('cp-message');
       var needsRuntime = phase === 'prepare' && d.platform === currentPlatform &&
         d.preparation_action === (d.platform === 'ios' ? 'prepare_ios_usb' : 'prepare_' + d.platform);
+      if (setupDiscovery && d.platform === currentPlatform &&
+          (!waitingForPreparationDiscovery() || (!needsRuntime && !d.discovery_pending && !d.busy))) setupDiscovery = null;
+      var discovering = waitingForPreparationDiscovery();
+      if (discovering) statusPollDelay = 500;
       var api = window.pywebview?.api;
       var canInstall = needsRuntime && typeof api?.[d.platform === 'ios' ? 'prepare_ios_usb' : 'prepare_device_tool'] === 'function';
       var label = setupLabels[d.platform];
       wzEl('cp-runtime-setup').hidden = !canInstall;
-      wzEl('cp-runtime-setup').textContent = '准备 ' + label + ' 环境';
+      wzEl('cp-runtime-setup').disabled = setupBusy || !!discovering;
       wzEl('cp-runtime-import').hidden = !canInstall || d.platform === 'ios';
+      wzEl('cp-runtime-import').disabled = setupBusy || !!discovering;
       var source = wzEl('cp-runtime-source');
       var download = wzEl('cp-runtime-download');
       source.hidden = download.hidden = !canInstall || !d.tool_offer;
@@ -1180,22 +1413,33 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         download.href = d.tool_offer.url;
         download.textContent = '下载官方 ZIP（' + d.tool_offer.version + '）';
       }
-      if (needsRuntime) publicMessage = setupBusy ? '正在准备' + label + '环境，完成后将自动识别设备…'
-        : setupError || (canInstall ? '首次连接需要准备 ' + label + ' 工具。' : publicMessage);
-      messageRoot.textContent = publicMessage;
+      if (needsRuntime) publicMessage = connectionError || setupError ||
+        (canInstall ? '首次连接需要准备 ' + label + ' 环境。' : publicMessage);
+      if (discovering) publicMessage = '正在识别设备…';
+      publicMessage = redactPreparationMessage(publicMessage, preparationDevices.concat(d.devices || []));
+      if (!renderPreparationProgress()) writePreparationMessage(publicMessage, !!(connectionError || setupError || needsRuntime));
       if (showDevice) {
         var connection = s.connection || (s.device_info && s.device_info.connection) || {};
         var transport = document.createElement('span');
         window.PerfCharts.showConnection(transport, connection.label || connection.transport);
         messageRoot.append(' · ', transport);
       }
-      wzEl('cp-message').classList.toggle('is-error', !!connectionError);
+      wzEl('cp-message').classList.toggle('is-error', !preparationProgressTask && !!(connectionError || (needsRuntime && setupError)));
       var selectedBeforeRefresh = selectedPreparationDevice();
       var previousSerial = selectedBeforeRefresh && selectedBeforeRefresh.serial;
       preparationDevices = d.devices || [];
       preparationGroups = groupPreparationDevices(preparationDevices);
       preparationAvailable = d.available;
       preparationBusy = d.busy;
+      connectionHelpContext = {platform:d.platform, pending:!!(d.discovery_pending || d.busy || !d.available), needsRuntime,
+        normalDiscovery:!d.message || d.message === d.connection_prompt || d.message === '请连接手机。' ||
+          d.message === '连接手机后，选择本次采集方式。' || /^(?:请解锁|等待设备授权)/.test(d.message)};
+      if (!initialSetupDiscarded && phase === 'prepare' && d.platform === currentPlatform) {
+        // A healthy first scan consumes the choice even if the native bridge is
+        // still loading. A later change must require a fresh user action.
+        if (!d.discovery_pending && (!needsRuntime || d.busy || !d.available)) clearInitialPreparation();
+        else initialSetupSnapshot = {platform:d.platform,pending:!!d.discovery_pending,needsRuntime};
+      }
       var sel = document.getElementById('cp-device');
       var devices = d.devices || [];
       var signature = JSON.stringify([currentPlatform,!!d.discovery_pending,needsRuntime,devices]);
@@ -1210,8 +1454,9 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
           var x = g.connections[0];
           var opt = document.createElement('option'); opt.value = g.key;
           opt.disabled = !g.connections.some(function(c) { return c.state === 'device'; });
-          opt.textContent = g.label +
-            (x.state === 'unauthorized' ? ' · 请允许USB调试' : opt.disabled ? ' · 已离线' : '');
+          opt.textContent = g.label + (!opt.disabled ? '' : g.connections.some(c=>c.state==='unauthorized')
+            ? ' · ' + (currentPlatform === 'ios' ? '等待授权' : currentPlatform === 'harmonyos' ? '请允许 HDC 调试' : '请允许 USB 调试')
+            : ' · 已离线');
           opt.title = opt.textContent; sel.appendChild(opt);
         });
         var carried = online.find(function(g) { return g.connections.some(function(c) { return c.serial === previousSerial; }); });
@@ -1227,14 +1472,18 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         sel.dataset.serial = sel.value;
         connectionMode = selected ? selected.transport : '';
       }
-      sel.disabled = !d.available || d.busy || preparePending;
+      sel.disabled = !d.available || d.busy || preparePending || setupBusy || !!discovering;
       renderConnectionChoices();
       wzEl('cp-hint').hidden = currentPlatform !== 'android' || phase !== 'prepare' || connectionMode !== 'wifi' || !preparationCapabilities || preparationCapabilities.connection_modes.indexOf('wifi_setup') < 0;
-      wzEl('cp-spinner').hidden = !(preparePending || preparationBusy || (needsRuntime && setupBusy) || phase === 'initializing' || phase === 'starting');
+      wzEl('cp-spinner').hidden = !(preparePending || preparationBusy || setupBusy || discovering || phase === 'initializing' || phase === 'starting');
+      applyInitialPreparation();
     }).catch(function() {
       if (request !== preparationRequest) return;
-      preparationAvailable = false; preparationCapabilities = null; preparationPrompt = '无法读取平台连接能力，请检查工具是否仍在运行。'; renderConnectionChoices();
-      wzEl('cp-message').textContent = '无法读取连接状态，请检查工具是否仍在运行。';
+      clearInitialPreparation();
+      connectionHelpContext = null;
+      preparationAvailable = false; preparationCapabilities = null; preparationPrompt = '无法读取平台连接能力，请检查工具是否仍在运行。';
+      if (!renderPreparationProgress()) writePreparationMessage('无法读取连接状态，请检查工具是否仍在运行。', true);
+      renderConnectionChoices();
     });
   }
   document.getElementById('cp-device').onchange = function() {
@@ -1379,6 +1628,9 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       }
       var platform = s.platform || 'android';
       if (platform !== currentPlatform) {
+        stopPreparationProgress();
+        connectionHelpContext = null;
+        setupDiscovery = null;
         currentPlatform = platform; appList = []; appListOld = null; currentTarget = null; selectedCaptureScene = 'application'; wzEl('wz-hosted-scene').value = '';
         ++appRequest; ++targetRequest; ++candidateRequest; wzData = null; wzSel = null;
       }

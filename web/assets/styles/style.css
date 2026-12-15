@@ -963,6 +963,49 @@ main[hidden], #target-box[hidden], #connection-prepare[hidden], #connection-prep
 .workspace-spinner { display: inline-block; width: 18px; height: 18px; flex: 0 0 18px; border: 2px solid #385b70; border-top-color: #77d3fa; border-radius: 50%; animation: workspace-spin .8s linear infinite; }
 @keyframes workspace-spin { to { transform: rotate(360deg); } }
 .connection-progress { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+#cp-elapsed { margin-inline-start: auto; flex: none; color: #a0b5c4; font-size: 11px; font-variant-numeric: tabular-nums; }
+#cp-progress-note { margin-top: 4px; color: #a9bfce; font-size: 12px; }
+#cp-download-progress:not([hidden]) {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 9px;
+  margin-top: 10px; color: #a8c6d8; font-size: 11px; font-variant-numeric: tabular-nums;
+}
+/* Keep the setup action available even in WebViews without :has(). */
+#connection-prepare .cp-runtime-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+}
+#connection-prepare .cp-runtime-actions:has(> :not([hidden])) { margin-top: 10px; }
+#connection-prepare .cp-runtime-actions > a:not([hidden]) {
+  display: inline-flex; align-items: center; min-height: 32px; padding: 3px 6px;
+  color: #a8c9db; font-size: 12px; border-radius: 4px; text-decoration: none;
+}
+#connection-prepare .cp-runtime-actions > a:is(:hover,:focus-visible) {
+  color: #d8f2ff; background: #213746; text-decoration: underline; text-underline-offset: 3px;
+}
+#connection-prepare .cp-runtime-actions > a:focus-visible { outline: 2px solid #72d6ff; outline-offset: 2px; }
+#connection-prepare .cp-runtime-actions > a:active { color: #79ccf1; background: #172a37; }
+@media (prefers-reduced-motion: no-preference) {
+  #connection-prepare .cp-runtime-actions > a { transition: color 130ms, background-color 130ms; }
+}
+#cp-download-meter {
+  appearance: none; width: 100%; height: 4px; border: 0; border-radius: 99px; overflow: hidden;
+  background: #293e4f; color: #69c6ed;
+}
+#cp-download-meter::-webkit-progress-bar { border-radius: 99px; background: #293e4f; }
+#cp-download-meter::-webkit-progress-value { border-radius: 99px; background: #69c6ed; }
+#cp-download-meter::-moz-progress-bar { border-radius: 99px; background: #69c6ed; }
+#cp-connection-help { margin: 7px 0 12px; font-size: 12px; color: #b8d5e5; }
+#cp-connection-help summary { width: fit-content; cursor: pointer; }
+#cp-connection-help ol { padding-inline-start: 20px; }
+#cp-connection-help li { margin-block: 5px; }
+@media (prefers-reduced-motion: no-preference) {
+  @supports (interpolate-size: allow-keywords) and selector(::details-content) {
+    #cp-connection-help::details-content {
+      interpolate-size: allow-keywords; block-size: 0; opacity: .35; overflow: clip;
+      transition: block-size 180ms ease-out, opacity 150ms ease-out, content-visibility 180ms allow-discrete;
+    }
+    #cp-connection-help[open]::details-content { block-size: auto; opacity: 1; }
+  }
+}
 .workspace-enabled:not([data-workspace-phase="running"]):not([data-workspace-phase="completed"]):not([data-workspace-phase="saving"]) .workspace-history { display: none; }
 .workspace-enabled[data-workspace-phase="completed"] main, .workspace-enabled[data-workspace-phase="saving"] main { display: flex; }
 .workspace-enabled[data-workspace-phase="completed"] #status-bar > span, .workspace-enabled[data-workspace-phase="saving"] #status-bar > span { display: inline; }

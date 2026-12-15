@@ -5,6 +5,7 @@ import re
 from .transport import TransportError
 
 DVT_SERVICE = "com.apple.instruments.dtservicehub"
+LEGACY_USB_ROUTES = frozenset({"windows_usb_ios15", "windows_usb_ios16"})
 IOS27_DDI_HINT = ("iOS 27 实验性 USB 路径缺少可用的 DVT 开发服务。请在兼容的 Xcode 中准备与设备系统匹配的"
                   "开发者磁盘映像（DDI），再重新连接。")
 
@@ -15,9 +16,11 @@ def version_route(values, policy="auto", *, connection_type="USB"):
     if policy not in ("auto", "ios16"):
         raise TransportError("protocol_error", "Unknown version routing policy")
     value = values.get("ProductVersion")
-    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", value) if isinstance(value, str) and len(value) <= 64 else None
-    if values.get("DeviceClass") != "iPhone" or match is None:
-        raise TransportError("unsupported_version", "Explicit numeric iPhone ProductVersion required; missing/text-suffixed version not guessed")
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?", value) if isinstance(value, str) and len(value) <= 64 else None
+    device_class = values.get("DeviceClass")
+    ipad_usb = device_class == "iPad" and policy == "auto" and connection_type == "USB"
+    if (device_class != "iPhone" and not ipad_usb) or match is None:
+        raise TransportError("unsupported_version", "Reviewed device class and numeric ProductVersion required for this route")
     major, minor = int(match[1]), int(match[2])
     if connection_type == "Network":
         if policy != "auto" or major not in (17, 18, 26) or (major == 17 and minor < 4):
@@ -25,10 +28,13 @@ def version_route(values, policy="auto", *, connection_type="USB"):
         return {"route": "windows_network_rsd_coredevice", "version_group": f"{major}.x_coredevice_network",
                 "transport_owner": "tool_owned_in_process", "protocol": "TCP",
                 "support_status": "experimental_device_unverified"}
-    if major == 16:
-        return {"route": "windows_usb_ios16", "version_group": "16.x_legacy_dvt", "transport_owner": "tool_owned_usb"}
     if policy == "ios16":
-        raise TransportError("unsupported_version", "Explicit legacy iOS16 factory cannot open this version; select versioned factory")
+        if major != 16:
+            raise TransportError("unsupported_version", "Explicit legacy iOS16 factory cannot open this version; select versioned factory")
+    if major in (15, 16):
+        return {"route": f"windows_usb_ios{major}", "version_group": f"{major}.x_legacy_dvt",
+                "transport_owner": "tool_owned_usb",
+                **({"support_status": "experimental_device_unverified"} if ipad_usb or major == 15 else {})}
     if major == 17 and minor < 4:
         return {"route": "windows_usb_rsd_tunneld", "version_group": "17.0-17.3_usb_tunneld",
                 "transport_owner": "external_local_tunneld", "protocol": "not_reported_by_daemon",
@@ -37,10 +43,10 @@ def version_route(values, policy="auto", *, connection_type="USB"):
     groups = {17: "17.4+_coredevice_usb", 18: "18.0-18.1_tcp_usb" if minor < 2 else "18.2+_tcp_only_usb",
               26: "26.x_primary_coredevice_usb", 27: "27.x_coredevice_usb_experimental"}
     if major not in groups:
-        raise TransportError("unsupported_version", "Unreviewed iOS family; USB route groups are 16.x, 17.x, 18.x, 26.x and experimental 27.x")
+        raise TransportError("unsupported_version", "Unreviewed iOS family; USB route groups are 15.x, 16.x, 17.x, 18.x, 26.x and 27.x")
     return {"route": "windows_usb_rsd_coredevice", "version_group": groups[major],
             "transport_owner": "tool_owned_in_process", "protocol": "TCP",
-            "support_status": "experimental_device_unverified" if major == 27 else "feature_gated_device_unverified"}
+            "support_status": "experimental_device_unverified" if ipad_usb or major == 27 else "feature_gated_device_unverified"}
 
 
 def validate_rsd_identity(rsd, serial, connection_type, *, usb_interface_index=None):
@@ -154,8 +160,10 @@ class OwnedUsbRsd(OwnedUserspaceRsd):
 
     async def open_provider(self):
         self.service = await self.client.start_lockdown_service(self.proxy_class.SERVICE_NAME)
-        version = self.client.all_values.get("ProductVersion", "") if hasattr(self.client, "all_values") else ""
-        if self.connection_type == "Network" or (isinstance(version, str) and version.startswith("27.")):
+        values = getattr(self.client, "all_values", {})
+        version = values.get("ProductVersion")
+        if (self.connection_type == "Network" or values.get("DeviceClass") == "iPad"
+                or (isinstance(version, str) and version.startswith("27."))):
             mux_device = getattr(self.service, "mux_device", None)
             if (getattr(mux_device, "connection_type", None) != self.connection_type
                     or getattr(mux_device, "serial", None) != self.serial):

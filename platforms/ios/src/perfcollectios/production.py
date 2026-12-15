@@ -125,17 +125,19 @@ class VersionedDvtProviderFactory(Dvt16ProviderFactory):
                 "timeout_policy": self.timeout_defaults}, cooperative_cancel=True, cooperative_grace_s=4)
 
     def allowed_routes(self):
-        return {"windows_usb_ios16", "windows_usb_rsd_coredevice", "windows_usb_rsd_tunneld"}
+        return {"windows_usb_ios15", "windows_usb_ios16", "windows_usb_rsd_coredevice", "windows_usb_rsd_tunneld"}
 
     def describe(self):
         result = super().describe()
+        result["requirements"][1] = "Developer Mode already enabled on iOS/iPadOS 16 and later; not applicable on 15.x"
         result.update(production_provider="VersionedDvtProviderFactory", route="windows_usb_versioned",
                       primary_target="Windows USB iPhone iOS26",
                       rsd_route="owned CoreDeviceProxy userspace TCP; 17.0-17.3 borrows verified USB from local tunneld",
                       cooperative_grace_s=4, recommended_preflight_timeout_s=30, recommended_read_timeout_s=30,
                       owned_rsd_close_budget_s=2,
                       external_services_policy="17.0-17.3 USB only: reads local tunneld listing; never starts/stops daemon or tunnel",
-                      version_matrix={"16.x": "legacy DVT compatibility", "17.0-17.3.x": "experimental_verified_local_usb_tunneld",
+                      experimental_ipad_usb_versions=("15.x", "16.x", "17.x", "18.x", "26.x", "27.x"),
+                      version_matrix={"15.x": "experimental_usb_legacy_dvt", "16.x": "legacy DVT compatibility", "17.0-17.3.x": "experimental_verified_local_usb_tunneld",
                           "17.4+": "feature_gated_coredevice_tcp", "18.0-18.1": "feature_gated_coredevice_tcp",
                           "18.2+": "feature_gated_tcp_only_no_quic", "26.x": "primary_feature_gated_coredevice_tcp",
                           "27.x": "experimental_usb_coredevice_with_ddi_gate",
@@ -154,7 +156,8 @@ class VersionedDvtProviderFactory(Dvt16ProviderFactory):
             assembly_bytes=limits.assembly,native_batch_bytes=limits.native,
             worker_stdout_stderr_bytes=limits.ipc,native_envelope_bytes=limits.envelope,
             decoded_notification_estimate_bytes=limits.decoded,decoded_nodes=limits.nodes)
-        result["code_gate"] = {**result["code_gate"], "ios": "explicit version groups + RSD identity/service/schema gates"}
+        result["code_gate"].update(device_class="iPhone or iPad (experimental USB)",
+                                   ios="explicit version groups + RSD identity/service/schema gates")
         result["budgets"].update(rsd_frame_bytes=262144, rsd_reassembly_bytes=262144, userspace_relays=16,
                                  rsd_allowed_http2_streams=[0, 1, 3], tunnel_mtu_max=65535)
         result["timeout_policy"] = {"seconds": self.timeout_defaults, "basis": "recommended_not_measured",

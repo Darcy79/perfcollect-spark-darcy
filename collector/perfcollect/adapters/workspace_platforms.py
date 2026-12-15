@@ -3,6 +3,15 @@ from dataclasses import dataclass
 from typing import Callable
 
 
+def device_selection_message(label, prompt):
+    """Use the connection guide until at least one device is selectable."""
+    def describe(devices):
+        if any(d.get('state') == 'device' for d in devices):
+            return f'请选择{label}设备。'
+        return prompt
+    return describe
+
+
 @dataclass(frozen=True)
 class PreparationCapabilities:
     connection_modes: tuple[str, ...] = ('existing',)

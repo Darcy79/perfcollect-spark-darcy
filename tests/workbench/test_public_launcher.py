@@ -31,7 +31,7 @@ class PublicLauncherTests(unittest.TestCase):
                     validate_desktop_launcher(invalid)
         included = dict((rel, full) for full, rel in collect())
         for name in ('PerfCollect.exe', 'tools/start_desktop.ps1', 'tools/desktop_runtime.ps1',
-                     'tools/desktop-requirements.lock', 'tools/desktop_launcher/perfcollect.ico'):
+                     'tools/desktop_progress.ps1', 'tools/desktop-requirements.lock', 'tools/desktop_launcher/perfcollect.ico'):
             self.assertIn(name, included)
         self.assertNotIn('start_perfcollect.bat', included)
 

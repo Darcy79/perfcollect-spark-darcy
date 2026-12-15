@@ -459,7 +459,11 @@ def read_report_rows(path, *, verify_evidence=True, chart_view=False):
                 if verify_evidence:
                     raise ValueError('完整证据校验需要原始报告行')
                 from perfcollect.reports.platform_export import chart_report_rows
-                rows = chart_report_rows(read_events(path), compact=compact)
+                events = read_events(path)
+                if record.get('platform') == 'ios':
+                    from perfcollect.adapters.ios.ios_history_threads import chart_events
+                    events = chart_events(path, events)
+                rows = chart_report_rows(events, compact=compact)
             else:
                 rows = list(read_events(path))
             if not chart_view and rows[0].get("platform") == "harmonyos":

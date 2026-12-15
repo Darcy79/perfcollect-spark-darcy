@@ -18,6 +18,42 @@ from perfcollect.workbench.web import WebServer
 
 
 class DesktopLifecycleTests(unittest.TestCase):
+    def test_wireless_setup_is_opt_in_isolated_and_rechecks_the_device(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'PERFCOLLECT_IOS_WIRELESS_PYTHON': ''}):
+            host = Desktop(folder, Path(folder))
+            capture = host.capture = Mock(port=8001)
+            host.window = Mock()
+            host.window.get_current_url.return_value = 'http://127.0.0.1:8001/'
+            row = dict(serial='usb-A', identity='a', transport='usb', state='device', os_version='15.7')
+            prep = dict(platform='ios', devices=[row])
+            state = {'phase': 'prepare'}
+            responses = {'/api/status': state, '/api/preparation': prep}
+            python = Path(folder) / 'wireless.exe'
+            with patch('desktop.request', side_effect=lambda port, path, **kw: responses[path]), \
+                 patch('perfcollect.adapters.ios.ios_wireless_workspace.wireless_python', return_value=python), \
+                 patch.object(host, '_install_ios_runtime') as install:
+                self.assertFalse(host.prepare_ios_wireless('usb-A')['ok'])
+                row['os_version'] = '26.6.1'
+                host.window.get_current_url.return_value = 'http://127.0.0.1:8001/report.html'
+                self.assertFalse(host.prepare_ios_wireless('usb-A')['ok'])
+                host.window.get_current_url.return_value = 'http://127.0.0.1:8001/'
+                self.assertFalse(host.prepare_ios_wireless('other')['ok'])
+                state['running'] = True
+                self.assertFalse(host.prepare_ios_wireless('usb-A')['ok'])
+                state['running'] = False
+                install.assert_not_called()
+                install.side_effect = lambda *_: row.update(identity='b')
+                self.assertFalse(host.prepare_ios_wireless('usb-A')['ok'])
+                install.side_effect = lambda *_: None
+                self.assertFalse(host.prepare_ios_wireless('usb-A')['ok'])
+                install.reset_mock()
+                install.side_effect = lambda *_: python.touch()
+                self.assertTrue(host.prepare_ios_wireless('usb-A')['ok'])
+                self.assertTrue(host.prepare_ios_wireless('usb-A')['ok'])
+                install.assert_called_once_with('wireless', Path(folder) / 'ios-wireless-setup.log')
+                self.assertIs(host.capture, capture)
+                capture.stop.assert_not_called()
+
     def test_prepare_ios_keeps_workstation_until_checked_service_is_ready(self):
         for success in (False, True):
             with self.subTest(success=success), tempfile.TemporaryDirectory() as folder:

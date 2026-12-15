@@ -201,6 +201,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(prep.ready.is_set())
         self.assertTrue(prep.snapshot()["available"])
         self.assertEqual(prep.snapshot()["message"], "failure")
+        with patch.object(prep.backends.android, "devices", side_effect=[
+                [{"serial": "USB1", "state": "device"}], []]):
+            prep.refresh()
+            self.assertEqual(prep.snapshot()["message"], "failure")
+            prep.refresh()
+            self.assertEqual(prep.snapshot()["message"], prep.snapshot()["connection_prompt"])
 
     def test_discovery_stops_during_capture(self):
         m = manager()

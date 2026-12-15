@@ -86,12 +86,14 @@ try {
         [IO.Directory]::Move($rollback, $runtime)
         Clear-OwnedDirectory $staging
     }
+    Write-SetupStage 'check'
     if (Test-WirelessRuntime) {
         Clear-OwnedDirectory $rollback
         Write-Output (Join-Path $runtime $pythonRelative)
         return
     }
 
+    Write-SetupStage 'runtime'
     if ($UvPath) {
         $uv = (Resolve-Path -LiteralPath $UvPath).ProviderPath
     } else {
@@ -100,8 +102,10 @@ try {
     Invoke-DesktopCommand $uv @('--no-config', 'venv', '--relocatable', '--managed-python',
         '--python', 'cpython-3.14-windows-x86_64-none', $staging) | Out-Host
     $stagedPython = Join-Path $staging $pythonRelative
+    Write-SetupStage 'components'
     Invoke-DesktopCommand $uv @('--no-config', 'pip', 'sync', '--python', $stagedPython,
         '--default-index', 'https://pypi.org/simple', '--require-hashes', '--no-build', '--link-mode', 'copy', $lock) | Out-Host
+    Write-SetupStage 'validate'
     Invoke-WirelessSelftest $stagedPython
     if ((Get-DesktopHash $lock) -cne $digest) { throw 'The iOS wireless dependency lock changed during preparation.' }
     [IO.File]::WriteAllText((Join-Path $staging 'ready.pending'), $digest)

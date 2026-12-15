@@ -11,6 +11,39 @@ import perfcollect.workbench.desktop_device_tools as tools
 
 
 class DeviceToolPreparationTests(unittest.TestCase):
+    def test_offline_archives_preserve_import_and_download_fallbacks(self):
+        for platform, exe in tools.EXECUTABLES.items():
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                archive = root / 'runtime-offline' / 'vendor.zip'
+                archive.parent.mkdir()
+                member = f'bin/{exe}'
+                with zipfile.ZipFile(archive, 'w') as bundle:
+                    for name in (exe, 'libusb_shared.dll', 'NOTICE.txt'):
+                        bundle.writestr(f'bin/{name}', b'fixture')
+                data = archive.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                manifest = root / 'platforms' / platform / 'deployment/windows-tool.json'
+                manifest.parent.mkdir(parents=True)
+                url = 'https://example.invalid/vendor.zip'
+                manifest.write_text(json.dumps(dict(url=url, version='test', sha256=digest, member=member)))
+                with patch.object(tools, 'ROOT', root), patch.dict(os.environ, LOCALAPPDATA=folder), \
+                     patch.object(tools, '_check'), patch.object(tools, '_download') as download:
+                    bad = root / 'bad.zip'
+                    bad.write_bytes(b'bad')
+                    with self.assertRaisesRegex(ValueError, '校验失败'):
+                        tools.prepare_device_tool(platform, bad)
+                    tools.prepare_device_tool(platform)
+                    dest = root / 'PerfCollect/device-tools' / platform / digest
+                    self.assertEqual((dest / exe).read_bytes(), b'fixture')
+                    archive.write_bytes(b'broken')
+                    tools.prepare_device_tool(platform)
+                    download.assert_not_called()
+                    download.side_effect = lambda _, target, progress: target.write_bytes(data)
+                    with patch.dict(os.environ, LOCALAPPDATA=str(root / 'fresh')):
+                        tools.prepare_device_tool(platform)
+                    download.assert_called_once()
+
     def test_pinned_import_rollback_and_cached_retry(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

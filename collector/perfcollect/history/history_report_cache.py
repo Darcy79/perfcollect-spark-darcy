@@ -155,6 +155,9 @@ class ReportCache:
                     from perfcollect.devices.device_specs import history_ram
                     ram = history_ram(meta)
                     chart_key = harmony_chart_key(digest, ram or meta.get('device_info') or {})
+                else:
+                    from perfcollect.adapters.ios.ios_history_threads import history_key
+                    chart_key = history_key(path, digest, None if meta.get('continuous_request') else meta.get('session_id'))
 
                 def platform_body():
                     return _platform_body(path, platform, digest, chart_key, ram), 0, 0
@@ -179,6 +182,9 @@ def _platform_body(path, platform, key, chart_key, ram):
     if platform == 'harmonyos':
         from perfcollect.reports.report_zip import remember_history_evidence
         events = remember_history_evidence(events, key, digest)
+    elif platform == 'ios':
+        from perfcollect.adapters.ios.ios_history_threads import chart_events
+        events = chart_events(path, events)
     body, complete = history_chart_body(events, confirmed_ram=ram)
     if digest.digest() == key:
         return publish_body(chart_key, body, complete)

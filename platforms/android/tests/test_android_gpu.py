@@ -70,18 +70,58 @@ class AndroidGpuTests(unittest.TestCase):
                          [("kgsl_pct",)] + [("kgsl_busy",)] * 3)
         factory.assert_called_once()
 
-    def test_invalid_load_and_pixel_fallback(self):
+    def test_mali_load_recovers_from_bad_values_on_the_same_connection(self):
+        process = ShellProcess()
+        replies = {
+            1: ("kgsl_pct", None),
+            2: ("kgsl_busy", None),
+            3: ("mali_pct", "0"),
+            4: ("mali_pct", "40 100"),
+            5: ("mali_pct", "101%"),
+            6: ("mali_pct", "37%"),
+        }
+
+        def respond(request):
+            seq, key = request.decode("ascii").split()
+            expected_key, value = replies[int(seq)]
+            self.assertEqual(key, expected_key)
+            if value is not None:
+                process.reply(f"{key}={value}\n".encode("ascii"))
+            process.reply(f"end:{seq}\n".encode("ascii"))
+
+        process.stdin.write.side_effect = respond
+        with patch("platforms.android.android_gpu.subprocess.Popen", return_value=process) as spawn:
+            gpu = GpuCollector(Mock(_base=["adb"]))
+            try:
+                results = [gpu.sample(t) for t in range(6)]
+                self.assertEqual([row["load_pct"] for row in results], [None, None, 0, None, None, 37])
+                self.assertEqual([row.get("load_source") for row in results],
+                                 [None, None, "mali_pct", None, None, "mali_pct"])
+                self.assertEqual(results[3]["error"], "gpu_unavailable")
+                self.assertEqual(results[4]["error"], "gpu_unavailable")
+                launch = spawn.call_args.args[0]
+                self.assertIn("mali_pct) read_gpu mali_pct /sys/class/misc/mali0/device/utilization", launch[-1])
+                self.assertNotIn("getprop", launch[-1])
+                spawn.assert_called_once()
+                self.assertEqual(process.stdin.write.call_count, 6)
+            finally:
+                gpu.close()
+
+    def test_unreadable_mali_keeps_missing_and_retries_at_existing_probe_cadence(self):
+        now = 0
         channel = Mock()
-        channel.query.side_effect = [
-            {"kgsl_pct": "101 %"},
-            {"kgsl_busy": "200 100"},
-            {"pixel_pct": "37"},
-        ]
-        gpu = GpuCollector(None, transport_factory=Mock(return_value=channel))
-        self.assertEqual(gpu.sample(0)["error"], "gpu_unavailable")
-        self.assertEqual(gpu.sample(1)["error"], "gpu_unavailable")
-        self.assertEqual(gpu.sample(2), {"load_pct": 37, "scope": "device",
-                                         "load_source": "pixel_pct"})
+        channel.query.side_effect = [{}, {}, {}, {}, {}, {"mali_pct": "22"}]
+        gpu = GpuCollector(None, transport_factory=Mock(return_value=channel), clock=lambda: now)
+        try:
+            for now in range(9):
+                self.assertEqual(gpu.sample(now),
+                                 {"load_pct": None, "scope": "device", "error": "gpu_unavailable"})
+            now = 9
+            self.assertEqual(gpu.sample(now), {"load_pct": 22, "scope": "device", "load_source": "mali_pct"})
+            self.assertEqual([call.args for call in channel.query.call_args_list],
+                             [("kgsl_pct",), ("kgsl_busy",), ("mali_pct",)] * 2)
+        finally:
+            gpu.close()
 
     def test_formal_projection_write_reopen_reuse_timeout_and_recovery(self):
         now = 0

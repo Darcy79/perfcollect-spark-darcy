@@ -18,7 +18,7 @@ import threading
 from . import prepare_usb_device_win as win
 from .dvt_api import PmdDvtSDK, _connect_versioned_dvt, open_continuous_dvt
 from .pmd_api import validate_selected_lockdown
-from .rsd_route import DVT_SERVICE, validate_rsd_identity, version_route
+from .rsd_route import DVT_SERVICE, LEGACY_USB_ROUTES, validate_rsd_identity, version_route
 from .timeouts import bounded_cleanup
 from .transport import TransportError
 from .tunneld_usb import HOST, PORT, _windows_usb_interfaces, usb_scope_index
@@ -37,6 +37,8 @@ SDK_DDI = (
     ("services/cryptexd.py", 32919, "ad5b6bb5ff097c480eb0a02928747556dd9c34963bf99aa7c54fd561046af30b"),
     ("services/mobile_image_mounter.py", 31335, "34e4331660238633f254387b8022fd6881eb8768ff5e3cb7daaf968b53c6c5de"),
 )
+LEGACY_IMAGE_FILES = ("DeveloperDiskImage.dmg", "DeveloperDiskImage.dmg.signature")
+LEGACY_DOWNLOAD_S = 90
 
 
 def _error(message, *, code="service_unavailable"):
@@ -79,18 +81,121 @@ def _identity(client):
 
 async def _probe(sdk, serial, identity):
     resources = []
+    def validate(client):
+        _require_same_usb(client, serial, identity)
     async def call(action, stage):
         async with asyncio.timeout(8):
             return await action
     try:
-        _, client, _ = await open_continuous_dvt(sdk, serial=serial, call=call,
-            resources=resources, set_stage=lambda stage: None)
-        if _identity(client) != identity:
-            raise _error("USB 设备身份已变化，请重新选择。", code="device_unavailable")
+        await open_continuous_dvt(sdk, serial=serial, call=call,
+            resources=resources, set_stage=lambda stage: None, validate_lockdown=validate)
     finally:
         async with AsyncExitStack() as cleanup:
             for _, action in resources:
                 cleanup.push_async_callback(_close, action)
+
+
+def _require_same_usb(client, serial, identity):
+    validate_selected_lockdown(client, serial, "USB")
+    if getattr(client.service.mux_device, "serial", None) != serial or _identity(client) != identity:
+        raise _error("USB 设备身份已变化，请重新选择。", code="device_unavailable")
+
+
+def _download_legacy_ddi(version, folder):
+    """Run in the bounded download child. The SDK resolves exactly this version."""
+    if not re.fullmatch(r"1[56]\.(0|[1-9][0-9]*)", version):
+        raise ValueError("Unreviewed classic DDI version")
+    package = importlib.metadata.distribution("developer-disk-image")
+    source = Path(package.locate_file("developer_disk_image/repo.py")).read_bytes()
+    if (package.version != "0.3.0" or
+            hashlib.sha256(source).hexdigest() != "34173c4e434e10a3b0a926955b8a070229e273f8b10cbddff68d49ab50be2997"):
+        raise ValueError("Unreviewed DeveloperDiskImage repository client")
+    from developer_disk_image.repo import DeveloperDiskImageRepository
+    image = DeveloperDiskImageRepository.create().get_developer_disk_image(version)
+    if (image is None or type(image.image) is not bytes or not 0 < len(image.image) <= 128 * 1024**2
+            or type(image.signature) is not bytes or not 0 < len(image.signature) <= 1024**2):
+        raise ValueError("Missing or invalid version-specific disk image/signature")
+    for name, data in zip(LEGACY_IMAGE_FILES, (image.image, image.signature)):
+        with (Path(folder) / name).open("xb") as output:
+            output.write(data)
+
+
+async def _fetch_legacy_ddi(version, folder):
+    script = ("import sys; sys.path.insert(0,sys.argv[1]); "
+              "from perfcollectios.prepare_usb_device import _download_legacy_ddi; "
+              "_download_legacy_ddi(*sys.argv[2:])")
+    child = await asyncio.create_subprocess_exec(sys.executable, "-B", "-c", script,
+        str(Path(__file__).resolve().parents[1]), version, str(folder),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    try:
+        async with asyncio.timeout(LEGACY_DOWNLOAD_S):
+            status = await child.wait()
+    except TimeoutError as exc:
+        raise _error(f"下载 {version} 开发者磁盘映像超时。"+DDI_MANUAL, code="timeout") from exc
+    finally:
+        if child.returncode is None:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
+            await child.wait()
+    if status != 0:
+        raise _error(f"无法取得与 {version} 匹配的开发者磁盘映像及签名。"+DDI_MANUAL)
+    return tuple(folder / name for name in LEGACY_IMAGE_FILES)
+
+
+async def _legacy_image_session(sdk, serial, identity, *, files=None):
+    from pymobiledevice3.exceptions import AlreadyMountedError
+    from pymobiledevice3.services.mobile_image_mounter import DeveloperDiskImageMounter
+
+    async with AsyncExitStack() as cleanup:
+        client = await _selected_usb(sdk, serial, cleanup)
+        _require_same_usb(client, serial, identity)
+        route = version_route(client.all_values)
+        if route["route"] not in LEGACY_USB_ROUTES:
+            raise _error("选定设备不再使用传统 USB 开发者映像。", code="device_unavailable")
+        async with asyncio.timeout(8):
+            if route["route"] == "windows_usb_ios16" and await client.get_developer_mode_status() is not True:
+                raise _error("请先在选定设备上启用开发者模式。", code="permission_denied")
+            mounter = DeveloperDiskImageMounter(client)
+            cleanup.push_async_callback(_close, mounter.close)
+            mounted = await mounter.is_image_mounted("Developer")
+        if mounted is True:
+            if files is not None:
+                return False  # Another installer won. Probe DVT again.
+            raise _error("设备已有开发者映像，但 DVT 尚不可用。请检查已有映像和开发者服务。")
+        if mounted is not False:
+            raise _error("无法核实传统开发者映像的挂载状态。"+DDI_MANUAL)
+        if files is None:
+            return False
+        try:
+            async with asyncio.timeout(60):
+                await mounter.mount(*files)
+        except AlreadyMountedError:
+            return False
+        except TimeoutError as exc:
+            raise _error("挂载传统开发者映像超时。"+DDI_MANUAL, code="timeout") from exc
+        except Exception as exc:
+            raise _error("设备拒绝挂载开发者映像。请核对系统版本、映像及签名。"+DDI_MANUAL) from exc
+    return True
+
+
+async def _prepare_legacy(sdk, serial, identity):
+    try:
+        await _probe(sdk, serial, identity)
+        return "existing_dvt"
+    except TransportError as exc:
+        if exc.code != "service_unavailable" or not (exc.evidence or {}).get("legacy_service_missing"):
+            raise
+    _verify_sdk(SDK_DDI[1])
+    await _legacy_image_session(sdk, serial, identity)
+    version = ".".join(identity[1].split(".")[:2])
+    with tempfile.TemporaryDirectory(prefix="perfcollect-legacy-ddi-") as folder:
+        files = await _fetch_legacy_ddi(version, Path(folder))
+        installed = await _legacy_image_session(sdk, serial, identity, files=files)
+    await _probe(sdk, serial, identity)
+    return "prepared_ddi" if installed else "existing_dvt"
 
 
 def _can_start_tunnel(exc):
@@ -288,14 +393,21 @@ async def prepare(serial, parent_pid, parent_created, handles):
     async with AsyncExitStack() as cleanup:
         client = await _selected_usb(sdk, serial, cleanup)
         identity = _identity(client)
-        route = version_route(client.all_values)["version_group"]
-    if route == "17.0-17.3_usb_tunneld":
+        ipad = client.all_values.get("DeviceClass") == "iPad"
+        route = version_route(client.all_values)
+    if route["route"] in LEGACY_USB_ROUTES:
+        result = await _prepare_legacy(sdk, serial, identity)
+    elif route["version_group"] == "17.0-17.3_usb_tunneld":
         result = await _prepare_17(sdk, serial, identity, parent_pid, parent_created, handles)
-    elif route == "27.x_coredevice_usb_experimental":
+    elif route["version_group"] == "27.x_coredevice_usb_experimental":
         result = await _prepare_27(sdk, serial, identity)
+    elif ipad:
+        await _probe(sdk, serial, identity)
+        result = "existing_dvt"
     else:
-        raise _error("此入口仅用于 iOS 17.0–17.3.x 或 iOS 27.x 的 USB 设备准备。", code="unsupported_version")
-    return {"ok": True, "udid": serial, "model": identity[0], "version": identity[1], "preparation": result}
+        raise _error("此系统版本的 iPhone 无需通过此入口准备 USB 设备。", code="unsupported_version")
+    return {"ok": True, "udid": serial, "model": identity[0], "version": identity[1], "preparation": result,
+            **({"support_status": route["support_status"]} if "support_status" in route else {})}
 
 
 def _daemon_live(args):

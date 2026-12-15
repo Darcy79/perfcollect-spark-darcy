@@ -1,5 +1,6 @@
 """Prepare a pinned ADB or HDC distribution in the current user's runtime folder."""
 import hashlib
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
@@ -30,16 +32,30 @@ def public_tool_offer(platform):
     return None
 
 
-def _download(url, target):
+def _no_progress(stage, received=0, total=None):
+    pass
+
+
+def _download(url, target, progress):
     if not url.startswith('https://'):
         raise ValueError('工具下载地址无效。')
+    progress('download')
     with urllib.request.urlopen(url, timeout=45) as response, target.open('xb') as output:
         if not response.geturl().startswith('https://'):
             raise ValueError('工具下载地址无效。')
-        for chunk in iter(lambda: response.read(1024 * 1024), b''):
+        # HTTPResponse.length is remaining bytes, so read it once before consuming.
+        total = getattr(response, 'length', None)
+        if type(total) is not int or not 0 < total <= 2 * 1024**3:
+            total = None
+        progress('download', 0, total)
+        for chunk in iter(lambda: response.read(256 * 1024), b''):
             if output.tell() + len(chunk) > 2 * 1024**3:
                 raise ValueError('工具包超过下载上限。')
             output.write(chunk)
+            received = output.tell()
+            if total is not None and received > total:
+                total = None
+            progress('download', received, total)
 
 
 def _extract(archive, member, stage, keep=None):
@@ -68,7 +84,40 @@ def _check(executable):
                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
 
-def prepare_device_tool(platform, local_archive=None):
+@contextmanager
+def _verified_archive(manifest, digest, work, local_archive, progress):
+    # Explicit imports must fail visibly. An optional staged copy may instead
+    # fall back to the normal official download without executing its contents.
+    with ExitStack() as files:
+        def verified(path):
+            progress('verify')
+            stream = files.enter_context(Path(path).open('rb'))
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                return None
+            stream.seek(0)
+            return stream
+
+        if local_archive:
+            stream = verified(local_archive)
+        else:
+            name = PurePosixPath(urlsplit(manifest['url']).path).name
+            staged = ROOT / 'runtime-offline' / name
+            stream = None
+            try:
+                if name and staged.is_file() and staged.stat().st_size <= 2 * 1024**3:
+                    stream = verified(staged)
+            except OSError:
+                pass
+            if stream is None:
+                _download(manifest['url'], work / 'download.zip', progress)
+                stream = verified(work / 'download.zip')
+        if stream is None:
+            raise ValueError(f"工具包校验失败，请使用指定版本 {manifest['version']} 的官方 ZIP。")
+        yield stream
+
+
+def prepare_device_tool(platform, local_archive=None, *, progress=_no_progress):
+    progress('check')
     exe = EXECUTABLES[platform]
     manifest = json.loads((ROOT / 'platforms' / platform / 'deployment/windows-tool.json').read_text(encoding='utf-8'))
     digest = manifest['sha256'].lower()
@@ -90,19 +139,15 @@ def prepare_device_tool(platform, local_archive=None):
                 pass
         with tempfile.TemporaryDirectory(dir=parent) as work:
             work = Path(work)
-            archive = Path(local_archive) if local_archive else work / 'download.zip'
-            if not local_archive:
-                _download(manifest['url'], archive)
             stage = work / 'tool'
             stage.mkdir()
-            with archive.open('rb') as stream:
-                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
-                    raise ValueError(f"工具包校验失败，请使用指定版本 {manifest['version']} 的官方 ZIP。")
-                stream.seek(0)
+            with _verified_archive(manifest, digest, work, local_archive, progress) as stream:
                 # Huawei documents the standalone HDC pair. The optional legacy
                 # extension bundled alongside it can pollute stdout on Windows.
                 keep = {'hdc.exe', 'libusb_shared.dll', 'NOTICE.txt'} if platform == 'harmonyos' else None
+                progress('install')
                 _extract(stream, manifest['member'], stage, keep)
+            progress('validate')
             _check(stage / exe)
             old = work / 'previous'
             if dest.exists():

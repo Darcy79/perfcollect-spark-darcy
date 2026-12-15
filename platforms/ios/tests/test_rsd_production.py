@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from perfcollectios import IOSAdapter, CaptureRequest
 from perfcollectios.dvt_api import perform_dvt_operation
-from perfcollectios.production import VersionedDvtProviderFactory, create_production_transport
+from perfcollectios.production import Dvt16ProviderFactory, VersionedDvtProviderFactory, create_production_transport
 from perfcollectios.rsd_route import version_route, validate_rsd, OwnedUsbRsd, load_owned_rsd
 from perfcollectios.rsd_budget import install_rsd_budget, install_rsd_close
 from perfcollectios.dtx_budget import BudgetState, MAX_MESSAGE
@@ -46,6 +46,37 @@ class VersionRoutingTests(unittest.TestCase):
             self.assertEqual(version_route(values)["support_status"], "experimental_device_unverified")
             with self.assertRaises(TransportError): version_route(values, connection_type="Network")
         with self.assertRaises(TransportError): version_route({"DeviceClass": "iPhone", "ProductVersion": "26.0"}, "ios16")
+
+    def test_experimental_ipad_and_ios15_are_usb_only_and_excluded_from_restricted_factory(self):
+        versioned = VersionedDvtProviderFactory().describe()
+        self.assertEqual(versioned["code_gate"]["device_class"], "iPhone or iPad (experimental USB)")
+        self.assertEqual(versioned["version_matrix"]["15.x"], "experimental_usb_legacy_dvt")
+        self.assertEqual(versioned["code_gate"]["connection_type"], "USB")
+        self.assertIn("Developer Mode already enabled on iOS/iPadOS 16 and later; not applicable on 15.x",
+                      versioned["requirements"])
+        self.assertIn("15.x", versioned["experimental_ipad_usb_versions"])
+        restricted = Dvt16ProviderFactory().describe()
+        self.assertEqual(restricted["code_gate"]["device_class"], "iPhone")
+        self.assertEqual(restricted["code_gate"]["ios"], "16.x only")
+        self.assertIn("Developer Mode already enabled", restricted["requirements"])
+        for device, version, route in (
+            ("iPhone", "15.7.10", "windows_usb_ios15"),
+            ("iPad", "15.7", "windows_usb_ios15"),
+            ("iPad", "16.7", "windows_usb_ios16"),
+            ("iPad", "17.3.1", "windows_usb_rsd_tunneld"),
+            *(("iPad", version, "windows_usb_rsd_coredevice") for version in ("17.4", "18.2", "26.0", "27.0")),
+        ):
+            values = {"DeviceClass": device, "ProductVersion": version}
+            with self.subTest(device=device, version=version):
+                self.assertEqual(version_route(values)["route"], route)
+                self.assertEqual(version_route(values)["support_status"], "experimental_device_unverified")
+                with self.assertRaises(TransportError):
+                    version_route(values, "ios16")
+                with self.assertRaises(TransportError):
+                    version_route(values, connection_type="Network")
+        for device, version in (("iPod", "15.7"), ("iPad", "19.0"), ("iPad", "15.7 beta"), ("iPad", "015.7")):
+            with self.assertRaises(TransportError):
+                version_route({"DeviceClass": device, "ProductVersion": version})
 
     def test_ios26_end_to_end_api_identity_byte_schema_and_close_order(self):
         sdk = FakeRsdSDK()

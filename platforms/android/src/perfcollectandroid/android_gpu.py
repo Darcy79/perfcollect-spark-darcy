@@ -7,8 +7,8 @@ import time
 
 
 _KGSL = "/sys/class/kgsl/kgsl-3d0"
-_PIXEL_GPU = "/sys/class/misc/mali0/device"
-_LOAD_KEYS = ("kgsl_pct", "kgsl_busy", "pixel_pct")
+_MALI_GPU = "/sys/class/misc/mali0/device"
+_LOAD_KEYS = ("kgsl_pct", "kgsl_busy", "mali_pct")
 _GPU_LOOP = f"""
 read_gpu() {{
     value=
@@ -16,15 +16,11 @@ read_gpu() {{
         printf '%s=%s\\n' "$1" "$value"
     fi
 }}
-pixel=
-if [ "$(getprop ro.product.vendor.brand)" = google ]; then
-    pixel=1
-fi
 while IFS=' ' read -r -t 70 seq load; do
     case "$load" in
         kgsl_pct) read_gpu kgsl_pct {_KGSL}/gpu_busy_percentage ;;
         kgsl_busy) read_gpu kgsl_busy {_KGSL}/gpubusy ;;
-        pixel_pct) if [ "$pixel" = 1 ]; then read_gpu pixel_pct {_PIXEL_GPU}/utilization; fi ;;
+        mali_pct) read_gpu mali_pct {_MALI_GPU}/utilization ;;
     esac
     printf 'end:%s\\n' "$seq"
 done

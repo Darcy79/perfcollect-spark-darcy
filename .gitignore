@@ -4,6 +4,7 @@ __pycache__/
 *.pyo
 
 # 本机缓存（应用名解析缓存，每台设备不同）
+/runtime-offline/
 collector/.app_labels.json
 *.local.json
 

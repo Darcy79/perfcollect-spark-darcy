@@ -20,10 +20,11 @@ import webbrowser
 
 from desktop_runtime import (ROOT, InstanceLock, ServiceProcess, capture_environment,
                              publish_ready, request, runtime_dir)
+from perfcollect.workbench.preparation_progress import PreparationProgress
 
 
 class Desktop:
-    def __init__(self, output, state):
+    def __init__(self, output, state, *, first_setup=None):
         self.output, self.state = Path(output).resolve(), state
         self.window = None
         self.capture = None
@@ -32,6 +33,10 @@ class Desktop:
         self.can_close = False
         self.history_lock = threading.Lock()
         self.update_lock = threading.Lock()
+        self.setup_progress = PreparationProgress()
+        # Only the native first-run page supplies this one-shot selection.
+        self.first_setup = first_setup
+        self._first_setup_lock = threading.Lock()
         self.capture_lock = threading.Lock()
         self.startup_error = None
         self.startup_failed = False
@@ -72,9 +77,26 @@ class Desktop:
             self.capture = self.new_capture_service(python, env, self.state / 'capture.json')
 
     def new_capture_service(self, python, env, ready_file):
+        selection = ['--desktop-platform', self.first_setup] if self.first_setup else []
         return ServiceProcess([python, '-u', '-B', str(ROOT / 'collector/main.py'),
             '--web', '--no-browser', '--port', '0', '--output', str(self.output),
-            '--desktop-ready-file', str(ready_file)], ready_file, self.state / 'capture.log', env=env)
+            '--desktop-ready-file', str(ready_file), *selection], ready_file, self.state / 'capture.log', env=env)
+
+    def take_initial_setup(self):
+        if not self.workstation_origin():
+            return ''
+        with self._first_setup_lock:
+            platform, self.first_setup = self.first_setup, None
+            return platform or ''
+
+    def _install_ios_runtime(self, kind, log):
+        script = ROOT / f'platforms/ios/deployment/prepare-ios-{kind}.ps1'
+        shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        with log.open('wb') as stream, self.setup_progress.installer_environment(self.state) as env:
+            subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                            '-File', str(script)], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                           stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
     def prepare_ios_usb(self):
         if not self.update_lock.acquire(blocking=False):
@@ -82,17 +104,13 @@ class Desktop:
         replacement = None
         log = self.state / 'ios-usb-setup.log'
         try:
+            self.setup_progress.begin('ios', 'ios_usb')
             self.require_idle()
             prep = request(self.capture.port, '/api/preparation', timeout=2)
             if prep.get('platform') != 'ios' or prep.get('preparation_action') != 'prepare_ios_usb':
                 raise ValueError('请先选择需要准备环境的 iOS 设备页。')
-            script = ROOT / 'platforms/ios/deployment/prepare-ios-usb.ps1'
-            shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-            with log.open('wb') as stream:
-                subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                                '-File', str(script)], cwd=ROOT, stdin=subprocess.DEVNULL,
-                               stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
+            self._install_ios_runtime('usb', log)
+            self.setup_progress.update('validate')
             # A user may have closed the window or selected another system during download.
             self.require_idle()
             if request(self.capture.port, '/api/preparation').get('platform') != 'ios':
@@ -103,6 +121,7 @@ class Desktop:
             python, env = capture_environment(environ=managed)
             if not env.get('PERFCOLLECT_IOS_PYTHON'):
                 raise RuntimeError('准备后的 iOS 解释器未通过版本校验。')
+            self.setup_progress.update('discover')
             with tempfile.TemporaryDirectory(dir=self.state) as directory:
                 replacement = self.new_capture_service(python, env, Path(directory) / 'ready.json')
                 port = replacement.wait_ready()['port']
@@ -122,24 +141,65 @@ class Desktop:
             return {'ok': True}
         except Exception:
             logging.exception('iOS USB preparation failed')
-            return {'ok': False, 'error': f'iOS 环境准备失败，可检查网络后重试。日志：{log}'}
+            return {'ok': False, 'error': 'iOS 环境准备失败，请检查网络后重试。'}
         finally:
+            self.setup_progress.end()
             if replacement:
                 replacement.stop()
                 replacement.close_log()
+            self.update_lock.release()
+
+    def _selected_ios_usb(self, serial):
+        self.require_idle()
+        state = request(self.capture.port, '/api/preparation', timeout=3)
+        device = next((row for row in state.get('devices', [])
+                       if row.get('serial') == serial and row.get('state') == 'device'
+                       and row.get('transport') == 'usb'), None)
+        if state.get('platform') != 'ios' or state.get('busy') or not device or not serial:
+            raise ValueError('USB 设备已变化，请重新选择。')
+        return device
+
+    def prepare_ios_wireless(self, serial):
+        # Called only on explicit Wi-Fi setup. The capture service resolves the
+        # wireless interpreter on demand, so its USB service stays in place.
+        from perfcollect.adapters.ios.ios_wireless_workspace import wireless_python
+        if not self.workstation_origin():
+            return {'ok': False, 'error': '请在工作台选择设备并准备无线连接。'}
+        if not self.update_lock.acquire(blocking=False):
+            return {'ok': False, 'error': '已有准备或更新任务正在执行。'}
+        log = self.state / 'ios-wireless-setup.log'
+        try:
+            self.setup_progress.begin('ios', 'ios_wireless')
+            device = self._selected_ios_usb(serial)
+            if str(device.get('os_version')).split('.')[0] == '15':
+                raise ValueError('当前系统不支持此无线配对方式，请使用 USB。')
+            if not wireless_python().is_file():
+                if os.environ.get('PERFCOLLECT_IOS_WIRELESS_PYTHON'):
+                    raise ValueError('指定的 iOS 无线解释器不存在，请检查自定义路径。')
+                identity = device.get('identity')
+                self._install_ios_runtime('wireless', log)
+                self.setup_progress.update('device')
+                if self._selected_ios_usb(serial).get('identity') != identity:
+                    raise ValueError('USB 设备已变化，请重新选择。')
+                if not wireless_python().is_file():
+                    raise RuntimeError('Wireless runtime not published')
+            return {'ok': True}
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc)}
+        except Exception:
+            logging.exception('iOS wireless preparation failed')
+            return {'ok': False, 'error': '无线环境准备失败，请检查网络后重试，也可继续使用 USB。'}
+        finally:
+            self.setup_progress.end()
             self.update_lock.release()
 
     def prepare_ios_device(self, serial):
         if not self.update_lock.acquire(blocking=False):
             return {'ok': False, 'error': '已有准备或更新任务正在执行。'}
         try:
-            self.require_idle()
-            state = request(self.capture.port, '/api/preparation', timeout=3)
-            device = next((row for row in state.get('devices', [])
-                           if row.get('serial') == serial and row.get('state') == 'device'
-                           and row.get('transport') == 'usb'), None)
-            if state.get('platform') != 'ios' or state.get('busy') or not device or not serial:
-                raise ValueError('USB 设备已变化，请重新选择。')
+            self.setup_progress.begin('ios', 'ios_device')
+            self._selected_ios_usb(serial)
+            self.setup_progress.update('device')
             python, env = capture_environment()
             if not env.get('PERFCOLLECT_IOS_PYTHON'):
                 raise ValueError('请先准备 iOS USB 环境。')
@@ -162,6 +222,7 @@ class Desktop:
             logging.exception('iOS USB device preparation failed')
             return {'ok': False, 'error': str(exc)}
         finally:
+            self.setup_progress.end()
             self.update_lock.release()
 
     def prepare_device_tool(self, platform, use_local=False):
@@ -171,6 +232,7 @@ class Desktop:
         if not self.update_lock.acquire(blocking=False):
             return {'ok': False, 'error': '已有准备或更新任务正在执行。'}
         try:
+            self.setup_progress.begin(platform, 'tool')
             self.require_idle()
             def selected():
                 state = request(self.capture.port, '/api/preparation')
@@ -180,18 +242,28 @@ class Desktop:
             archive = None
             if use_local:
                 import webview
+                self.setup_progress.update('select')
                 files = self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
                                                        file_types=('ZIP (*.zip)',))
                 if not files:
                     return {'ok': True}
                 archive = files[0]
-            prepare_device_tool(platform, archive)
+            prepare_device_tool(platform, archive, progress=self.setup_progress.update)
             # Normal discovery runs periodically and picks up the new executable.
-            return {'ok': True}
+            return {'ok': True, 'installed': True}
         except Exception as exc:
             logging.exception('Device tool preparation failed for %s', platform)
-            return {'ok': False, 'error': f'工具准备失败：{exc}'}
+            if isinstance(exc, ValueError):
+                message = str(exc)
+            elif isinstance(exc, PermissionError):
+                message = '无法读写工具文件，请检查文件权限或占用后重试。'
+            elif self.setup_progress.snapshot().get('stage') == 'download':
+                message = '工具下载失败，请检查网络后重试，或选择官方 ZIP。'
+            else:
+                message = '工具准备失败，请检查可用空间和工具包后重试。'
+            return {'ok': False, 'error': message}
         finally:
+            self.setup_progress.end()
             self.update_lock.release()
 
     def show_ready_window(self):
@@ -353,11 +425,22 @@ class WindowAPI:
     def check_update(self):
         return self._desktop.update_available()
 
+    def preparation_progress(self):
+        if not self._desktop.workstation_origin():
+            return {}
+        return self._desktop.setup_progress.snapshot()
+
+    def take_initial_setup(self):
+        return self._desktop.take_initial_setup()
+
     def prepare_ios_usb(self):
         return self._desktop.prepare_ios_usb()
 
     def prepare_ios_device(self, serial):
         return self._desktop.prepare_ios_device(serial)
+
+    def prepare_ios_wireless(self, serial):
+        return self._desktop.prepare_ios_wireless(serial)
 
     def prepare_device_tool(self, platform, use_local=False):
         return self._desktop.prepare_device_tool(platform, use_local)
@@ -401,6 +484,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', default=str(ROOT / 'collector/output'))
     parser.add_argument('--state-dir', help=argparse.SUPPRESS)
+    parser.add_argument('--first-setup', choices=('android', 'ios', 'harmonyos'), help=argparse.SUPPRESS)
     args = parser.parse_args()
     state = Path(args.state_dir).resolve() if args.state_dir else runtime_dir()
     state.mkdir(parents=True, exist_ok=True)
@@ -417,7 +501,7 @@ def main():
             except (OSError, ValueError):
                 time.sleep(.1)
         raise RuntimeError('工作台正在启动或退出，请稍候再试。')
-    desktop = Desktop(args.output, state)
+    desktop = Desktop(args.output, state, first_setup=args.first_setup)
     control = None
     try:
         # Start the owned backend while WebView2/CLR initializes, not afterwards.

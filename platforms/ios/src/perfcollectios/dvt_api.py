@@ -20,7 +20,7 @@ from .projection import device_info
 from .transport import TransportError
 from .timeouts import bounded_cleanup, host_gate
 from .sdk_contract import verify_sources
-from .rsd_route import IOS27_DDI_HINT, version_route, validate_rsd, load_owned_rsd, load_borrowed_usb_rsd, require_dvt_service
+from .rsd_route import LEGACY_USB_ROUTES, IOS27_DDI_HINT, version_route, validate_rsd, load_owned_rsd, load_borrowed_usb_rsd, require_dvt_service
 from .remote_pairing import CONNECTION_TYPE, load_remote_pairing_owner, open_remote_pairing_rsd
 from .failure_evidence import exception_evidence
 from .sysmon_profiles import validate_profile, schema_names, standard_tap_schema, STANDARD_PROFILES, PACED_PROFILES
@@ -28,7 +28,7 @@ from .native_packets import NativePackets, install_packet_hook, iter_packet_rows
 
 
 async def open_continuous_dvt(sdk, *, serial, call, resources, set_stage, connection_type="USB",
-                              remote_pairing_endpoint=None):
+                              remote_pairing_endpoint=None, validate_lockdown=None):
     """Open the exact paired route with the worker's bounds and cleanup stack.
 
     The worker must verify the SDK source contract before calling and close
@@ -43,7 +43,7 @@ async def open_continuous_dvt(sdk, *, serial, call, resources, set_stage, connec
         client = None
     elif connection_type in ("USB", "Network") and remote_pairing_endpoint is None:
         provider, client, route = await _open_usbmux_dvt_provider(sdk, serial=serial, call=call,
-            resources=resources, set_stage=set_stage, connection_type=connection_type)
+            resources=resources, set_stage=set_stage, connection_type=connection_type, validate_lockdown=validate_lockdown)
     else:
         raise TransportError("protocol_error", "Connection type and endpoint do not select one iOS route")
     set_stage("dvt_open")
@@ -53,7 +53,7 @@ async def open_continuous_dvt(sdk, *, serial, call, resources, set_stage, connec
     return dvt, client, route
 
 
-async def _open_usbmux_dvt_provider(sdk, *, serial, call, resources, set_stage, connection_type):
+async def _open_usbmux_dvt_provider(sdk, *, serial, call, resources, set_stage, connection_type, validate_lockdown=None):
     if not isinstance(serial, str) or not serial.strip() or len(serial) > 1024:
         raise TransportError("protocol_error", "An explicit device UDID is required")
     stage = connection_type.lower() + "_connect"
@@ -63,13 +63,17 @@ async def _open_usbmux_dvt_provider(sdk, *, serial, call, resources, set_stage, 
     resources.append(("lockdown", client.close))
     set_stage(connection_type.lower() + "_identity")
     validate_selected_lockdown(client, serial, connection_type)
-    set_stage("developer_mode")
-    if await call(client.get_developer_mode_status(), "developer_mode") is not True:
-        raise TransportError("permission_denied", "Developer mode is not enabled")
+    if validate_lockdown is not None:
+        validate_lockdown(client)
     set_stage("version_route")
     route = version_route(client.all_values, connection_type=connection_type)
+    _validate_expanded_usb_mux(client, route)
+    if route["route"] != "windows_usb_ios15":
+        set_stage("developer_mode")
+        if await call(client.get_developer_mode_status(), "developer_mode") is not True:
+            raise TransportError("permission_denied", "Developer mode is not enabled")
     provider = client
-    if route["route"] != "windows_usb_ios16":
+    if route["route"] not in LEGACY_USB_ROUTES:
         set_stage("rsd_open")
         owner = _versioned_rsd_owner(sdk, client, route, connection_type)
         resources.append(("rsd", owner.aclose))
@@ -77,6 +81,12 @@ async def _open_usbmux_dvt_provider(sdk, *, serial, call, resources, set_stage, 
         set_stage("rsd_identity")
         _validate_versioned_rsd(provider, owner, client, route, connection_type)
     return provider, client, route
+
+
+def _validate_expanded_usb_mux(client, route):
+    if route["route"] == "windows_usb_ios15" or client.all_values.get("DeviceClass") == "iPad":
+        if getattr(client.service.mux_device, "serial", None) != client.udid:
+            raise TransportError("device_unavailable", "USB mux serial differs from the selected device")
 
 
 def _versioned_rsd_owner(sdk, client, route, connection_type):
@@ -101,6 +111,11 @@ async def _connect_versioned_dvt(dvt, route):
     try:
         await dvt.connect()
     except Exception as exc:
+        from pymobiledevice3.exceptions import DeveloperDiskImageNotFoundError, InvalidServiceError, NotMountedError
+        if route["route"] in LEGACY_USB_ROUTES and isinstance(
+                exc, (InvalidServiceError, NotMountedError, DeveloperDiskImageNotFoundError)):
+            raise TransportError("service_unavailable", "USB DVT developer service is unavailable",
+                evidence={"phase": "dvt_open", "legacy_service_missing": True}) from exc
         if (route.get("version_group") == "27.x_coredevice_usb_experimental" and
                 any(cls.__name__ in ("InvalidServiceError", "NotMountedError", "DeveloperDiskImageNotFoundError")
                     for cls in type(exc).__mro__)):
@@ -281,13 +296,15 @@ async def perform_dvt_operation(request, sdk, *, stream=None):
         if client.paired is not True:
             raise TransportError("unauthorized", "Existing trusted pairing required; no pairing attempted")
         route = version_route(client.all_values, request.get("route_policy", "ios16"))
-        if await guarded(client.get_developer_mode_status()) is not True:
+        _validate_expanded_usb_mux(client, route)
+        developer_mode_required = route["route"] != "windows_usb_ios15"
+        if developer_mode_required and await guarded(client.get_developer_mode_status()) is not True:
             raise TransportError("permission_denied", "Developer Mode must already be enabled; no settings changed",
                                  evidence={"gate":"developer_mode", "observed":False, "settings_changed":False})
         device = device_info(serial, client.all_values, "USB")
         service_provider = client
         rsd_evidence = None
-        if route["route"] != "windows_usb_ios16":
+        if route["route"] not in LEGACY_USB_ROUTES:
             stages.enter("rsd")
             rsd_owner = _versioned_rsd_owner(sdk, client, route, "USB")
             service_provider = await guarded(rsd_owner.aopen())
@@ -338,7 +355,7 @@ async def perform_dvt_operation(request, sdk, *, stream=None):
                               "process_id": pid, "target_permissions": target_permissions,
                               "target_attribution": attribution(app), "performance_available": False,
                               "reason": "Provider policy gate; no sysmon sample attempted, not proof that every device sysmon field is inaccessible"})
-        readiness = {"device": device, **route, "rsd": rsd_evidence, "developer_mode": True,
+        readiness = {"device": device, **route, "rsd": rsd_evidence, "developer_mode": True if developer_mode_required else None,
                      "sysmon_profile":sysmon_profile,
                      "sysmon_construction":"Sysmontap.create: full advertised process/system schema" if sysmon_profile in STANDARD_PROFILES else "Sysmontap constructor: selected process schema and empty system schema",
                      "target_policy": target_policy, "metric_visibility": "not_tested_until_native_sample",

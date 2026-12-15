@@ -43,6 +43,31 @@ class RouteSDK(WorkspaceSDK):
 
 
 class OwnedWorkerRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_ipad_checks_exact_usb_and_only_ios16_queries_developer_mode(self):
+        for major in (15, 16):
+            with self.subTest(major=major):
+                sdk = RouteSDK(["USB", "Network"])
+                sdk.client.all_values.update(DeviceClass="iPad", ProductVersion=f"{major}.7")
+                sdk.client.service.mux_device.serial = SERIAL
+                sdk.client.get_developer_mode_status.return_value = False
+                if major == 15:
+                    _, _, route = await self.open(sdk)
+                    self.assertEqual(route["route"], "windows_usb_ios15")
+                    sdk.client.get_developer_mode_status.assert_not_awaited()
+                    sdk.dvt.assert_called_once_with(sdk.client)
+                else:
+                    with self.assertRaises(TransportError) as error:
+                        await self.open(sdk)
+                    self.assertEqual(error.exception.code, "permission_denied")
+                    sdk.client.get_developer_mode_status.assert_awaited_once()
+                    sdk.dvt.assert_not_called()
+                sdk.rsd_owner.assert_not_called()
+                sdk.client.service.mux_device.serial = "different"
+                with self.assertRaises(TransportError) as error:
+                    await self.open(sdk)
+                self.assertEqual(error.exception.code, "device_unavailable")
+                self.assert_calls(sdk, "USB", 2)
+
     async def open(self, sdk, **selection):
         resources = []
         self.stages = []

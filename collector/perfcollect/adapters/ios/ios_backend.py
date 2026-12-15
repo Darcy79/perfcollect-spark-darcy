@@ -408,7 +408,13 @@ class IOSBackend:
 
     def devices(self):
         self._check_environment()
-        result = self._checked(self.adapter.discover(timeout_s=10))
+        result = self.adapter.discover(timeout_s=10)
+        evidence = result.get('evidence')
+        if (not result.get('ok') and isinstance(evidence, dict)
+                and evidence.get('worker_error_type') == 'ConnectionFailedToUsbmuxdError'):
+            raise RuntimeError('无法连接电脑上的 Apple 设备服务。请安装或打开「Apple 设备」，'
+                               '确认能识别已解锁并信任电脑的设备后重试。')
+        self._checked(result)
         # Preserve synthetic/unavailable states; never present a fixture as a phone.
         rows = [{**d, 'serial': d.get('connection_key') or d.get('device_id') or d.get('serial'),
                  'identity': d.get('device_id') if self.execution == 'device_capture' else None,

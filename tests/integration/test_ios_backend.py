@@ -88,6 +88,18 @@ class IOSBridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'tool_unavailable: SDK missing'):
                 call()
 
+    def test_only_host_mux_failure_suggests_apple_devices(self):
+        evidence = {'worker_error_type': 'ConnectionFailedToUsbmuxdError'}
+        self.adapter.discover.return_value = {'ok': False, 'code': 'device_unavailable',
+                                              'reason': 'connection failed', 'evidence': evidence}
+        with self.assertRaisesRegex(RuntimeError, 'Apple 设备服务'):
+            self.backend.devices()
+        evidence['worker_error_type'] = 'ConnectionFailedError'
+        with self.assertRaisesRegex(RuntimeError, 'device_unavailable: connection failed'):
+            self.backend.devices()
+        self.adapter.discover.return_value = {'ok': True, 'devices': []}
+        self.assertEqual(self.backend.devices(), [])
+
 
     def test_production_discovery_is_selectable_but_not_performance_ready(self):
         self.backend.execution = 'device_capture'

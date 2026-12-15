@@ -99,13 +99,17 @@ try {
         [IO.Directory]::Move($rollback, $runtime)
         Clear-UsbDirectory $staging
     }
+    Write-SetupStage 'check'
     if (-not (Test-UsbReady)) {
+        Write-SetupStage 'runtime'
         $uv = Resolve-DesktopUv $runtimeRoot
         Invoke-UsbCommand $uv @('--no-config', 'venv', '--relocatable', '--managed-python',
             '--python', 'cpython-3.12-windows-x86_64-none', $staging)
         $stagedPython = Join-Path $staging 'Scripts\python.exe'
+        Write-SetupStage 'components'
         Invoke-UsbCommand $uv @('--no-config', 'pip', 'sync', '--python', $stagedPython,
             '--default-index', 'https://pypi.org/simple', '--require-hashes', '--no-build', '--link-mode', 'copy', $lock)
+        Write-SetupStage 'validate'
         Invoke-UsbGate $stagedPython
         if ((Get-DesktopHash $lock) -cne $digest) { throw 'The iOS USB dependency lock changed during preparation.' }
 

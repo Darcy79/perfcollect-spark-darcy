@@ -1,7 +1,7 @@
 """Application composition root for installed platform adapters."""
 import os
 
-from perfcollect.adapters.workspace_platforms import WorkspacePlatform, PreparationCapabilities
+from perfcollect.adapters.workspace_platforms import WorkspacePlatform, PreparationCapabilities, device_selection_message
 from perfcollect.adapters.android.registration import (
     android_platform, legacy_chart_is_self_contained, restore_legacy_report_rows,
 )
@@ -105,28 +105,30 @@ def builtin_platforms(backends):
         return run_platform_capture(web, serial, harmony(), platform='harmonyos',
                                     policy=HARMONY_CAPTURE_POLICY)
 
+    harmony_prompt = '请在开发者选项中开启 USB 调试，连接电脑后在设备上点「允许」。'
+    ios_prompt = '请用 USB 连接并解锁 iPhone 或 iPad，按提示轻点「信任」。'
     return {
         'android': android_platform(backends),
         'harmonyos': WorkspacePlatform(
             label='HarmonyOS',
             capabilities=PreparationCapabilities(connection_modes=('usb', 'wifi', 'wifi_setup', 'wifi_endpoint'), target_modes=('application', 'process'), application_scope='installed',
                 application_scenes=(('com.tencent.wechat', '微信', 'platform_process', 'auto_game'),)),
-            connection_prompt='请连接HarmonyOS设备并允许HDC调试。',
+            connection_prompt=harmony_prompt,
             devices=lambda: harmony().devices(),
             prepare=prepare_harmony,
             reset=lambda: getattr(backends.harmony, 'reset', lambda: None)(),
             capture=capture_harmony,
-            discovery_message=lambda devices: '请选择HarmonyOS设备。' if devices else 'HDC未发现可用设备，请检查连接与调试授权。',
+            discovery_message=device_selection_message('HarmonyOS', harmony_prompt),
             wireless_preparing_message='正在验证无线调试连接…'),
         'ios': WorkspacePlatform(
             label='iOS',
             capabilities=PreparationCapabilities(connection_modes=('usb', 'wifi', 'wifi_setup'), target_modes=('application',)),
-            connection_prompt='请通过USB连接iPhone并信任电脑；采集依赖设备服务及开发者模式。',
+            connection_prompt=ios_prompt,
             devices=ios_devices,
             prepare=prepare_ios,
             reset=lambda: getattr(backends.ios, 'reset', lambda: None)(),
             capture=capture_ios,
-            discovery_message=lambda devices: '请选择iOS设备。' if devices else '未发现可用iPhone，请检查USB连接、信任状态与iOS工具链。',
-            wireless_error='请选择已配对的 iPhone 无线连接。'),
+            discovery_message=device_selection_message('iOS', ios_prompt),
+            wireless_error='请选择已配对的无线设备。'),
 
     }

@@ -1287,7 +1287,8 @@ const actionChecks = [];
 
   function element(tag = 'div') {
     return { tagName: tag.toUpperCase(), children: [], hidden: false, disabled: false,
-      attributes: {}, classList: { add() {}, toggle() {} },
+      attributes: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {} },
+      contains() { return false; }, replaceChildren(...children) { this.children = children; },
       appendChild(child) { this.children.push(child); },
       removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
       querySelector(query) { return query==='option[value="process"]' ? this.children.find(c=>c.value==='process')||null : null; },
@@ -1389,7 +1390,14 @@ const actionChecks = [];
     ['iPhone', '27.0', 'usb', false, 'USB'],
     ['iPhone', '27.0', 'wifi', false, 'USB'],
     ['iPhone', '28.0', 'usb', true, '尚未支持'],
-    ['iPad', '27.0', 'usb', true, '尚未支持'],
+    ['iPhone', '15.7', 'usb', false, 'USB'],
+    ['iPhone', '15.7', 'wifi', true, '不支持'],
+    ['iPad', '15.7', 'usb', false, 'USB'],
+    ['iPad', '15.7', 'wifi', true, '不支持'],
+    ['iPad', '16.7.1', 'usb', false, 'USB'],
+    ['iPad', '17.4', 'usb', false, 'USB'],
+    ['iPad', '27.0', 'usb', false, 'USB'],
+    ['iPad', '14.8', 'usb', true, '尚未支持'],
   ]) {
     const deviceDom = dom();
     deviceDom.getElementById('cp-device').value = 'A';
@@ -1398,6 +1406,13 @@ const actionChecks = [];
     eq([action.disabled, deviceDom.nodes['cp-guide'].textContent.includes(hint)].join(), [blocked, true].join(),
       model + ' ' + os_version + ' ' + mode + ' 采集入口与提示一致');
   }
+  const iosPlan = new Function(connectionCode.slice(connectionCode.indexOf('  function iosConnectionPlan('),
+    connectionCode.indexOf('  function renderConnectionChoices(')) + ';return iosConnectionPlan;')();
+  for (const [model, os_version, needsSetup] of [
+    ['iPhone', '15.7', true], ['iPhone', '16.3', true], ['iPhone', '17.3.1', true],
+    ['iPhone', '17.4', false], ['iPhone', '18.5', false], ['iPhone', '26.6.1', false],
+    ['iPhone', '27.0', true], ['iPad11,3', '15.7', true], ['iPad11,3', '26.1', true]
+  ]) eq(iosPlan({model, os_version}).prepareUsb, needsSetup, model + ' ' + os_version + ' 仅为需要准备的 USB 设备触发原生桥');
   let nodes = connection('usb','usb');
   eq(nodes['cp-usb'].disabled, false, 'USB可直接继续');
   eq(nodes['cp-wifi'].hidden, true, 'USB未选择无线时隐藏准备动作');
@@ -1475,6 +1490,170 @@ const actionChecks = [];
   eq(group([appleUsb,appleWifi]).length,1,'同一iPhone通过两种通道发现，只显示一部');
   eq(group([appleUsb,{...appleWifi,identity:'udid-B'}]).length,2,'两部同型号iPhone保持独立');
   eq(route(group([appleUsb,appleWifi]),'wifi'),appleWifi.serial,'iOS双通道契约按选择传递无线端点');
+
+  // 首次准备由桌面确认和工作台扫描共同决定。执行实际快照处理和安装分流，只替换原生与 HTTP 边界。
+  const bootPreparation = new Function('document','window','currentPlatform','fetch', `
+    var workspacePhase='prepare', setupBusy=false, setupError='', usbDeviceSetup=false;
+    function wzEl(id) { return document.getElementById(id); }
+    function syncSelects() {}
+    function refreshStatus() {}
+    function loadApps() {}
+    function canSelectTarget() { return false; }
+    ${source.slice(source.indexOf('  var prepareSnapshot ='),source.indexOf('  function sceneConfig('))}
+    ${source.slice(source.indexOf('  var preparationPrompt ='),source.indexOf('  var usbDeviceSetup ='))}
+    ${source.slice(source.indexOf('  function updatePreparation('),source.indexOf("  document.getElementById('cp-device').onchange"))}
+    return () => updatePreparation({phase:'prepare',workspace:true,platform:currentPlatform});
+  `);
+  actionChecks.push((async () => {
+    const settle = () => new Promise(resolve=>setTimeout(resolve,0));
+    function open(platform='android') {
+      const doc = Object.assign(dom(),{body:element(),querySelector:()=>element()});
+      const events = {}, installs = [], view = {
+        matchMedia:()=>({matches:true}),addEventListener:(name,fn)=>{events[name]=fn;}
+      };
+      let snapshot, reads=0;
+      const update = bootPreparation(doc,view,platform,async url=>{
+        if (url!=='/api/preparation') return {json:()=>({ok:true})};
+        if (!snapshot) throw new Error('扫描失败');
+        return {json:()=>snapshot};
+      });
+      const missing = platform==='ios'?'prepare_ios_usb':'prepare_' + platform;
+      return {installs,events,reads:()=>reads,
+        async ready(intent) {
+          view.pywebview = {api:{
+            take_initial_setup(){reads++;return intent;},
+            prepare_ios_usb(){installs.push('ios');return {ok:true};},
+            prepare_device_tool(os,local){installs.push(local?'local':os);return {ok:true};}
+          }};
+          await events.pywebviewready();
+          await settle();
+        },
+        scan(patch={}) {
+          snapshot = patch && {platform,available:true,preparation_action:missing,...patch};
+          update();
+          return settle();
+        },
+        switchPlatform() {
+          const select = doc.getElementById('cp-platform');
+          select.value = 'ios'; select.onchange();
+          return settle();
+        }
+      };
+    }
+    for (const platform of ['android','ios','harmonyos']) {
+      const page = open(platform);
+      await page.ready(platform);
+      await page.scan({discovery_pending:true});
+      eq(page.installs.length,0,platform+' 等待有效扫描结果');
+      await page.scan();
+      await page.events.pywebviewready();
+      await page.scan();
+      eq(page.reads(),1,platform+' 桌面确认只领取一次');
+      eq(page.installs.join(),platform,platform+' 确认先到只准备一次所选环境');
+    }
+    const late = open('ios');
+    await late.scan();
+    await late.ready('ios');
+    eq(late.installs.join(),'ios','扫描先到后收到确认，立即准备对应环境');
+    await late.scan();
+    eq(late.installs.length,1,'桌面确认迟到后重复扫描不重复准备');
+    const recovered = open('android');
+    await recovered.scan({preparation_action:''});
+    await recovered.scan();
+    await recovered.ready('android');
+    eq(recovered.installs.length,0,'第一次扫描有环境，后续缺少工具不能复用迟到的一键确认');
+    for (const [label,intent,first] of [
+      ['默认打开',''], ['确认与平台不符','ios'],
+      ['已有环境','android',p=>p.scan({preparation_action:''})],
+      ['其他平台的准备动作','android',p=>p.scan({preparation_action:'prepare_ios_usb'})],
+      ['扫描失败','android',p=>p.scan(null)],
+      ['切换平台','android',p=>p.switchPlatform()],
+      ['离开页面','android',p=>p.events.pagehide()]
+    ]) {
+      for (const lateBridge of [false,true]) {
+        const page = open();
+        if (!lateBridge) await page.ready(intent);
+        if (first) await first(page);
+        if (lateBridge) {
+          if (!first) await page.scan();
+          await page.ready(intent);
+        }
+        await page.scan();
+        eq(page.installs.length,0,label + (lateBridge?'（桌面确认晚到）':'') + ' 后不自动安装');
+      }
+    }
+  })());
+
+  // 运行准备页本身的帮助和进度轮询。手动推进时钟，控制原生请求返回次序。
+  actionChecks.push((async () => {
+    const page = dom(), el = id => page.getElementById('cp-' + id), timers = new Set();
+    const progressCode = source.slice(source.indexOf('  var setupLabels ='), source.indexOf('  async function prepareSelectedRuntime('));
+    let now = 0, reply;
+    const ui = new Function('document','window','performance','setInterval','clearInterval', `
+      var workspacePhase = 'prepare', currentPlatform, preparationDevices, preparationGroups = [];
+      var setupBusy = false, preparePending = false, connectionError = '';
+      function wzEl(id) { return document.getElementById(id); }
+      ${selectGroupCode}
+      ${selectDeviceCode}
+      ${progressCode}
+      return { start:withPreparationProgress, scan(platform, devices, error) {
+        currentPlatform = platform;
+        connectionHelpContext = {platform,normalDiscovery:!error};
+        preparationDevices = devices;
+        wzEl('cp-device').value = devices.find(d=>d.state==='device')?.serial || '';
+        wzEl('cp-message').textContent = connectionError = error;
+        updateConnectionHelp();
+      }};
+    `)(page, {addEventListener(){},matchMedia:()=>({matches:true})}, {now:()=>now},
+      fn=>{timers.add(fn);return fn;}, fn=>timers.delete(fn));
+    const help = (platform, devices, error='') => {
+      ui.scan(platform, devices, error);
+      return el('connection-help').hidden ? '' : el('help-title').textContent;
+    };
+    for (const [platform, hint] of [['android','授权'],['harmonyos','调试'],['ios','信任']]) {
+      eq(help(platform,[locked]).includes(hint),true,platform+' 未授权时显示对应帮助');
+      el('connection-help').open = true;
+      eq(help(platform,[locked,usb]),'',platform+' 已有可用设备时不被其他未授权设备干扰');
+      eq(el('connection-help').open,false,platform+' 授权成功后收起帮助');
+    }
+    const developerHelp = (model,os_version) => help('ios',[{...appleUsb,model,os_version}],'请开启开发者模式');
+    eq(developerHelp('iPad11,3','16.7').includes('开发者模式'),true,'iPadOS 16 明确要求开发者模式时提供步骤');
+    for (const model of ['iPhone','iPad11,3'])
+      eq(developerHelp(model,'15.7'),'',model+' 15.x 不引导开启不存在的开发者模式');
+    eq(help('android',[],'无法连接设备服务'),'','连接服务异常时不重复引导手机调试');
+    eq(help('android',[]).includes('USB'),true,'正常扫描无设备时提供 USB 调试步骤');
+    function begin(message) {
+      let finish;
+      const done = ui.start({preparation_progress:()=>reply},'android','tool',message,
+        ()=>new Promise(resolve=>{finish=resolve;}));
+      return () => {finish();return done;};
+    }
+    function poll(data) { now += 1000; reply = data; return timers.values().next().value(); }
+    const endFirst = begin('首次准备');
+    eq(el('connection-help').hidden,true,'准备环境时不同时展示设备调试步骤');
+    const download = {platform:'android',operation:'tool',stage:'download',received:524288,total:2097152};
+    await poll({...download,platform:'harmonyos'});
+    eq(el('message').textContent,'首次准备','相同工具任务的跨平台进度无效');
+    await poll(download);
+    eq([el('download-progress').hidden,el('download-meter').value,el('download-meter').max].join(),
+      'false,524288,2097152','下载条显示原生实际接收字节和总量');
+    eq(el('download-amount').textContent,'0.5 / 2.0 MB','下载量按 1024 进位显示');
+    await poll({...download,total:null});
+    eq(el('download-progress').hidden && !el('elapsed').hidden,true,'失去总量后收起下载条，保留耗时');
+    let deliver;
+    const oldPoll = poll(new Promise(resolve=>{deliver=resolve;}));
+    const endSecond = begin('再次准备');
+    deliver(download);
+    await oldPoll;
+    await endFirst();
+    eq(el('message').textContent,'再次准备','同平台同操作的旧进度不能覆盖新任务');
+    eq(timers.size,1,'旧任务结束不取消新任务轮询');
+    await poll({...download,received:0});
+    eq(!el('download-progress').hidden && el('download-meter').value===0,true,'新任务保留起始零字节');
+    await endSecond();
+    eq(timers.size===0 && el('download-progress').hidden && el('elapsed').hidden,true,'任务结束停止轮询并清理进度');
+  })());
+
   const candidateCode = source.slice(source.indexOf('  function loadCandidates('), source.indexOf('  function startCapture('));
   const asyncCandidates = new Function('document', `
     var candidateRequest = 0, candidatePending = false, workspacePhase = 'waiting', wzSel = null, wzData;

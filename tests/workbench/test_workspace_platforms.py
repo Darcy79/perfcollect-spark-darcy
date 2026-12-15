@@ -108,6 +108,35 @@ class WorkspacePlatformTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PreparationCapabilities(application_scenes=(('com.app', 'App', '', 'guessed'),))
 
+    def test_empty_device_guidance_only_asks_for_the_current_device_action(self):
+        prep = Preparation(Mock())
+        online = {'serial': 'ready', 'state': 'device'}
+        locked = {'serial': 'locked', 'state': 'unauthorized'}
+        for platform, registration in prep.platforms.items():
+            with self.subTest(platform=platform):
+                self.assertEqual(registration.discovery_message([]), registration.connection_prompt)
+                self.assertEqual(registration.discovery_message([locked]), registration.connection_prompt)
+                self.assertEqual(registration.discovery_message([locked, online]), registration.discovery_message([online]))
+                self.assertNotEqual(registration.discovery_message([online]), registration.connection_prompt)
+        for platform in ('android', 'harmonyos'):
+            prompt = prep.platforms[platform].connection_prompt
+            self.assertIn('USB 调试', prompt)
+            self.assertIn('允许', prompt)
+        ios = prep.platforms['ios']
+        for word in ('iPhone', 'iPad', '解锁', '信任'):
+            self.assertIn(word, ios.connection_prompt)
+        self.assertNotIn('开发者模式', ios.connection_prompt)
+        self.assertNotIn('信任', ios.discovery_message([online]))
+        self.assertTrue(prep.set_platform('ios')[0])
+        self.assertTrue(prep.set_platform('android')[0])
+        prep.backends.android_instance = Mock()
+        prep.backends.android_instance.devices.side_effect = [[], [locked], [locked, online], []]
+        for expected in (False, False, True, False):
+            prep.refresh()
+            snapshot = prep.snapshot()
+            self.assertFalse(snapshot['discovery_pending'])
+            self.assertEqual(snapshot['message'], '请选择Android设备。' if expected else snapshot['connection_prompt'])
+
     def test_ios_registration_uses_own_backend_and_common_capture(self):
         backend = Mock()
         backend.devices.return_value = [{'serial': 'IOS-FIXTURE', 'state': 'device'}]

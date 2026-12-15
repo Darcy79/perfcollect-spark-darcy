@@ -1,7 +1,7 @@
 """Android registration and compatibility for archived frame data."""
 from pathlib import Path
 
-from perfcollect.adapters.workspace_platforms import WorkspacePlatform
+from perfcollect.adapters.workspace_platforms import WorkspacePlatform, device_selection_message
 
 
 def legacy_chart_is_self_contained(header):
@@ -26,10 +26,12 @@ def restore_legacy_report_rows(path, rows):
 def android_platform(backends):
     from android_workspace import ANDROID_CAPABILITIES
 
+    prompt = '请在开发者选项中开启 USB 调试，连接电脑后在手机上点「允许」。'
     return WorkspacePlatform(
         label='Android',
         capabilities=ANDROID_CAPABILITIES,
-        connection_prompt='请用USB连接手机，并在手机上允许USB调试。',
+        connection_prompt=prompt,
+        discovery_message=device_selection_message('Android', prompt),
         wireless_preparing_message='正在准备并验证无线连接，请保留USB线…',
         wireless_ready_message='无线已连接，可以拔掉USB线。请选择采集目标。',
         devices=lambda: backends.android.devices(),

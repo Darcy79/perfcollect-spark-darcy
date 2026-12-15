@@ -4,9 +4,11 @@ from contextlib import contextmanager, nullcontext
 import io
 import json
 import os
+from pathlib import Path
 import secrets
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -46,6 +48,95 @@ class SignalFixture:
 
 
 class PreparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_classic_download_uses_exact_sdk_version_and_requires_both_files(self):
+        from developer_disk_image.repo import DeveloperDiskImageRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            repo = Mock()
+            with patch.object(DeveloperDiskImageRepository, "create", return_value=repo):
+                repo.get_developer_disk_image.return_value = SimpleNamespace(image=b"test image", signature=None)
+                with self.assertRaises(ValueError):
+                    prep._download_legacy_ddi("15.7", folder)
+                self.assertEqual(list(folder.iterdir()), [])
+                repo.get_developer_disk_image.assert_called_once_with("15.7")
+                repo.get_developer_disk_image.return_value.signature = b"test signature"
+                prep._download_legacy_ddi("15.7", folder)
+                self.assertEqual([path.name for path in sorted(folder.iterdir())], list(prep.LEGACY_IMAGE_FILES))
+
+    async def test_classic_download_timeout_kills_only_its_child(self):
+        async def wait():
+            if child.returncode is None:
+                await asyncio.Event().wait()
+            return child.returncode
+        child = SimpleNamespace(returncode=None, wait=AsyncMock(side_effect=wait))
+        child.kill = Mock(side_effect=lambda: setattr(child, "returncode", -1))
+        with (patch.object(prep.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=child)),
+              patch.object(prep, "LEGACY_DOWNLOAD_S", .01), tempfile.TemporaryDirectory() as directory):
+            with self.assertRaises(TransportError) as error:
+                await prep._fetch_legacy_ddi("15.7", Path(directory))
+            self.assertEqual(error.exception.code, "timeout")
+            child.kill.assert_called_once()
+            self.assertEqual(child.wait.await_count, 2)
+
+    async def test_ipad_coredevice_prepares_by_direct_probe_only(self):
+        sdk = Mock()
+        client = SimpleNamespace(all_values={"DeviceClass": "iPad", "ProductType": "iPad11,3",
+                                             "ProductVersion": "26.0", "BuildVersion": "fixture-build"})
+        with (patch.object(prep, "PmdDvtSDK", return_value=sdk),
+              patch.object(prep, "_selected_usb", new=AsyncMock(return_value=client)),
+              patch.object(prep, "_probe", new=AsyncMock()) as probe,
+              patch.object(prep, "_fetch_legacy_ddi", new=AsyncMock()) as download):
+            receipt = await prep.prepare(SERIAL, 1, 1.0, None)
+            self.assertEqual(receipt["preparation"], "existing_dvt")
+            self.assertEqual(receipt["support_status"], "experimental_device_unverified")
+            probe.assert_awaited_once_with(sdk, SERIAL, ("iPad11,3", "26.0", "fixture-build"))
+            download.assert_not_awaited()
+
+    async def test_legacy_prepares_only_missing_dvt_and_rechecks_usb_after_fetch(self):
+        from pymobiledevice3.services import mobile_image_mounter
+
+        identity = ("iPad11,3", "15.7.1", "fixture-build")
+        for outcome in ("ready", "unrelated_error", "already_mounted", "download_failed", "swapped", "mount_failed", "mounted"):
+            with self.subTest(outcome=outcome):
+                values = dict(zip(("ProductType", "ProductVersion", "BuildVersion"), identity), DeviceClass="iPad")
+                client = SimpleNamespace(udid=SERIAL, paired=True, all_values=values,
+                    service=SimpleNamespace(mux_device=SimpleNamespace(serial=SERIAL, connection_type="USB")),
+                    close=AsyncMock(), get_developer_mode_status=AsyncMock())
+                sdk = SimpleNamespace(connect=AsyncMock(return_value=client))
+                mounter = SimpleNamespace(is_image_mounted=AsyncMock(return_value=outcome == "already_mounted"),
+                                           mount=AsyncMock(), close=AsyncMock())
+                if outcome == "mount_failed":
+                    mounter.mount.side_effect = ValueError("bad signature")
+                missing = TransportError("service_unavailable", "fixture", evidence={"legacy_service_missing": True})
+                errors = {"ready": None, "unrelated_error": absent_dvt()}
+                async def fetch(version, folder):
+                    self.assertEqual(version, "15.7")
+                    self.assertTrue(folder.is_dir())
+                    if outcome == "download_failed":
+                        raise prep._error("fixture download failed")
+                    if outcome == "swapped":
+                        client.all_values["BuildVersion"] = "changed"
+                    return folder / "image", folder / "signature"
+                probe = AsyncMock(side_effect=[errors.get(outcome, missing), None])
+                with (patch.object(prep, "_probe", probe), patch.object(prep, "_verify_sdk"),
+                      patch.object(prep, "_fetch_legacy_ddi", new=AsyncMock(side_effect=fetch)) as download,
+                      patch.object(mobile_image_mounter, "DeveloperDiskImageMounter", return_value=mounter)):
+                    if outcome in ("ready", "mounted"):
+                        self.assertEqual(await prep._prepare_legacy(sdk, SERIAL, identity),
+                                         "existing_dvt" if outcome == "ready" else "prepared_ddi")
+                    else:
+                        with self.assertRaises(TransportError) as error:
+                            await prep._prepare_legacy(sdk, SERIAL, identity)
+                        if outcome == "swapped":
+                            self.assertEqual(error.exception.code, "device_unavailable")
+                    self.assertEqual(probe.await_count, 2 if outcome == "mounted" else 1)
+                    self.assertEqual(download.await_count, int(outcome not in ("ready", "unrelated_error", "already_mounted")))
+                    self.assertEqual(mounter.mount.await_count, int(outcome in ("mounted", "mount_failed")))
+                    if download.await_count:
+                        self.assertFalse(download.await_args.args[1].exists())
+                    client.get_developer_mode_status.assert_not_awaited()
+
     async def test_external_verified_usb_reused_and_occupied_port_never_elevates(self):
         with (patch.object(prep, "_probe", new=AsyncMock()) as probe,
               patch.object(prep.win, "exclusive_listener", side_effect=OSError("busy")) as bind,

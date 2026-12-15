@@ -44,6 +44,7 @@ INCLUDE_FILES = [
     "PerfCollect.exe",
     "tools/start_desktop.ps1",
     "tools/desktop_runtime.ps1",
+    "tools/desktop_progress.ps1",
     "tools/desktop-requirements.lock",
     "tools/desktop_launcher/perfcollect.ico",
     "tools/start_ios_workspace.ps1",
@@ -218,18 +219,18 @@ def version_txt(version, n_files):
         "怎么跑起来（3 步）\n"
         "------------------\n"
         "1) 解压到任意路径（建议英文路径，如 D:\\perfcollect）\n"
-        "2) 双击 PerfCollect.exe —— 独立采集窗口（首次准备环境需要联网）\n"
+        "2) 双击 PerfCollect.exe，首次选择被测系统或“仅工作台”，点击“一键准备环境”\n"
         "   无线采集：同一实时看板插线识别后点“一键转无线”，验证成功再拔线\n"
         "   只想看历史报告：在准备页点“查看历史报告”，不需要连手机\n"
         "3) 在窗口内选择设备和应用；历史报告单独在浏览器打开\n"
         "\n"
         "环境要求\n"
         "--------\n"
-        "- 首次运行 PerfCollect.exe 需要联网，启动器自动准备桌面运行环境。\n"
+        "- 确认后才联网准备工作台和所选系统缺少的组件。\n"
         "- iOS：选择 iOS 后按提示准备 USB 环境；电脑需能通过 Apple 设备服务识别手机。\n"
-        "- HarmonyOS：开启设备调试；未安装 HDC 时，在桌面准备页点击准备鸿蒙环境。\n"
+        "- HarmonyOS：开启设备调试；未安装 HDC 时，在桌面准备页点击“一键准备环境”。\n"
         "- 仅「导出 XLSX」需要 openpyxl（桌面环境按锁定依赖准备）\n"
-        "- Android：开启 USB 调试；未安装 ADB 时，在桌面准备页点击准备 Android 环境。\n"
+        "- Android：开启 USB 调试；未安装 ADB 时，在桌面准备页点击“一键准备环境”。\n"
         "\n"
         "数据位置\n"
         "--------\n"

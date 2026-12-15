@@ -88,7 +88,8 @@ def start_workspace_server(preferred, explicit, output_dir, server_factory=None)
 
 
 class Preparation:
-    def __init__(self, web, manager_factory=None, harmony_factory=None, platforms=None, ios_factory=None):
+    def __init__(self, web, manager_factory=None, harmony_factory=None, platforms=None, ios_factory=None,
+                 *, initial_platform=None):
         self.web = web
         self.backends = None
         if platforms is None:
@@ -98,7 +99,7 @@ class Preparation:
         self.platforms = dict(platforms)
         if not self.platforms:
             raise ValueError("至少需要注册一个采集平台")
-        self.platform = next(iter(self.platforms))
+        self.platform = initial_platform if initial_platform in self.platforms else next(iter(self.platforms))
         self.generation = 0
         self.lock = threading.Lock()
         self.closed = threading.Event()
@@ -108,6 +109,7 @@ class Preparation:
         self.busy = False
         self._probes = set()
         self._scanned_generation = None
+        self._failed_serial = None
         self.accepting = True
         self.state = {"devices": [], "message": self.platforms[self.platform].connection_prompt, "busy": False}
 
@@ -129,6 +131,7 @@ class Preparation:
                 return False, "请先停止并返回连接准备页"
             self.platform = platform
             self.generation += 1
+            self._failed_serial = None
             self.state.pop('preparation_action', None)
             self.state.pop('tool_offer', None)
             self.state.update(devices=[], message="正在检测所选系统的设备…")
@@ -155,13 +158,20 @@ class Preparation:
                     self.state["devices"] = devices
                     self.state.pop('preparation_action', None)
                     self.state.pop('tool_offer', None)
-                    if message is not None:
+                    # A background scan must not hide a failed connection while
+                    # the user is still looking at the same available device.
+                    if self._failed_serial and not any(
+                            d.get('serial') == self._failed_serial and d.get('state') == 'device'
+                            for d in devices):
+                        self._failed_serial = None
+                    if message is not None and not self._failed_serial:
                         self.state["message"] = message
         except Exception as exc:
             with self.lock:
                 if generation == self.generation and self.accepting and not self.busy:
                     self._scanned_generation = generation
                     self.state["devices"] = []
+                    self._failed_serial = None
                     self.state["preparation_action"] = getattr(exc, 'preparation_action', None)
                     self.state.pop('tool_offer', None)
                     if self.state['preparation_action'] == 'prepare_' + platform:
@@ -188,6 +198,7 @@ class Preparation:
             if error:
                 return False, error
             self.busy = True
+            self._failed_serial = None
             self.state["message"] = registration.wireless_preparing_message if wireless else registration.preparing_message
         def work():
             try:
@@ -202,6 +213,7 @@ class Preparation:
                     self.ready.set()
             except Exception as exc:
                 with self.lock:
+                    self._failed_serial = serial
                     self.state["message"] = str(exc)
             finally:
                 with self.lock:
@@ -215,6 +227,7 @@ class Preparation:
         self.web.set_stop_callback(None)
         self.web.take_start_request()
         with self.lock:
+            self._failed_serial = self.serial if message else None
             self.serial = None
             self.state.pop("prepared_connection", None)
             self.ready.clear()
@@ -237,7 +250,7 @@ def run_workspace(args, capture):
     except (OSError, WorkspacePortError) as exc:
         print(f"[ERROR] 工作台启动失败：{exc}。请关闭已运行的窗口或使用其他--port。", flush=True)
         return 2
-    prep = Preparation(web)
+    prep = Preparation(web, initial_platform=getattr(args, 'desktop_platform', None))
     web.preparation = prep
     prep.reset("连接手机后，选择本次采集方式。")
     web.set_shutdown_callback(prep.closed.set)
