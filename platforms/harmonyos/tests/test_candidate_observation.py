@@ -106,14 +106,32 @@ class CandidateObservationTests(unittest.TestCase):
         self.assertEqual(1,len(self.calls))
 
     def test_cancel_propagates_to_real_local_transport_without_hdc(self):
-        stop=threading.Event()
-        def local(argv,timeout,budget,**kwargs):
-            self.assertIs(stop,kwargs['stop_event']);self.assertEqual(0.5,timeout)
-            return bounded_runner((sys.executable,'-c',"import os,time;os.write(1,b'local test only\\n');time.sleep(10)"),
-                timeout,budget,on_chunk=lambda *_:stop.set(),**kwargs)
-        with patch('perfcollectharmony.hdc.bounded_runner',side_effect=local):
-            result=HdcClient('never-run-hdc',output_budget_bytes=262144).probe_pid('PHONE',123,timeout_s=0.5,stop_event=stop)
-        self.assertTrue(stop.is_set());self.assertTrue(result.local_process_reaped)
+        stop = threading.Event()
+        prefix = b'local test only'
+        seen = bytearray()
+
+        def on_chunk(stream, data, _stamp):
+            if stream == 'stdout':
+                seen.extend(data)
+                if seen == prefix:
+                    stop.set()
+
+        def local(argv, timeout, budget, **kwargs):
+            self.assertIs(stop, kwargs['stop_event'])
+            self.assertEqual(0.5, timeout)
+            return bounded_runner((sys.executable, '-c',
+                "import os,time; os.write(1,b'local test only'); time.sleep(10)"),
+                5, budget, on_chunk=on_chunk, **kwargs)
+
+        with patch('perfcollectharmony.hdc.bounded_runner', side_effect=local):
+            result = HdcClient('never-run-hdc', output_budget_bytes=262144).probe_pid(
+                'PHONE', 123, timeout_s=0.5, stop_event=stop)
+        self.assertEqual(prefix, bytes(seen), result)
+        self.assertEqual(prefix.decode(), result.stdout)
+        self.assertTrue(stop.is_set())
+        self.assertEqual('stop_requested', result.output_omission_reason)
+        self.assertFalse(result.timed_out)
+        self.assertTrue(result.local_process_reaped)
         self.assertFalse(result.output_complete)
 
     def test_later_transport_exception_retains_prior_observation_and_records_failure(self):

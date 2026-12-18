@@ -180,6 +180,59 @@ class AndroidGpuTests(unittest.TestCase):
         first.close.assert_called_once()
         recovered.close.assert_called_once()
 
+    def test_stop_same_tick_rejects_inflight_gpu_cancellation_and_keeps_real_samples(self):
+        session = AndroidCaptureSession()
+        channel = Mock()
+        adb = Mock()
+        adb.shell.side_effect = [
+            "wlan0: 1024 0 0 0 0 0 0 0 0\n",
+            "wlan0: 2048 0 0 0 0 0 0 0 0\n",
+        ]
+        gpu = GpuCollector(adb, transport_factory=Mock(return_value=channel))
+        gpu.set_stop_check(lambda: session.is_stopping)
+        context = context_for(prepare(adb, gpu), session)
+        mailbox = MetricMailbox()
+        tick = 100_000_000
+
+        def cancel_inflight(key, *, is_stopping):
+            self.assertFalse(is_stopping())
+            session.request_stop()
+            self.assertTrue(is_stopping())
+            raise InterruptedError("GPU capture stopped")
+
+        channel.query.return_value = {"kgsl_pct": "0 %"}
+        with tempfile.TemporaryDirectory() as temp:
+            details = Path(temp) / "details.jsonl"
+            recording = SampleRecording(details).start()
+            context.set_record_sink(android_record_sink(recording.record))
+            try:
+                with patch("time.monotonic_ns", return_value=tick):
+                    initial_net = sample_android_metric_once(context, mailbox, "net", lambda: 0)
+                    zero = sample_android_metric_once(context, mailbox, "gpu", lambda: 0)
+                    channel.query.side_effect = cancel_inflight
+                    cancelled = sample_android_metric_once(context, mailbox, "gpu", lambda: 1)
+                    at_cutoff = sample_android_metric_once(context, mailbox, "net", lambda: 1)
+            finally:
+                finish_sample_recording(session, context, recording)
+                gpu.close()
+            evidence = [json.loads(line) for line in details.read_text(encoding="utf8").splitlines()]
+
+        self.assertEqual(session.stop_ns, tick)
+        self.assertTrue(initial_net["published"])
+        self.assertTrue(zero["published"])
+        self.assertEqual(cancelled["value"]["error"], "gpu_stopped")
+        self.assertFalse(cancelled["published"])
+        self.assertTrue(at_cutoff["published"])
+        self.assertGreater(at_cutoff["value"]["rx_kbps"], 0)
+        latest, _, _, _ = context.snapshot_mailbox(mailbox, ("gpu", "net"))
+        self.assertEqual(latest["gpu"]["value"]["load_pct"], 0)
+        self.assertEqual(latest["net"]["value"], at_cutoff["value"])
+        samples = [row for row in evidence if "metric" in row]
+        self.assertEqual([row["metric"] for row in samples], ["net", "gpu", "net"])
+        self.assertEqual(samples[1]["data"], zero["value"])
+        self.assertEqual(samples[2]["data"], at_cutoff["value"])
+        self.assertEqual((evidence[-1]["event"], evidence[-1]["samples"]), ("capture_end", 3))
+
     def test_shell_accepts_late_terminal_for_same_request_and_reuses_connection(self):
         process = ShellProcess()
         with patch("platforms.android.android_gpu.subprocess.Popen", return_value=process) as spawn:

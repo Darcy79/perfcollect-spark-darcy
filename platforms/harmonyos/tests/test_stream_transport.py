@@ -1,4 +1,5 @@
 from private_recordings import local_recording, fixture_pid
+from runner_clock import RunnerClock
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
+from perfcollectharmony import hdc
 from perfcollectharmony.hdc import bounded_runner
 from perfcollectharmony.testing_stream import TestingPreviewSession
 from perfcollectharmony.incremental import IncrementalRounds
@@ -51,12 +53,26 @@ class StreamTransportTests(unittest.TestCase):
         self.assertEqual(result.stdout.encode(), b''.join(raw))
 
     def test_idle_timeout_retains_received_bytes_and_reaps_local_child(self):
-        seen = []
-        result = bounded_runner((sys.executable, '-c', "import os,time; os.write(1,b'prefix'); time.sleep(30)"),
-            3, on_chunk=lambda stream, data, stamp: seen.append(data), idle_timeout_s=0.2)
-        self.assertEqual(b'prefix', b''.join(seen)); self.assertTrue(result.timed_out)
+        clock = RunnerClock()
+        idle_timeout_s = 5
+        seen = bytearray()
+
+        def on_chunk(stream, data, _stamp):
+            if stream == 'stdout':
+                seen.extend(data)
+                if seen == b'prefix':
+                    clock.advance(idle_timeout_s + 0.1)
+
+        with patch.object(hdc, 'time', clock):
+            result = bounded_runner((sys.executable, '-c',
+                "import os,time; os.write(1,b'prefix'); time.sleep(30)"),
+                15, on_chunk=on_chunk, idle_timeout_s=idle_timeout_s)
+        self.assertEqual(b'prefix', bytes(seen), result)
+        self.assertEqual('prefix', result.stdout)
+        self.assertTrue(result.timed_out)
         self.assertEqual('idle_timeout', result.output_omission_reason)
-        self.assertTrue(result.local_process_reaped); self.assertFalse(result.output_complete)
+        self.assertTrue(result.local_process_reaped)
+        self.assertFalse(result.output_complete)
 
     def test_observer_failure_reaps_and_closes_both_pipes(self):
         processes = []; original = subprocess.Popen

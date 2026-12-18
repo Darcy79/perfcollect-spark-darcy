@@ -49,32 +49,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not $sources) { throw 'Cannot list Python sources' }
           $sources | python -c "import py_compile, sys; [py_compile.compile(p.rstrip(), doraise=True) for p in sys.stdin]"
 
-      - name: Python unit tests
-        shell: pwsh
-        run: python -m unittest discover -s tests -p "test_*.py"
-
-      - name: Android adapter and recovery tests
-        shell: pwsh
-        env:
-          PYTHONPATH: collector
-        run: python -B -m unittest discover -s platforms/android/tests -p "test_*.py"
-
-      - name: Project metadata consistency
-        shell: pwsh
-        run: python tools/check_consistency.py
+      - name: Public Python, Android adapter and recovery, project metadata
+        run: python tools/checks/run_regression.py core
 
       - uses: oven-sh/setup-bun@v2
 
-      - name: JS assertions (web/assets/app.js pure functions)
-        shell: pwsh
-        run: bun run tests/frontend/test_nearest_cat.js
-
-      - name: Frame-time viewport (bundled ECharts)
-        shell: pwsh
-        run: bun run tests/frontend/test_frame_time_viewport.js
-
-      - name: Network indicator state
-        run: bun run tests/frontend/test_network_status.js
+      - name: Dashboard, frame-time viewport and network assertions
+        run: python tools/checks/run_regression.py web
 
   harmony:
     runs-on: windows-latest
@@ -95,8 +76,7 @@ jobs:
         with:
           node-version: "22"
       - name: Verify HarmonyOS in its own project directory
-        working-directory: platforms/harmonyos
-        run: python tools/verify.py --require-js
+        run: python tools/checks/run_regression.py harmony
 
   ios:
     runs-on: windows-latest
@@ -116,10 +96,7 @@ jobs:
           # Source pins must not depend on the runner's core.autocrlf default.
           git -c core.autocrlf=false checkout-index --force --all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:PYTHONPATH = @("collector","platforms/ios/src","platforms/ios/tests") | ForEach-Object {(Resolve-Path $_).Path} | Join-String -Separator ';'
-          python -B -c "from platform_paths import platform_root; from perfcollect.adapters.ios.ios_continuous_backend import verify_sources; verify_sources(platform_root('ios'))"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B -m unittest test_core test_workspace_apps test_network_source test_graphics_gpu test_continuous_sysmon_budget.HeaderTests test_sysmon_compact test_temperature_sidecar.TemperatureSidecarTests.test_two_second_committed_points_replay_and_seal_past_native_file_limit test_temperature_sidecar.TemperatureSidecarTests.test_reference_rejects_records_crossing_their_file_budget test_coreprofile_graphics.NativeRecordFilterTests test_coreprofile_graphics.OwnedCaptureTests.test_manual_entry_calls_native_batch_and_preserves_logical_record_positions
+          python tools/checks/run_regression.py ios
 
   publish-internal:
     if: github.event_name == 'workflow_dispatch' && vars.PERFCOLLECT_UPDATE_SHARE != ''

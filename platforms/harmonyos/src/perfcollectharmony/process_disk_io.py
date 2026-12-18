@@ -33,6 +33,8 @@ _WINDOW_END = re.compile(rb'\n__pc_window__\r?\n')
 _SEGMENT_END = b'__pc_segment_end__'
 _MIN_RETRY_S = 2
 _MAX_RETRY_S = 16
+_SEGMENT_TAIL_TIMEOUT = 'process_disk_segment_tail_timeout'
+_USABLE_WINDOW_REASONS = {None, 'process_disk_first_window', 'process_cpu_capacity_first_window'}
 
 
 def disk_metric(field, *, value=None, reason='process_disk_not_observed', elapsed_ns=None, raw=None,
@@ -194,6 +196,7 @@ class ProcessDiskIo:
         self.produced = self.delivered = self.overwritten = self.expired = 0
         self.invalidated = self.cancelled_after_stop = 0
         self.sessions = self.completed_sessions = self.failed_sessions = self.cancelled_sessions = 0
+        self.segment_tail_timeouts = 0
         self.windows = self.output_bytes = self.peak_chunk_bytes = self.peak_window_bytes = 0
         self.partial_windows_discarded = 0
         self.wall_rejections = deque(maxlen=_WALL_REJECTION_CAPACITY)
@@ -303,9 +306,11 @@ class ProcessDiskIo:
         frames = received = 0
         frame_started_ns = None
         abort = None
+        usable_segment = True
+        measured_progress = False
 
         def on_chunk(stream, data, stamp):
-            nonlocal frames, received, abort, frame_started_ns
+            nonlocal frames, received, abort, frame_started_ns, usable_segment, measured_progress
             received += len(data)
             with self.lock:
                 self.output_bytes += len(data)
@@ -343,6 +348,9 @@ class ProcessDiskIo:
                     snapshot = (None, {}, None, 'process_disk_invalid_snapshot', None)
                 metrics, clock, reason = self._observation(
                     *snapshot, host_arrival_ns=host_arrival_ns, chunk_arrival_ns=stamp)
+                usable_segment = usable_segment and all(
+                    metric['reason_code'] in _USABLE_WINDOW_REASONS for metric in metrics.values())
+                measured_progress = measured_progress or any(metric['value'] is not None for metric in metrics.values())
                 self._publish(metrics, clock, reason)
                 if reason == 'target_instance_changed':
                     abort = reason
@@ -365,6 +373,15 @@ class ProcessDiskIo:
         if result is not None:
             if not result.ok:
                 failure = classify_failure(result=result)['code']
+                # A clean tail timeout still failed to acknowledge completion.
+                # Keep the fast retry for segments with complete, usable measurements.
+                if (abort is None and result.timed_out and not result.output_limited
+                        and result.output_omission_reason in ('timeout', 'idle_timeout')
+                        and result.local_process_reaped is True and not result.stderr.strip()
+                        and not result.text_failure
+                        and frames == PROCESS_DISK_SEGMENT_WINDOWS and tail in (b'', _SEGMENT_END)
+                        and usable_segment and measured_progress):
+                    failure = _SEGMENT_TAIL_TIMEOUT
             else:
                 complete = frames == PROCESS_DISK_SEGMENT_WINDOWS and tail == _SEGMENT_END
                 failure = None if complete else 'incomplete_transport'
@@ -378,6 +395,8 @@ class ProcessDiskIo:
                 self.cancelled_sessions += 1
             elif abort or failure:
                 self.failed_sessions += 1
+                if failure == _SEGMENT_TAIL_TIMEOUT:
+                    self.segment_tail_timeouts += 1
             else:
                 self.completed_sessions += 1
         return abort or failure
@@ -402,9 +421,12 @@ class ProcessDiskIo:
                 retry = _MIN_RETRY_S
                 continue
             self._publish(*self._observation(None, {}, None, reason))
+            if reason == _SEGMENT_TAIL_TIMEOUT:
+                retry = _MIN_RETRY_S
             if self.closed.wait(retry):
                 return
-            retry = min(retry * 2, _MAX_RETRY_S)
+            if reason != _SEGMENT_TAIL_TIMEOUT:
+                retry = min(retry * 2, _MAX_RETRY_S)
 
     def next_observation(self):
         if self.thread is None and not self.is_set():
@@ -438,6 +460,7 @@ class ProcessDiskIo:
                     'invalidated': self.invalidated, 'cancelled_after_stop': self.cancelled_after_stop,
                     'transport_sessions': self.sessions, 'completed_sessions': self.completed_sessions,
                     'failed_sessions': self.failed_sessions, 'cancelled_sessions': self.cancelled_sessions,
+                    'segment_tail_timeouts': self.segment_tail_timeouts,
                     'inflight_at_terminal': self.sessions - self.completed_sessions - self.failed_sessions - self.cancelled_sessions,
                     'observed_windows': self.windows, 'observed_output_bytes': self.output_bytes,
                     'peak_chunk_bytes': self.peak_chunk_bytes, 'peak_window_bytes': self.peak_window_bytes,

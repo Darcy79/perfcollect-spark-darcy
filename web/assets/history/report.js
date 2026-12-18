@@ -255,6 +255,7 @@
 
   function clearDisplayedReport(showHint) {
     if (unlock) unlock();
+    finishHistoryOverview();
     if (deferredPlots) deferredPlots.disconnect();
     closeAndroidHistory();
     selected = null;
@@ -705,6 +706,7 @@
 
   function selectRun(name, filterMatches, animateFilter) {
     if (unlock) unlock();
+    finishHistoryOverview();
     if (deferredPlots) deferredPlots.disconnect();
     closeAndroidHistory();
     selected = name;
@@ -789,7 +791,7 @@
           meta:rows[0], target:tdesc, duration:stats.durS, count:stats.count, device:device, cores:cores
         });
         window.PerfCharts.updateStats(charts, dataRows, {history: true, networkTotals:rows[0].android_network_totals});
-        window.PerfCharts.renderSummary('report-summary', stats);   // v49：复用上面算好的 stats
+        window.PerfCharts.renderSummary('report-summary', stats, window.PerfReportModel.androidFpsCv(prepared));
         // v61（2026-09-11 事故复盘）：数据完整度——本次缺了多少点、为什么缺、缺在哪一段；
         // 并在 FPS 图上用灰带标出缺数区间（空档位置的直观提示）
         androidHistory = window.PerfCharts.mountHistoryCharts(charts, dataRows, reportMain);
@@ -994,7 +996,7 @@
     }
     var descriptors=model.descriptors,changed=model.changed,cardPoints=model.points;
     var cards=document.createElement('div');cards.className='platform-metric-grid';box.appendChild(cards);
-    if(samples.length)window.PerfPlatformCards.render(cards,descriptors,cardPoints,model.origin,model.unit,changed,true,name,rows[0].platform,true,model.networkObservations,model.aggregates);
+    if(samples.length)window.PerfPlatformCards.render(cards,descriptors,cardPoints,model.origin,model.unit,changed,true,name,rows[0].platform,true,model.networkObservations,model.aggregates,{historyOverview:true});
 
 
   }
@@ -1008,14 +1010,13 @@
     if (rows[0].format !== 'perfcollect-platform-v1') {
       const data = window.PerfCharts.prepareRows(rows);
       const stats = window.PerfCharts.computeStats(data.rows, data.targetSwitched);
-      return {platform, stats, tails:stats.frame_tails, seconds:stats.durS, points:stats.count};
+      const items = window.PerfCharts.androidReportItems(stats, window.PerfReportModel.androidFpsCv(data));
+      return {platform, androidSamples:true, items, seconds:stats.durS, points:stats.count};
     }
     const model = window.PerfReportModel.fromRows(rows);
     const points = model.points, scale = {ns:1e-9, us:1e-6, ms:.001, s:1}[model.unit];
-    const items = window.PerfPlatformCards.reportSummaryItems(
-      model.descriptors, points, model.changed, model.aggregates);
     return {
-      platform, items:window.PerfCharts.orderedReportItems(items), tails:window.PerfCharts.frameTails(points),
+      platform, items:window.PerfPlatformCards.historyItems(platform, model),
       seconds:points.length && scale ? (points[points.length - 1].time - points[0].time) * scale : null,
       points:model.sampleCount
     };
@@ -1027,41 +1028,54 @@
     function add(group, key, label, unit, digits, better, read) {
       // 以两列可见的精度做减法，保证差值与“只看变化”使用同一标准。
       const values = [a, b].map(read).map(value => Number.isFinite(value) ? Number(value.toFixed(digits)) : null);
-      group.push({key, label, unit, digits, better, values});
+      const row = {key, label, unit, digits, better, values};
+      group.push(row);
+      return row;
     }
-    if (a.stats && b.stats) {
-      add(frames, 'fps', '平均帧率', 'FPS', 1, 1, s => s.stats.fps_avg);
-      add(frames, 'fps_min', '最低帧率(除静止)', 'FPS', 1, 1, s => s.stats.fps_min_active ?? s.stats.fps_min);
-      if ([a,b].every(s => Number.isFinite(s.stats.big_jank_count))) {
-        if ([a,b].every(s => Number.isFinite(s.stats.jank_count))) {
-          add(frames, 'jank', 'Jank', '次', 0, -1, s => s.stats.jank_count);
-        }
-        add(frames, 'big_jank', 'BigJank', '次', 0, -1, s => s.stats.big_jank_count);
+    // 总览是指标清单的唯一来源。跨系统只允许下列统一统计，原生指标还需核对来源。
+    const shared = new Set(['fps_cv','frame_p95_ms','low1','low5']);
+    const androidPair = a.androidSamples && b.androidSamples;
+    const samePlatform = androidPair || (a.platform && a.platform === b.platform);
+    const id = item => item.key + ':' + item.field;
+    const byId = s => new Map(s.items.map(item => [id(item),item]));
+    const left = byId(a), right = byId(b);
+    const cards = window.PerfCharts.orderedReportItems([...a.items, ...b.items.filter(item => !left.has(id(item)))]);
+    const primary = cards.find(item => item.key === 'fps_cv')?.sourceKey;
+    let cvIndex = 0;
+    for (const item of cards) {
+      const {key, field, label, unit} = item;
+      if (!samePlatform && !shared.has(key)) continue;
+      const x = left.get(id(item)), y = right.get(id(item));
+      if (x && y && samePlatform &&
+          (x.signature !== y.signature || x.sourceKey !== y.sourceKey || x.unit !== y.unit || x.label !== y.label)) continue;
+      if ((!x || !y) && !shared.has(key)) continue;
+      // 保留旧安卓报告的证据门槛，只有总次数的旧窗不能与可核验的逐帧计数相减。
+      if (androidPair && key === 'jank' && (!left.has('big_jank:sum') || !right.has('big_jank:sum'))) continue;
+      const read = s => (s === a ? x : y)?.numericValue;
+      if (key === 'fps_cv') {
+        const row = add(frames, key, label, '%', 2, -1, read);
+        row.titles = [x?.title, y?.title];
+        continue;
       }
-      if ([a,b].every(s => Number.isFinite(s.stats.stutter_pct))) {
-        add(frames, 'stutter', 'Stutter 时长占比', '%', 2, -1, s => s.stats.stutter_pct);
-      }
-      add(resources, 'cpu', '平均进程 CPU', '%', 1, 0, s => s.stats.cpu_avg);
-      add(resources, 'pss', '峰值内存 (PSS)', 'MB', 1, 0, s => s.stats.pss_peak);
-      add(resources, 'temp', '平均温度', '°C', 1, -1, s => s.stats.temp_avg);
-    } else if (a.items && b.items && a.platform && a.platform === b.platform) {
-      // 同名指标也可能来自不同图层或使用不同的聚合方法。
-      for (const item of a.items) {
-        const {key, field, label, unit, signature} = item;
-        const match = b.items.find(x => x.key === key && x.field === field && x.label === label &&
-          x.unit === unit && x.signature === signature);
-        if (!match) continue;
-        const fps = /^fps(?:\.|$)/.test(key), jank = /^(?:big_)?jank(?:\.|$)/.test(key);
-        const stutter = key.startsWith('stutter.'), temp = /^(therm_battery_c|temperature\.battery_c)$/.test(key);
-        const displayLabel = stutter ? 'Stutter 时长占比' : jank ? label.replace(/ · 合计$/, '') : label;
-        add(fps || jank || stutter ? frames : resources, key + ':' + field, displayLabel, fps ? 'FPS' : unit,
-          stutter ? 2 : jank ? 0 : 1, fps ? 1 : jank || stutter || temp ? -1 : 0,
-          s => (s === a ? item : match).numericValue);
-      }
+      const fps = /^fps(?:\.|$)/.test(key) || key === 'low1' || key === 'low5';
+      const jank = /^(?:big_)?jank(?:\.|$)/.test(key);
+      const stutter = /^stutter(?:\.|$)/.test(key);
+      const temp = /^(therm_temp_c|therm_battery_c|temperature\.battery_c)$/.test(key);
+      const timing = key === 'frame_p95_ms';
+      const group = fps || jank || stutter || timing ? frames : resources;
+      const pss = unit === 'MB (PSS)';
+      const displayLabel = stutter ? 'Stutter 时长占比' : jank ? label.replace(/ · 合计$/, '') :
+        pss ? label + ' (PSS)' : label;
+      add(group, id(item), displayLabel, fps ? 'FPS' : pss ? 'MB' : unit,
+        stutter ? 2 : jank ? 0 : 1, fps ? 1 : jank || stutter || timing || temp ? -1 : 0, read);
+      if (key === primary && (field === 'mean' || field === 'weighted_mean')) cvIndex = frames.length;
     }
-    add(frames, 'p95', '帧时间 P95', 'ms', 1, -1, s => s.tails.p95_ms);
-    add(frames, 'low1', '1% Low', 'FPS', 1, 1, s => s.tails.low1);
-    add(frames, 'low5', '5% Low', 'FPS', 1, 1, s => s.tails.low5);
+    // 跨系统无共同平均帧率行时，波动率排在帧表现首位。
+    const cv = frames.findIndex(row => row.key === 'fps_cv');
+    if (cv >= 0) {
+      const [row] = frames.splice(cv, 1);
+      frames.splice(cvIndex, 0, row);
+    }
     add(range, 'seconds', '时长', '秒', 0, 0, s => s.seconds);
     add(range, 'points', '采样点数', '点', 0, 0, s => s.points);
     return [['帧表现', frames], ['资源与温度', resources], ['报告范围', range]];
@@ -1353,9 +1367,11 @@
           row.className = 'cmp-row';
           label.scope = 'row';
           row.append(label);
-          for (const value of m.values) {
+          for (const [i, value] of m.values.entries()) {
             const text = Number.isFinite(value) ? fmt(value, m.digits) + ' ' + m.unit : '—';
-            row.insertCell().append(node('span', text, 'pair-value'));
+            const reading = node('span', text, 'pair-value');
+            if (m.titles?.[i]) reading.title = m.titles[i];
+            row.insertCell().append(reading);
           }
           setDifference(row.insertCell(), m, delta);
         }
@@ -1438,12 +1454,14 @@
       // 一并交换当前被筛掉的行，恢复全部指标时沿用新的 A/B 方向。
       for (const [,items] of groups) for (const item of items) {
         item.values.reverse();
+        item.titles?.reverse();
         metrics.set(item.key, item);
       }
       for (const row of table.querySelectorAll('.cmp-row')) {
         const m = metrics.get(row.dataset.metric);
         const left = row.cells[1].firstElementChild, right = row.cells[2].firstElementChild;
         [left.textContent, right.textContent] = [right.textContent, left.textContent];
+        if (m.titles) [left.title, right.title] = [m.titles[0] || '', m.titles[1] || ''];
         columns[0].push(left);
         columns[1].push(right);
         const cell = row.cells[3], delta = difference(m);
@@ -1828,11 +1846,134 @@
     if (!pinned && !drawer.inert && !drawer.contains(e.target) && !drawerToggle.contains(e.target)
         && !e.target.closest('dialog,[role="dialog"],.perf-select-menu')) openDrawer(false);
   });
+  var historyOverviewMotion;
+  function finishHistoryOverview() {
+    if (!historyOverviewMotion) return;
+    var motion = historyOverviewMotion;
+    historyOverviewMotion = null;
+    clearTimeout(motion.timer);
+    motion.animations.forEach(animation => animation.cancel());
+    motion.ghost?.remove();
+    motion.summary.classList.remove('history-overview-changing','history-overview-held');
+    motion.summary.style.removeProperty('--overview-held-height');
+    reportMain.classList.remove('history-overview-moving');
+  }
+  function captureOverviewAnchor() {
+    var top = reportMain.getBoundingClientRect().top;
+    var summary = Array.from(reportMain.querySelectorAll('.summary[data-overview-split]'))
+      .find(el => !el.classList.contains('history-overview-ghost') && el.getClientRects().length);
+    if (!summary || summary.getBoundingClientRect().bottom > top) return null;
+    for (const plot of reportMain.querySelectorAll('.report-reveal .chart')) {
+      var rect = plot.getBoundingClientRect();
+      if (rect.height && rect.bottom > top) {
+        reportMain.classList.add('history-overview-anchoring');
+        return {plot,top:rect.top};
+      }
+    }
+    return null;
+  }
+  function updateHistoryOverview(open, animate) {
+    var summary = Array.from(reportMain.querySelectorAll('.summary[data-overview-split]'))
+      .find(el => !el.classList.contains('history-overview-ghost') && el.getClientRects().length);
+    if (!summary) { finishHistoryOverview(); return; }
+    var frames = Number(summary.dataset.overviewSplit);
+    var items = Array.from(summary.querySelectorAll(':scope > .item'));
+    var resources = items.length - frames;
+    var view = reportMain.getBoundingClientRect();
+    var layout = getComputedStyle(reportMain.parentElement);
+    var inset = parseFloat(layout.paddingLeft) + parseFloat(layout.paddingRight);
+    var fullWidth = reportMain.parentElement.clientWidth - inset;
+    var docked = window.matchMedia('(min-width: 901px)').matches;
+    var dockWidth = docked ? inspector.offsetWidth + (parseFloat(getComputedStyle(inspector).right) || 0) : 0;
+    var split = frames > 0 && resources > 0 && open && docked &&
+      items.length >= 10 && (fullWidth - dockWidth - 18) / items.length < 100;
+    if (split === summary.classList.contains('history-overview-split')) return;
+    var measure = summary.getBoundingClientRect();
+    var scroll = reportMain.scrollTop;
+    var aboveViewport = measure.bottom <= view.top;
+    var visible = measure.top < view.bottom && !aboveViewport;
+    var motionAllowed = animate && visible && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var ghost;
+    if (motionAllowed) {
+      var previous = historyOverviewMotion?.ghost;
+      ghost = previous && Number(getComputedStyle(previous).opacity) > .5
+        ? previous.cloneNode(true) : summary.cloneNode(true);
+      ghost.querySelector('.history-overview-ghost')?.remove();
+      ghost.removeAttribute('id');
+      ghost.querySelectorAll('[id],[data-metric]').forEach(el => {
+        el.removeAttribute('id');
+        el.removeAttribute('data-metric');
+      });
+      ghost.classList.remove('history-overview-changing');
+      ghost.classList.add('history-overview-ghost');
+      ghost.inert = true;
+      ghost.setAttribute('aria-hidden', 'true');
+    }
+    finishHistoryOverview();
+    reportMain.classList.add('history-overview-moving');
+    if (split) {
+      var needed = [0, 0];
+      for (const item of items) {
+        var range = document.createRange();
+        range.selectNodeContents(item.querySelector('.v'));
+        var group = item.hasAttribute('data-overview-resource') ? 1 : 0;
+        needed[group] = Math.max(needed[group], range.getBoundingClientRect().width + 20);
+      }
+      var floor = Math.max(needed[0] * frames, needed[1] * resources);
+      summary.style.setProperty('--overview-split-track', floor / (frames * resources) + 'px');
+    }
+    summary.classList.toggle('history-overview-split', split);
+    // The dock can still be at an intermediate width when we receive a release.
+    // Measure the summary once in the destination width, before the next paint.
+    var targetWidth = measure.width + fullWidth - (open ? dockWidth : 0) - reportMain.offsetWidth;
+    var inlineSize = summary.style.inlineSize, maxInlineSize = summary.style.maxInlineSize;
+    summary.style.maxInlineSize = 'none';
+    summary.style.inlineSize = Math.max(1,targetWidth)+'px';
+    var height = summary.getBoundingClientRect().height;
+    summary.style.inlineSize = inlineSize;
+    summary.style.maxInlineSize = maxInlineSize;
+    if (!motionAllowed) {
+      if (aboveViewport) {
+        if (animate && docked && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          summary.style.setProperty('--overview-held-height',height+'px');
+          summary.classList.add('history-overview-held');
+          historyOverviewMotion = {summary,animations:[],timer:setTimeout(finishHistoryOverview,280)};
+        }
+        reportMain.scrollTop = scroll + height - measure.height;
+      }
+      reportMain.classList.remove('history-overview-moving');
+      return;
+    }
+    summary.classList.add('history-overview-changing');
+    summary.append(ghost);
+    ghost.scrollLeft = summary.scrollLeft;
+    var duration = 240;
+    var animations = [
+      summary.animate([{height:measure.height+'px'},{height:height+'px'}],
+        {duration,easing:'cubic-bezier(.2,.76,.27,1)',fill:'both'}),
+      ghost.animate([{opacity:1},{opacity:0,offset:.29},{opacity:0}], {duration,fill:'both'})
+    ];
+    for (const item of items) {
+      animations.push(item.animate([{opacity:0},{opacity:0,offset:.29},{opacity:1,offset:.85},{opacity:1}],
+        {duration,fill:'both'}));
+    }
+    var state = historyOverviewMotion = {summary,ghost,animations};
+    animations[0].finished.then(() => {
+      if (historyOverviewMotion === state) finishHistoryOverview();
+    }, () => {});
+  }
   function showInspection(snapshot, release) {
     var wasOpen = !inspector.inert;
+    var dockChanged = wasOpen !== !!snapshot;
+    var anchor = dockChanged && typeof captureOverviewAnchor === 'function' ? captureOverviewAnchor() : null;
     unlock = snapshot ? release : null;
     inspector.inert = !snapshot;
     document.body.classList.toggle('history-inspecting', !!snapshot);
+    if (dockChanged && typeof updateHistoryOverview === 'function') updateHistoryOverview(!!snapshot, true);
+    if (anchor) {
+      reportMain.scrollTop += anchor.plot.getBoundingClientRect().top - anchor.top;
+      requestAnimationFrame(() => reportMain.classList.remove('history-overview-anchoring'));
+    }
     if (!snapshot) return;
     var title = inspection.firstElementChild;
     if (!title) { title=document.createElement('div'); title.className='pin-snapshot-label'; inspection.append(title); }
@@ -1897,6 +2038,10 @@
   // During a dock transition ECharts retains its own coordinate space for
   // picking. Only the plot interior changes scale. Move text at native width.
   var reportMain = document.querySelector('.report-main');
+  window.addEventListener('resize', () => updateHistoryOverview(!inspector.inert, false));
+  window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', event => {
+    if (event.matches) finishHistoryOverview();
+  });
   var lastMainWidth = reportMain.clientWidth;
   var settleTimer;
   var movingPlots = new Map();

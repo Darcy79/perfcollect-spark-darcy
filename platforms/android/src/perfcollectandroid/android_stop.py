@@ -31,6 +31,8 @@ class AndroidTargetContext(TargetContext):
 
     def publish_if_current(self, mailbox, key, value, sampled_at, generation,
                            recording=None, expected_identity=None):
+        if key == "gpu" and value.get("error") == "gpu_stopped":
+            return False
         timing = (recording or {}).get("timing", {})
         completed = timing.get("host_completed_monotonic_ns",
                                timing.get("host_received_monotonic_ns"))

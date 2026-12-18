@@ -251,7 +251,9 @@ class AppOwnedTests(unittest.TestCase):
                 apps_response=apps,help_response=help_response,authorized=True,
                 allow_unverified_remote_stop=True,
                 transport=synthetic_transport(Path(directory)/'stop','linger_after_finish',actions))
-            self.assertEqual(('complete',60),(result.status,result.sample_count))
+            self.assertEqual(('complete',60),(result.status,result.sample_count),
+                f'events={[event["event"] for event in events]!r}, '
+                f'terminal={events[-1]["payload"] if events else None!r}, actions={actions!r}')
             self.assertEqual([],actions)
             self.assertEqual('source_ended',events[-1]['payload']['termination_kind'])
 

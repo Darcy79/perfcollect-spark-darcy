@@ -146,7 +146,7 @@ class ProcessDiskTests(unittest.TestCase):
         self.assertIn('&& read_io && read_clock', loop)
         self.assertIn('read -r cpu user nice system idle iowait irq softirq steal rest 2>/dev/null < /proc/stat', loop)
         self.assertIn('after=$(cat /proc/123/stat)', loop)
-        self.assertEqual((70, 65536, {'on_chunk': on_chunk, 'stop_event': stop, 'idle_timeout_s': 5,
+        self.assertEqual((90, 65536, {'on_chunk': on_chunk, 'stop_event': stop, 'idle_timeout_s': 5,
                                      '_chunk_clock_ns': time.perf_counter_ns}),
                          (timeout, output_limit, run.call_args.kwargs))
         described = {item['key']: item for item in HarmonyAdapter(client).describe()['metrics']}
@@ -429,6 +429,95 @@ class ProcessDiskTests(unittest.TestCase):
         self.assertEqual('incomplete_transport', worker._segment(APP.encode() + b'\0'))
         self.assertEqual(30, worker.summary()['observed_windows'])
         self.assertEqual(1, worker.summary()['failed_sessions'])
+
+    def test_tail_timeouts_reset_backoff_and_rebuild_only_disk_and_capacity_baselines(self):
+        worker = self.worker()
+        segments = iter((0, 0, 30, 30, 0, 0, 0, 0))
+        stamp = 0
+
+        def read_disk(*args, on_chunk, **kwargs):
+            nonlocal stamp
+            for _ in range(next(segments)):
+                stamp += 2_350_000_000
+                index = stamp // 2_350_000_000
+                receipt = snapshot(stamp, 47 * index, 94 * index, process_ticks=(10 * index, 0),
+                                   aggregate_cpu=f'cpu 0 0 0 {100 * index} 0 0 0 0')
+                self.assertTrue(on_chunk('stdout', wire(receipt), stamp))
+            return CommandResult(('fake',), -1, '', '', timed_out=True, output_complete=False,
+                                 output_omission_reason='timeout', local_process_reaped=True)
+
+        worker.client.stream_process_disk_io.side_effect = read_disk
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            return len(waits) == 8
+
+        with (patch.object(worker.closed, 'wait', side_effect=wait),
+              patch.object(worker, '_publish', wraps=worker._publish) as published):
+            worker._run()
+        self.assertEqual([2, 4, 2, 2, 2, 4, 8, 16], waits)
+        points = [call.args[0] for call in published.call_args_list]
+        for before, after in ((2, 3), (33, 34)):
+            self.assertEqual(('process_disk_first_window', 'process_disk_first_window',
+                              'process_cpu_capacity_first_window'),
+                             tuple(points[before][key]['reason_code'] for key in (READ, WRITE, CPU_CAPACITY_KEY)))
+            self.assertEqual((20, 40, 10), tuple(points[after][key]['value'] for key in (READ, WRITE, CPU_CAPACITY_KEY)))
+        for index in (32, 63):
+            self.assertTrue(all(metric['value'] is None and metric['reason_code'] == 'process_disk_segment_tail_timeout'
+                                for metric in points[index].values()))
+        summary = worker.summary()
+        self.assertEqual((8, 0, 2), (summary['failed_sessions'], summary['completed_sessions'],
+                                     summary['segment_tail_timeouts']))
+
+    def test_slow_full_segment_completes_within_extended_budget(self):
+        worker = self.worker()
+        worker.client = HdcClient('never-launch', output_budget_bytes=65536)
+
+        def replay(argv, timeout, budget, *, on_chunk, stop_event, idle_timeout_s, **kwargs):
+            first = 500_000_000
+            step = 2_350_000_000
+            end = first + 29 * step + 2 * NS
+            self.assertEqual(5, idle_timeout_s)
+            for index in range(30):
+                stamp = first + index * step
+                self.assertTrue(on_chunk('stdout', wire(snapshot(stamp, index, index)), stamp))
+            if end >= timeout * NS:
+                return CommandResult(argv, -1, '', '', timed_out=True, output_complete=False,
+                                     output_omission_reason='timeout', local_process_reaped=True)
+            self.assertTrue(on_chunk('stdout', b'__pc_segment_end__\n', end))
+            return CommandResult(argv, 0, '', '')
+
+        with patch('perfcollectharmony.hdc.bounded_runner', side_effect=replay):
+            self.assertIsNone(worker._segment(APP.encode() + b'\0'))
+        summary = worker.summary()
+        self.assertEqual((30, 1, 0), (summary['observed_windows'], summary['completed_sessions'],
+                                     summary['failed_sessions']))
+
+    def test_segment_tail_short_retry_requires_clean_transport_and_usable_windows(self):
+        for variant in ('truncated_tail', 'disconnect', 'output_limited', 'bad_source', 'reused_pid'):
+            with self.subTest(variant=variant):
+                worker = self.worker(start_ticks=50)
+
+                def read_disk(*args, on_chunk, **kwargs):
+                    for index in range(30):
+                        stamp = (2 * index + 1) * NS
+                        receipt = snapshot(stamp, index, index, first=51 if index == 29 and variant == 'reused_pid' else 50,
+                                           io_unavailable=index == 29 and variant == 'bad_source',
+                                           aggregate_cpu=f'cpu 0 0 0 {100 * index} 0 0 0 0')
+                        if not on_chunk('stdout', wire(receipt), stamp):
+                            self.assertEqual('reused_pid', variant)
+                            break
+                    if variant == 'truncated_tail':
+                        self.assertTrue(on_chunk('stdout', b'__pc_segment_', 60 * NS))
+                    return CommandResult(('fake',), -1, '', 'device disconnected' if variant == 'disconnect' else '',
+                                         timed_out=True, output_complete=False, output_omission_reason='timeout',
+                                         local_process_reaped=True, output_limited=variant == 'output_limited')
+
+                worker.client.stream_process_disk_io.side_effect = read_disk
+                self.assertEqual('target_instance_changed' if variant == 'reused_pid' else 'timeout',
+                                 worker._segment(APP.encode() + b'\0'))
+                self.assertEqual(0, worker.summary()['segment_tail_timeouts'])
 
     def test_excess_frame_disconnect_and_retry_break_the_counter_baseline(self):
         worker = self.worker()

@@ -69,17 +69,18 @@ def clean_run_label(raw):
         return ""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("名称不能只有空白")
-    # 沿用旧 API 的混合非法字符清洗口径：如“ 场景/A\nB ”变“场景AB”。
-    # 单纯的尾部空格/点则明确拒绝，避免 Windows 目录名被系统隐式折叠。
+    # 保留旧 API 对混合非法字符和单纯尾部空格的处理。
     if re.search(r"[\\/:*?\"<>|\r\n]", raw):
         raw = raw.strip()
     else:
         raw = raw.lstrip()
     if raw.endswith((" ", ".")):
         raise ValueError("名称不能以空格或点结尾")
-    label = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "", raw)[:100]
-    if not label.strip() or label.endswith((" ", ".")):
+    label = re.sub(r"[\\:*?\"<>|\x00-\x1f]", "", raw)[:100]
+    if not label.replace("/", "").strip() or label.endswith((" ", ".")):
         raise ValueError("名称无效")
+    # 仅转换用户输入的标题分隔符，目录路径和时间戳由目录服务另行拼接。
+    label = label.replace("/", "／")
     if _WINDOWS_RESERVED.match(label):
         raise ValueError("不能使用 Windows 保留名称")
     return label

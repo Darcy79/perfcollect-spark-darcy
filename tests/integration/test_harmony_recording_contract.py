@@ -198,6 +198,71 @@ class HarmonyRecordingContractTests(unittest.TestCase):
         self.assertEqual(terminal['fps_window_delivery']['delivered'], len(listings))
         self.assertEqual(terminal['fps_gap_rechecks']['counts']['no_game_surface']['recovered'], 2)
 
+    def test_disk_tail_timeout_recovers_both_counter_pairs_in_saved_report(self):
+        # Gate the producer on real receiver acknowledgements. The final frame
+        # is followed by a failed exit, not an invalidation of the 30 good frames.
+        advance, ready = threading.Semaphore(0), threading.Semaphore(0)
+        capacity = 'cpu.process_percent_of_device_capacity'
+        keys = (READ, WRITE, capacity)
+        sessions = iter((range(30), range(30, 32)))
+
+        def disk_stream(*args, on_chunk, stop_event, **kwargs):
+            indices = next(sessions)
+            for index in indices:
+                if not advance.acquire(timeout=3):
+                    raise AssertionError('resource receiver stalled')
+                stamp = (index + 1) * 2_350_000_000
+                frame = snapshot(stamp, index * 47, index * 94, name=WECHAT_PACKAGE,
+                                 storage_pid=123, process_ticks=(10 * index, 0),
+                                 aggregate_cpu=f'cpu 100 0 0 {index * 100} 0 0 0 0')
+                on_chunk('stdout', wire(frame), stamp)
+                ready.release()
+            if indices.start == 0:
+                return CommandResult(('fake',), -1, '', '', timed_out=True, output_complete=False,
+                                     output_omission_reason='timeout', local_process_reaped=True)
+            stop_event.closed.wait(3)
+            return CommandResult(('fake',), 0, '', '')
+
+        acknowledgements = 0
+
+        def next_sample():
+            nonlocal acknowledgements
+            acknowledgements += 1
+            # The timeout event is enqueued between the final counter pair
+            # and the first observation from the new session.
+            if acknowledgements <= 32:
+                advance.release()
+                self.assertTrue(ready.acquire(timeout=3))
+
+        with tempfile.TemporaryDirectory() as directory:
+            harness, _ = wechat_recording(directory, include_fps=True)
+            harness.adapter.client.stream_process_disk_io.side_effect = disk_stream
+            with (patch('perfcollectharmony.process_disk_io._MIN_RETRY_S', .01),
+                  patch.object(WechatGameFps, 'next_metric', return_value=game_window(1, [16_000_000]))):
+                records = record_rows(directory, harness, 34, on_sample=next_sample)
+
+        samples = [s for event in records if event['event'] == 'sample_batch' for s in event['payload']['samples']]
+        self.assertEqual([s['seq'] for s in samples], list(range(34)))
+        for sample in samples:
+            metrics = sample['metrics']
+            self.assertEqual((12, 500, 1), tuple(metrics[k]['value'] for k in ('cpu_process_pct', 'mem_pss_kb', 'fps')))
+        for i in (1, 32):
+            self.assertEqual(('process_disk_first_window', 'process_disk_first_window',
+                              'process_cpu_capacity_first_window'),
+                             tuple(samples[i]['metrics'][k]['reason_code'] for k in keys))
+        for i in (*range(2, 31), 33):
+            self.assertEqual((20, 40, 10), tuple(samples[i]['metrics'][k]['value'] for k in keys))
+        for key in keys:
+            metric = samples[31]['metrics'][key]
+            self.assertEqual((None, 'process_disk_segment_tail_timeout'), (metric['value'], metric['reason_code']))
+        self.assertEqual(records[-1]['event'], 'session_end')
+        terminal = records[-1]['payload']
+        self.assertEqual((terminal['reason'], terminal['sample_count']), ('user_stop', 34))
+        delivery = terminal['process_disk_delivery']
+        self.assertTrue(delivery['worker_stopped'])
+        self.assertEqual((2, 1, 1, 33, 0), tuple(delivery[k] for k in (
+            'transport_sessions', 'failed_sessions', 'segment_tail_timeouts', 'delivered', 'unconsumed_at_stop')))
+
     def test_disk_pipe_arrivals_validate_wall_deltas_and_survive_report_readback(self):
         epoch = 1_700_000_000 * NS
         counters = [(100, 400), (200, 460), (460, 600), (460, 720), (460, 840), (460, 960)]

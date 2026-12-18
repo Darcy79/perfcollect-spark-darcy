@@ -170,7 +170,15 @@
         tip.textContent = left.toFixed(2) + '–' + right.toFixed(2) + ' 秒';
         source.lines(left,right).forEach(function(line) {
           var row = document.createElement('div');
-          row.textContent = line;
+          if (typeof line === 'string') row.textContent = line;
+          else {
+            row.textContent = line.endpoints;
+            var delta = document.createElement('span');
+            delta.className = 'chart-range-delta';
+            delta.dataset.direction = line.direction;
+            delta.textContent = line.delta;
+            row.appendChild(delta);
+          }
           tip.appendChild(row);
         });
         dom.appendChild(tip);
@@ -217,6 +225,42 @@
     if (mode==='sum') return label+'　合计 '+number(total);
     return label+(mode==='weighted_mean'?'　时长加权平均 ':'　平均 ')+(incomplete?'—':number(total/mass))+
       '　最高 '+number(hi)+'　最低 '+number(lo);
+  }
+
+  // Only run on selection. Keep the original time order and use the same
+  // unthinned, unheld readings and units as the existing range statistics.
+  function memoryRangeLines(label, values, unit, points, key) {
+    var lines=[rangeStatsLine(label,values,unit)];
+    var first=-1,last=-1,changed=false;
+    var android=key==='mem',system=key.startsWith('sys_mem_');
+    var instance,generation;
+    values.forEach(function(value,i){
+      if(!Number.isFinite(value))return;
+      var p=points[i];
+      if(!system){
+        var id=android?(p.mem?.pid??p.cpu?.pid):p.instance;
+        if(id!=null && instance!=null && id!==instance)changed=true;
+        if(id!=null)instance=id;
+        if(android && p.target_generation!=null){
+          if(generation!=null && generation!==p.target_generation)changed=true;
+          generation=p.target_generation;
+        }
+      }
+      if(first<0)first=i;
+      last=i;
+    });
+    if(first<0)return lines;
+    function time(i){return android?points[i].t_ms:points[i].time;}
+    function number(v){return (Number(v.toFixed(2))||0).toLocaleString()+' '+unit;}
+    var paired=time(last)>time(first);
+    // Direction follows the displayed value even when rounding to zero.
+    var delta=paired && !changed?Number((values[last]-values[first]).toFixed(2)):null;
+    lines.push({
+      endpoints:'起始 '+number(values[first])+'　结束 '+(paired?number(values[last]):'—')+'　',
+      delta:'净变化 '+(delta===null?'—':(delta>0?'+':'')+number(delta)),
+      direction:delta>0?'up':delta<0?'down':'neutral'
+    });
+    return lines;
   }
 
   // ---------------- 卡片拖拽排序（2026-08-14 优化项①） ----------------
@@ -1377,13 +1421,14 @@
 
   // Historical cards use metric identity so translated titles and report field order
   // cannot move a statistic. Keep separate FPS sources and their scope labels intact.
+  var reportResources = [/^cpu[._]/, /^(mem_|memory\.)/, /^(therm_|temperature\.)/];
   var reportMetricOrder = [
     /^fps\.coreprofile_system_graphics$/, /^fps\.object_/, /^fps$/, /^fps\./,
     /^jank$/, /^big_jank$/, /^stutter(?:\.|$)/,
     /^frame_p95_ms$/, /^low1$/, /^low5$/,
-    /^cpu[._]/, /^(mem_|memory\.)/, /^(therm_|temperature\.)/
+    ...reportResources
   ];
-  function orderedReportItems(items) {
+  function orderedReportItems(items, fpsCv) {
     function rank(key) {
       if (key.startsWith('jank.')) key = key.endsWith('_big') ? 'big_jank' : 'jank';
       var i = reportMetricOrder.findIndex(pattern => pattern.test(key));
@@ -1393,13 +1438,25 @@
       var fields = /^(mem_|memory\.)/.test(item.key) ? ['max','mean','min'] : ['weighted_mean','mean','min','max','sum'];
       return fields.indexOf(item.field);
     }
-    return items.filter(item => Number.isFinite(item.numericValue)).sort(function(a,b) {
+    var ordered = items.filter(item => Number.isFinite(item.numericValue)).sort(function(a,b) {
       return rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) || fieldOrder(a) - fieldOrder(b);
     });
+    if(Number.isFinite(fpsCv?.value)){
+      var primary=ordered.findIndex(item=>item.key===fpsCv.key && ['mean','weighted_mean'].includes(item.field));
+      if(primary>=0)ordered.splice(primary+1,0,{
+        key:'fps_cv',field:'cv',sourceKey:fpsCv.key,signature:ordered[primary].signature,
+        label:'帧率波动率',numericValue:fpsCv.value,value:fpsCv.value.toFixed(2),unit:'%',
+        title:'FPS CV · '+fpsCv.count+' 个有效秒窗'+(fpsCv.estimated?' · 含按观测时长估算的窗口':'')+
+          (fpsCv.count<30?' · 样本较少，仅供参考':'')+' · 越低越稳定'
+      });
+    }
+    return ordered;
   }
 
-  function summaryCardHtml(item) {
-    return '<div class="item'+(item.hero?' kpi':'')+'"'+(item.key?' data-metric="'+_tooltipEscape(item.key)+'"':'')+'><div class="k">'+
+  function summaryCardHtml(item, resource) {
+    return '<div class="item'+(item.hero?' kpi':'')+'"'+(item.key?' data-metric="'+_tooltipEscape(item.key)+'"':'')+
+      (resource===true?' data-overview-resource':'')+
+      (item.title?' title="'+_tooltipEscape(item.title)+'"':'')+'><div class="k">'+
       _tooltipEscape(item.label)+'</div><div class="v '+_tooltipEscape(item.grade||'')+'">'+
       _tooltipEscape(item.value)+(item.unit?'<small> '+_tooltipEscape(item.unit)+'</small>':'')+'</div>'+
       (item.note?'<div class="metric-note">'+_tooltipEscape(item.note)+'</div>':'')+'</div>';
@@ -1410,7 +1467,18 @@
   }
   function writeSummary(el, items) {
     if(el.childElementCount!==items.length)el.style?.setProperty?.('--overview-count',String(items.length));
-    el.innerHTML=items.map(summaryCardHtml).join('');
+    // Only the history page docks a time inspector. Classify once, after
+    // filtering unavailable metrics, so pin changes never rebuild the cards.
+    let firstResource=-1;
+    if(el.closest?.('.history-ui')){
+      firstResource=items.findIndex(item=>reportResources.some(test=>test.test(item.key)));
+      const frames=firstResource<0?items.length:firstResource;
+      el.style.setProperty('--overview-frames',String(frames));
+      el.style.setProperty('--overview-resources',String(items.length-frames));
+      if(firstResource>0)el.setAttribute('data-overview-split',String(firstResource));
+      else el.removeAttribute('data-overview-split');
+    }
+    el.innerHTML=items.map((item,i)=>summaryCardHtml(item,firstResource>=0&&i>=firstResource)).join('');
   }
   function renderSummaryCards(el, items, session) {
     if(!el)return;
@@ -2775,13 +2843,13 @@
         var v=group==='fps'?fpsMetric(r,field):r[group] && r[group][field];
         return Number.isFinite(v)?v/(divisor||1):null;
       });
-      return rangeStatsLine(label,values,unit);
+      return group==='mem'?memoryRangeLines(label,values,unit,rows,group):rangeStatsLine(label,values,unit);
     }
     var fields=key==='frametime'
       ? [['P50','fps','frame_p50_ms','ms'],['P95','fps','frame_p95_ms','ms'],['Max','fps','frame_max_ms','ms']]
       : window.PerfMetricContract.androidRangeFields(key==='temp'?'therm':key);
     if (key==='cpu' && _cores) fields.push(['进程占整机','cpu','cpu_proc_pct','%',_cores]);
-    return fields.map(function(f){return line.apply(null,f);});
+    return fields.flatMap(function(f){return line.apply(null,f);});
   }
 
   // The history page owns one active Android session. Keep metric projection
@@ -3231,10 +3299,7 @@
     };
   }
 
-  function renderSummary(elId, stats) {
-    var el = document.getElementById(elId);
-    if (!el || !stats) return;
-    el.title=frameTailHint(stats.frame_tails);
+  function androidReportItems(stats, fpsCv) {
     function fmt(v, d) { return (typeof v === 'number' && isFinite(v)) ? Number(v).toFixed(d) : '-'; }
     // v48（UI优化 1.1）：KPI 语义化分级 + 阈值着色（阈值取自 指标说明.md §1/§2/§12）
     var hz = (typeof stats.refresh_hz === 'number' && isFinite(stats.refresh_hz)) ? stats.refresh_hz : 60;
@@ -3264,7 +3329,7 @@
       return {key:key,field:field,label:label,numericValue:value,value:fmt(value,digits),unit:unit,grade:grade,hero:hero};
     }
     var fpsMinActive = stats.fps_min_active != null ? stats.fps_min_active : stats.fps_min;
-    var items = orderedReportItems([
+    return orderedReportItems([
       stat('fps','mean','平均帧率',stats.fps_avg,1,'fps',fpsGrade(stats.fps_avg),true),
       stat('fps','min','最低帧率(除静止)',fpsMinActive,1,'FPS'),
       stat('jank','sum','Jank · 合计',stats.jank_count,0,'次'),
@@ -3277,7 +3342,13 @@
       stat('mem_pss_kb','max','峰值内存',stats.pss_peak,1,'MB (PSS)'),
       stat('mem_pss_kb','mean','平均内存',stats.pss_avg,1,'MB (PSS)'),
       stat('therm_temp_c','mean','平均温度',stats.temp_avg,1,'°C',tempGrade(stats.temp_avg))
-    ]);
+    ],fpsCv);
+  }
+  function renderSummary(elId, stats, fpsCv) {
+    var el = document.getElementById(elId);
+    if (!el || !stats) return;
+    el.title=frameTailHint(stats.frame_tails);
+    var items = androidReportItems(stats,fpsCv);
     writeSummary(el,items);
     el.hidden = !items.length;
     // v49（需求 A）：删除"采集时长"元信息卡——时长/点数已移到报告标题行
@@ -3982,6 +4053,7 @@
     updateNetworkTotals: updateNetworkTotals,
     networkSelectionLine: networkSelectionLine,
     rangeStatsLine: rangeStatsLine,
+    memoryRangeLines: memoryRangeLines,
     formatFps: formatFps,
     isFpsUnit: isFpsUnit,
     clearChartRange: clearChartRange,
@@ -4003,6 +4075,7 @@
     valueStats: valueStats,
     renderSummaryCards: renderSummaryCards,
     orderedReportItems: orderedReportItems,
+    androidReportItems: androidReportItems,
     summaryCardHtml: summaryCardHtml,
     eventDelta: eventDelta,
     pinSnapshotHtml: pinSnapshotHtml,

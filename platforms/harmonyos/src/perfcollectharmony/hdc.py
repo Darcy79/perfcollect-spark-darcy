@@ -28,6 +28,7 @@ PROCESS_DISK_CMDLINE_MAX_BYTES = 256
 PROCESS_DISK_SEGMENT_WINDOWS = 30
 PROCESS_DISK_WINDOW_BYTES = 8192
 PROCESS_DISK_PERIOD_S = 2
+PROCESS_DISK_SEGMENT_TIMEOUT_S = 90
 
 
 # 文本级失败标记。设备调试中观察到三种"退出码为 0 但其实是失败"
@@ -885,7 +886,7 @@ class HdcClient:
                    f'i=$((i+1)); sleep {PROCESS_DISK_PERIOD_S} || exit 1; done; '
                    'printf "__pc_segment_end__\\n"')
         budget = PROCESS_DISK_SEGMENT_WINDOWS * PROCESS_DISK_WINDOW_BYTES
-        return bounded_runner((self.executable, '-t', connect_key, 'shell', command), 70,
+        return bounded_runner((self.executable, '-t', connect_key, 'shell', command), PROCESS_DISK_SEGMENT_TIMEOUT_S,
                               min(self.output_budget_bytes or budget, budget),
                               on_chunk=on_chunk, stop_event=stop_event, idle_timeout_s=5,
                               _chunk_clock_ns=time.perf_counter_ns)

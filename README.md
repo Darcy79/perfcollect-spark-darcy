@@ -458,6 +458,12 @@ python collector/main.py --web --output docs-local/harmony-replay
 
 实验采集可用 `--harmony-source <Harmony源码目录> --device <HDC连接标识> --package <包名> --hdc <hdc程序路径> --duration 30 --output <输出根目录>` 替换回放参数。需要单独的 Harmony 后端源码与 HDC；不存在时不影响 Android。Ctrl+C 请求停止，但同步 HDC 命令可能等待超时；此入口不承诺立即取消或远端资源清理。当前平台接收器遇到源时钟回退或目标改变会拒绝当前批次，应结束后新开会话。
 
+## 开发者回归检查
+
+在源码根目录执行 `python -B tools/checks/run_regression.py`。完整回归使用已安装的 Python 3.10、3.12、3.14、uv、Bun、Node.js 和按锁文件准备的 iOS Python 3.12 环境。脚本通过 uv 离线查找其他 Python 版本，复用工作台选取的 iOS 解释器，也可用 `PERFCOLLECT_IOS_PYTHON` 指定。每次结果单独保存在 `docs-local/regression/`。任一组失败即停止并保留原始输出。
+
+单独复查时可在命令末尾指定 CI 的组名，使用当前解释器。`core` 在 Python 3.12 下依次检查公共测试、Android 独立测试和项目元数据，`web` 执行三组前端测试，`harmony` 执行鸿蒙严格校验，`ios` 校验源码和离线采集协议。构建与发布由工作流单独管理。
+
 ## 内部客户端更新
 
 首次安装需分发含更新功能的 ZIP。启动解压后的工作台，有新版本时点左上角 **New**，更新完成后自动重启。请在本机可写目录解压使用。

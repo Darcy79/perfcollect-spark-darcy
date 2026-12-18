@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PerfCollect 自研工具 · 采集工作台</title>
-<link rel="stylesheet" href="/assets/style.css?v=311">
+<link rel="stylesheet" href="/assets/style.css?v=316">
 </head>
 <body class="workspace-boot workbench-ui">
 <div id="workspace-bootloader" role="status"><span class="workspace-spinner" aria-hidden="true"></span><span id="boot-message">正在打开工作台…</span><a href="/">重新加载</a></div>
@@ -37,9 +37,10 @@
     <span id="st-pid">进程: -</span>
     <span id="st-run">本次: -</span>
     <span id="st-outdir">
-      <button id="st-path-toggle" type="button" aria-label="查看采集数据路径" aria-expanded="false" aria-controls="st-path-detail" disabled>数据</button>
-      <span class="live-path-preview" aria-hidden="true"><span id="st-path-prefix"></span><span id="st-path-tail">—</span></span>
-      <span id="st-path-detail" hidden><code id="st-path-full"></code><button id="st-path-copy" type="button">复制路径</button><span id="st-path-result" role="status"></span></span>
+      <span class="live-path-label">数据</span>
+      <span class="live-path-preview"><bdi id="st-path-full" dir="ltr">—</bdi></span>
+      <button id="st-path-copy" type="button" disabled>复制路径</button>
+      <span id="st-path-result" role="status"></span>
     </span>
     <span id="st-state" class="st-pill idle">未采集</span>
     <span id="st-elapsed">时长: 0s</span>
@@ -141,7 +142,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
   <span>自研 PerfCollect · 数据仅存本地（output/*.jsonl）</span>
 </footer>
 
-<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=311" src="/assets/app.js?v=311"></script>
+<script id="workbench-code" data-charts-src="/assets/echarts.min.js?v=316" src="/assets/app.js?v=316"></script>
 <script>
 (() => {
   const button = document.getElementById('workspace-update');
@@ -1498,30 +1499,25 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
     refreshStatus();
   };
 
-  var pathToggle = wzEl('st-path-toggle');
-  var pathDetail = wzEl('st-path-detail');
+  var pathCopy = wzEl('st-path-copy');
   var pathFull = wzEl('st-path-full');
   var pathResult = wzEl('st-path-result');
-  function showPath(open) {
-    pathToggle.setAttribute('aria-expanded', String(open));
-    pathDetail.hidden = !open;
+  var displayedPath = '', pathSession = '', pathCopyRequest = 0, pathFeedbackTimer;
+  function clearPathFeedback() {
+    clearTimeout(pathFeedbackTimer);
     pathResult.textContent = '';
   }
-  pathToggle.onclick = function() { showPath(pathDetail.hidden); };
-  wzEl('st-outdir').onkeydown = function(event) {
-    if (event.key === 'Escape' && !pathDetail.hidden) {
-      event.preventDefault();
-      showPath(false);
-      pathToggle.focus();
-    }
-  };
-  wzEl('st-path-copy').onclick = async function() {
-    var path = pathFull.textContent;
+  pathCopy.onclick = async function() {
+    var path = displayedPath;
+    if (!path) return;
+    var request = ++pathCopyRequest;
+    clearPathFeedback();
     try {
       await navigator.clipboard.writeText(path);
-      if (!pathDetail.hidden && pathFull.textContent === path) pathResult.textContent = '已复制路径';
+      if (request !== pathCopyRequest) return;
+      pathResult.textContent = '已复制路径';
     } catch (error) {
-      if (pathDetail.hidden || pathFull.textContent !== path) return;
+      if (request !== pathCopyRequest) return;
       var range = document.createRange();
       range.selectNodeContents(pathFull);
       var selection = window.getSelection();
@@ -1529,20 +1525,23 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
       selection.addRange(range);
       pathResult.textContent = '复制失败，已选中路径，请按 Ctrl+C。';
     }
+    pathFeedbackTimer = setTimeout(clearPathFeedback, 4500);
   };
-  function updateLivePath(directory, reportName) {
+  function updateLivePath(directory, reportName, session) {
     var path = reportName || directory || '';
     if (directory && reportName && !/^(?:[A-Za-z]:|[\\/])/.test(reportName)) {
       var separator = directory.includes('\\') ? '\\' : '/';
       path = directory.replace(/[\\/]+$/, '') + separator + reportName.replace(/[\\/]/g, separator);
     }
-    if (pathFull.textContent === path) return;
-    var fileStart = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/')) + 1;
-    wzEl('st-path-prefix').textContent = path.slice(0, fileStart);
-    wzEl('st-path-tail').textContent = path.slice(fileStart) || '—';
-    pathFull.textContent = path;
-    pathToggle.disabled = !path;
-    showPath(false);
+    if (displayedPath === path && pathSession === session) return;
+    displayedPath = path;
+    pathSession = session;
+    ++pathCopyRequest;
+    clearPathFeedback();
+    var selection = window.getSelection();
+    if (selection && pathFull.contains(selection.anchorNode)) selection.removeAllRanges();
+    pathFull.textContent = path || '—';
+    pathCopy.disabled = !path;
   }
   function mergeLiveSeries(previous, status) {
     var arrivals = status.platform_series_arrivals;
@@ -1601,7 +1600,7 @@ body[data-capture-format="unsupported"] #st-elapsed {display:none !important}
         renderAnnotationState();
         loadAnnotations();
       }
-      updateLivePath(s.outdir, nextReportName);
+      updateLivePath(s.outdir, nextReportName, (s.platform || '') + '|' + (s.run_id || ''));
       var pill = document.getElementById('st-state');
       if (s.running) {
         pill.className = 'st-pill running';

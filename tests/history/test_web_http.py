@@ -808,10 +808,14 @@ class TestWebHttp(unittest.TestCase):
                     self.assertEqual(code, 409)
                 finally:
                     lock.release()
-                code, renamed = self.rename_run(name, "平台联调")
+                code, renamed = self.rename_run(name, "平台/联调／回归")
                 self.assertEqual(code, 200)
                 new_name = renamed["name"]
-                self.assertTrue(new_name.startswith(platform + "/平台联调_"))
+                self.assertEqual(new_name, f"{platform}/平台／联调／回归_{run_id}/perfcollect_{run_id}.jsonl")
+                self.assertEqual(renamed["remark"], "平台／联调／回归")
+                _, runs = self.request_json("GET", "/api/runs")
+                current = next(r for r in runs if r["name"] == new_name)
+                self.assertEqual(current["remark"], renamed["remark"])
                 code, rows = self.request_json("GET", "/api/report?" + urlencode({"name": new_name}))
                 self.assertEqual(code, 200)
                 self.assertEqual(rows[-1]["t_ms"], 0)
@@ -1122,12 +1126,12 @@ class TestWebHttp(unittest.TestCase):
         self.assertEqual(rename_code, 200)
         self.assertTrue(renamed["ok"])
         with open(jsonl_path + ".remark.txt", encoding="utf-8") as stream:
-            self.assertEqual(stream.read(), "场景AB")
+            self.assertEqual(stream.read(), "场景／AB")
 
         _, runs = self.request_json("GET", "/api/runs")
         capture_run = next(
             run for run in runs if run["name"] == "run1/capture.jsonl")
-        self.assertEqual(capture_run["remark"], "场景AB")
+        self.assertEqual(capture_run["remark"], "场景／AB")
         _, events = self.request_json(
             "GET", "/api/events?" + urlencode({"name": "run1/capture.jsonl"}))
         self.assertEqual(events, [{"type": "jank", "t_ms": 1}])
@@ -1236,15 +1240,15 @@ class TestWebHttp(unittest.TestCase):
     def test_invalid_names_and_collision_suffix(self):
         run_id = "20260928_120003"
         name, path = self.make_timestamp_run(run_id)
-        for invalid in ("CON", "NUL.txt", "bad.", "bad ", "   "):
+        for invalid in ("CON", "NUL.txt", "bad.", "bad ", "   ", "/"):
             code, _ = self.rename_run(name, invalid)
             self.assertEqual(code, 400, invalid)
-        occupied = os.path.join(self.tempdir.name, f"大厅_{run_id}")
+        occupied = os.path.join(self.tempdir.name, f"大／厅_{run_id}")
         os.makedirs(occupied)
         code, renamed = self.rename_run(name, "大/厅")
         self.assertEqual(code, 200)
         self.assertEqual(renamed["name"],
-                         f"大厅(2)_{run_id}/perfcollect_{run_id}.jsonl")
+                         f"大／厅(2)_{run_id}/perfcollect_{run_id}.jsonl")
         self.assertFalse(os.path.exists(path))
 
     def test_failed_move_leaves_original_directory_and_remark(self):

@@ -921,7 +921,21 @@ if (typeof computeCompleteness !== 'function') {
   for(const [i,seq] of [[0,1],[1,1],[2,2]]){
     longRows[i]={...longRows[i],net:{rx_kbps:976.5625,tx_kbps:0},metric_meta:{net:{seq:seq,sampled_at_ms:seq===1?0:1000,is_reused:i===1}}};
   }
+  longRows[1].metric_meta.mem={is_reused:true};
+  longRows[1].mem={pss_kb:1024,vmrss_kb:1024};
+  longRows[2].mem={pss_kb:0,vmrss_kb:205824};
+  longRows[2].target_generation=1;
+  longRows[3]={...longRows[3],target_generation:2};
   window.PerfCharts.renderAll(charts,longRows,{zoom:true});
+  const memory=charts.mem.__rangeSource.lines(0,1);
+  eq(memory[1].direction,'down','PSS 负变化为减少色');
+  eq(memory[3].direction,'up','RSS 正变化为增加色');
+  eq(charts.mem.__rangeSource.lines(.5,1)[1].direction,'neutral','缺测保持中性色');
+  eq(memory[0],'PSS　平均 50 MB　最高 100 MB　最低 0 MB','Android 内存按完整原始选区统计并跳过复用行');
+  eq(memory[1].endpoints+memory[1].delta,'起始 100 MB　结束 0 MB　净变化 -100 MB','Android PSS 降至零保留符号和单位');
+  eq(memory[3].endpoints+memory[3].delta,'起始 200 MB　结束 201 MB　净变化 +1 MB','Android RSS 独立计算');
+  eq(charts.mem.__rangeSource.lines(.5,1)[1].endpoints+charts.mem.__rangeSource.lines(.5,1)[1].delta,'起始 0 MB　结束 —　净变化 —','单点不能推导零增量');
+  eq(charts.mem.__rangeSource.lines(1,1.5)[1].delta.endsWith('净变化 —'),true,'Android 不跨目标代次计算内存变化');
   eq(charts.net.__rangeSource.lines(0,1).at(-1),'下行小计 约 1 MB　上行小计 约 0 MB　合计 约 1 MB','Android 选区按实际采样窗口去重并换算字节');
   eq(netOption.xAxis.data,peakOption.xAxis.data,'长报告的上下行与帧时间共用同一组抽稀时刻');
   eq(netOption.yAxis.map(axis=>axis.name).join('/'),'下行 KB/s/上行 KB/s','长报告两侧轴名仅展示方向与物理单位');
@@ -1842,6 +1856,9 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(option('therm_shell_front_c').series[0].data[0][1],34.3,'设备正面温度已接公共图表');
     eq(mem.series[0].data[0][1],100,'实际图卡bytes转换MiB后交给公共绘图');
     eq(mem.series[0].data[1][1],100,'内存图可沿用上一窗的观测值');
+    eq(charts[1].__rangeSource.lines(0,2)[1].endpoints+charts[1].__rangeSource.lines(0,2)[1].delta,'起始 100 MiB　结束 200 MiB　净变化 +100 MiB','iOS 复用内存图单位并跨过缺测');
+    eq(charts[1].__rangeSource.lines(1,1).join(''),'进程物理占用　—','选区只有绘图沿用值时不填入内存端点');
+    eq(charts[0].__rangeSource.lines(0,2).some(line=>line.includes('净变化')),false,'CPU 选区不追加内存行');
     eq(mem.yAxis.name,'MiB','实际图卡保持footprint显示单位');
     eq(mem.series[0].name,'进程物理占用','实际图卡不冒称PSS');
     eq(mem.series[0].sampling,'lttb','实际图卡使用共同系列默认值');
@@ -1970,6 +1987,25 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     eq(window.PerfPlatformCards.displayText(1000000,resources[readKey],readKey),'1 MB/s','百万字节每秒的锁定读数');
     eq(option('process_thread_count').yAxis.name,'个','线程数保留瞬时数量单位');
     eq(option('cpu_system_total_pct').series[0].name,'整机 CPU','整机占用独立于进程占整机容量');
+    const heapDesc={};
+    for(const key of ['mem_heap_alloc_kb','mem_heap_size_kb','mem_heap_free_kb','sys_mem_available_kb','mem_graphic_kb','mem_swap_kb']){
+      heapDesc[key]={unit:'kB',scope:key.startsWith('sys_')?'device':'process',source:'SP_daemon.'+key};
+    }
+    const heapPoints=[0,1,2].map(i=>({time:i,instance:i===2?'other':'same',
+      values:{mem_heap_alloc_kb:[2048,1024,0][i],mem_heap_size_kb:2048,mem_heap_free_kb:1024*i,
+        sys_mem_available_kb:1024*i,mem_graphic_kb:i===0?null:i*1024,mem_swap_kb:i}}));
+    window.PerfPlatformCards.render(root,heapDesc,heapPoints,0,'s',[],true,'memory-range','harmonyos',true);
+    const span=(key,to)=>charts.findLast(c=>c.id.endsWith(key+'-plot')).__rangeSource.lines(0,to);
+    const heapLines=span('mem_heap_size_kb',1);
+    eq(heapLines[1].direction,'neutral','持平保持中性色');
+    eq(span('mem_swap_kb',1)[1].direction,'neutral','四舍五入到零不高亮');
+    eq(heapLines.length,6,'鸿蒙堆容量、分配、空闲三条曲线各有两行');
+    eq(heapLines[1].endpoints+heapLines[1].delta,'起始 2 MB　结束 2 MB　净变化 0 MB','实测持平与单点不同');
+    eq(heapLines[3].endpoints+heapLines[3].delta,'起始 2 MB　结束 1 MB　净变化 -1 MB','鸿蒙堆分配使用原始值换算 MB');
+    eq(span('mem_heap_size_kb',2)[3].delta.endsWith('净变化 —'),true,'进程内存不能跨实例相减');
+    eq(span('sys_mem_available_kb',2)[1].delta.endsWith('净变化 +2 MB'),true,'系统内存允许跨应用实例');
+    eq(span('mem_graphic_kb',2)[1].endpoints.startsWith('起始 1 MB'),true,'图形内存跳过缺数端点');
+    eq(span('mem_swap_kb',1)[1].delta.endsWith('净变化 0 MB'),true,'小于显示精度时不输出带符号的零');
 
     // A live source can temporarily lose all readings or gain a descriptor and
     // rebuild its cards. Restore the preference in the new chart's first draw.
@@ -2668,8 +2704,24 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
     pc.renderSummary('summary',all);
     eq(summaryKeys(),'fps,fps,jank,big_jank,stutter,frame_p95_ms,low1,low5,cpu_process_pct,mem_pss_kb,mem_pss_kb,therm_temp_c','Android 总览卡顿百分比只显示 Stutter');
     eq(el.innerHTML.includes('class="k">Stutter</div>'),true,'Android 总览 Stutter 只显示指标名');
+    eq(el.innerHTML.includes('data-overview-resource'),false,'独立 HTML 不启用历史定格分组');
+    const attrs=new Map();
+    Object.assign(el,{closest:selector=>selector==='.history-ui'?{}:null,
+      style:{setProperty:(name,value)=>attrs.set(name,value)},
+      setAttribute:(name,value)=>attrs.set(name,value),removeAttribute:name=>attrs.delete(name)});
+    pc.renderSummary('summary',all,{key:'fps',count:15,value:0,estimated:true});
+    eq(attrs.get('data-overview-split'),'9','Android 完整历史总览第九项后分组');
+    eq(attrs.get('--overview-resources'),'4','CPU、内存和温度按实际资源项计数');
+    eq((el.innerHTML.match(/data-overview-resource/g)||[]).length,4,'历史总览标记资源项，不复制数据卡');
+    eq(summaryKeys().split(',').slice(0,4).join(','),'fps,fps_cv,fps,jank','Android 历史波动率紧跟平均帧率，位于最低帧率前');
+    eq(el.innerHTML.includes('帧率波动率</div><div class="v ">0.00<small> %</small>'),true,'稳定零波动保留两位小数');
+    eq(el.innerHTML.includes('15 个有效秒窗 · 含按观测时长估算的窗口 · 样本较少'),true,'波动率悬停说明统计覆盖与短样本');
     pc.renderSummary('summary',{fps_avg:0,jank_count:0,frame_tails:{}});
     eq(summaryKeys(),'fps,jank','Android 跳过无有效观测的指标，保留零帧与零次卡顿');
+    eq(attrs.has('data-overview-split'),false,'切到没有资源指标的报告时清除分行状态');
+    pc.renderSummary('summary',{frame_tails:{},cpu_avg:23,temp_avg:0});
+    eq(attrs.has('data-overview-split'),false,'没有帧率的报告不产生空的第一排');
+    eq(attrs.get('--overview-frames'),'0','卡片数相同时也重新核对分组');
     pc.renderSummary('summary',{frame_tails:{}});
     eq(el.hidden && el.innerHTML==='',true,'Android 总览全缺不展示空条');
   } finally { globalThis.document=previous; }
@@ -2689,7 +2741,110 @@ eq(window.PerfProcessObservation.state({platform_capture_route:'ordinary_app_win
       eq(items.filter(i=>i.key===mem).map(i=>i.field).join(','),'max,mean',platform+' 内存峰值优先');
     }
     eq(window.PerfPlatformCards.overviewItems(descriptors,[],[],true,null,platform).length,0,platform+' 总览全缺时不补空项');
+    const withCv=history=>window.PerfPlatformCards.overviewItems(descriptors,points,[],history,null,platform,null,
+      {key:fps,value:3.456,count:31});
+    eq(withCv(true)[1]?.key,'fps_cv',platform+' 历史总览第二项为帧率波动率');
+    eq(withCv(false).some(item=>item.key==='fps_cv'),false,platform+' 实时总览不加波动率');
+    const recorded={};
+    const box={closest:()=>true,children:[],style:{setProperty:(key,value)=>recorded[key]=value},
+      setAttribute:(key,value)=>recorded[key]=value};
+    pc.renderSummaryCards(box,withCv(true),platform);
+    eq(recorded['data-overview-split'],String(withCv(true).length-4),platform+' 仅使用实际存在的帧指标分组');
+    eq(recorded['--overview-resources'],'4',platform+' 各端资源字段遵循相同布局');
   }
+}
+// CV uses raw observations. Grouping, source clocks and zero-frame semantics
+// must not depend on display carry, drawing resolution or number of polls.
+{
+  const {androidFpsCv,platformFpsCv}=window.PerfReportModel;
+  const core='fps.coreprofile_system_graphics';
+  const point=(time,fps,weight=1)=>({time,values:{fps},weights:{fps:weight}});
+  const cv=points=>platformFpsCv(points,'fps','s',[]);
+  const values=(...rates)=>rates.map((v,i)=>point(i,v));
+  const android=(...rates)=>androidFpsCv({rows:rates.map((fps,i)=>({t_ms:i*500,fps:{fps}}))});
+  eq(cv(values(60,30)).value.toFixed(2),'33.33','CV 用总体标准差，与逐秒分布一致');
+  eq(cv(values(120,60)).value,cv(values(60,30)).value,'CV 与硬件帧率档位无关');
+  eq(cv(values(60,60)).value,0,'整场平稳保留 0%');
+  eq(cv(values(0,0)),null,'均值为零时不展示 CV');
+  eq(cv(values(60)),null,'不足两个有效秒窗不记完美稳定');
+  eq(cv(values(60,0)).value,100,'加载等确认零帧计入波动');
+  eq(cv(values(60,null,60)).value,0,'缺帧读数不补零');
+  eq(cv([point(0,60),{...point(1,0),held:new Set(['fps'])},point(2,60)]).value,0,'绘图沿用的零值不参与 CV');
+  eq(cv([point(0,60),{...point(1,0),fps_reason:'target_background'},point(2,60)]).value,0,'明确切后台且无有效观测时不计零');
+  eq(cv([point(0,60),point(0,0),point(1,60)]).count,2,'同一时刻不重复计数');
+  eq(cv([point(0,30,.5),{time:.1,values:{cpu:60}},point(.5,90,.5),point(1,60)]).value,0,'异步 CPU 不切断 FPS，半秒窗合为一秒');
+  eq(cv([point(0,60,.5),point(1,null),point(2,0,.5),point(3,60)]),null,'缺口两侧的半秒不拼接');
+  eq(cv([point(0,60,.5),{...point(2,0,.5),round_gap:{}},point(3,60)]),null,'链路断档重建秒窗');
+  eq(cv([point(0,60,.5),point(.5,0,1.5)]).value,100,'原生观测按覆盖时长拆分到不重叠秒窗');
+  eq(cv([point(0,60,3),point(3,30,3)]).value.toFixed(2),'33.33','多秒原生窗口按时长合入总体方差');
+  const resumed=cv([{...point(1,60),frame_intervals_ns:Array(60).fill(16666667)},
+    {...point(4,1/3),frame_intervals_ns:[3e9]}]);
+  eq(resumed.count,4,'长帧覆盖的完整静止秒不会被当成缺测');
+  const ios=[1,2].map(time=>({time,values:{fps:30,[core]:time*30},weights:{[core]:1e9}}));
+  eq(platformFpsCv(ios,core,'s',[]).value.toFixed(2),'33.33','CoreProfile 纳秒窗不与 CoreAnimation 参考值混算');
+  eq(platformFpsCv(ios,core,'s',[core]),null,'帧源口径发生变化不混算');
+  eq(android(60,60,60,30,30).value,cv(values(60,30)).value,'Android 2 Hz 与 1 Hz 的同一秒级分布结果相同');
+  eq(android(60,60,60,0,0).value,100,'Android 零帧有实测时长，参与统计');
+  const row=(seq,fps,ns=[],extra={})=>({fps_windows:[{seq,sampled_t_ms:seq*500,
+    data:{fps,layer:'game#1',jank_total:ns.length,...extra}}],frame_intervals_ns:ns});
+  const fast=Array(30).fill(16666666);fast[29]+=20;
+  const slow=Array(15).fill(33333333);slow[14]+=5;
+  const start=row(1,60,[...slow,...slow,...slow,...slow]),a=row(2,60,fast),b=row(3,60,fast);
+  const packed={fps_windows:[...row(4,60,slow).fps_windows,...row(5,60,slow).fps_windows],
+    frame_intervals_ns:[...slow,...slow]};
+  const mix=[start,a,b,{fps:{fps:0},metric_meta:{fps:{is_reused:true}},t_ms:1650},b,packed];
+  const exact=androidFpsCv({rows:mix});
+  eq(exact.count,2,'Android 首轮旧环、复用快照和重复序号排除');
+  eq(exact.value.toFixed(2),'33.33','滚动 FPS 恒定时仍可从同批新增帧还原 60 / 30');
+  eq(exact.estimated,false,'逐帧可用时无需回退');
+  eq(androidFpsCv({rows:mix,targetSwitched:true}),null,'切换采集目标不出混合波动率');
+  const stop=androidFpsCv({rows:[start,a,b,row(4,0),row(5,0),row(6,60,[1500000000])]});
+  eq(stop.count,2,'恢复后的第一条长间隔不重复计算静止时间');
+  eq(stop.value,100,'上一秒停顿仅记一次零帧');
+  eq(androidFpsCv({rows:[start,a,b,row(4,0,[],{error:'layer_changed_during_query'}),row(5,0)]}),
+    null,'图层变化未观测到帧时不构造第二个有效秒窗');
+}
+// 同口径的对比表必须跟随总览实际项增减。用正式选源和排序函数构造两侧输入。
+{
+  const source=fs.readFileSync(path.join(__dirname,'../../web/assets/history/report.js'),'utf8');
+  const compare=new Function('window',source.slice(source.indexOf('  function comparisonMetrics('),
+    source.indexOf('  function createComparison('))+';return comparisonMetrics;')(window);
+  const metrics=(a,b)=>compare(a,b).slice(0,2).flatMap(group=>group[1]);
+  const cv=(a,b)=>metrics(a,b).find(row=>row.key==='fps_cv');
+  const tails={p95_ms:20,low1:15,low5:23};
+  const stats={fps_avg:55,fps_min_active:20,jank_count:2,big_jank_count:0,stutter_pct:1.23,
+    frame_tails:tails,cpu_avg:12,pss_peak:510,pss_avg:456.78,temp_avg:36};
+  const android={platform:'android',androidSamples:true,
+    items:window.PerfCharts.androidReportItems(stats,{key:'fps',value:0,count:120})};
+  function sample(platform) {
+    const ios=platform==='ios', key=ios?'fps.coreprofile_system_graphics':'fps';
+    const metric={unit:'fps',view:{version:1,label:'帧率',group:'帧',color:'#cc6231',summary:['weighted_mean']}};
+    const descriptors={[key]:metric, [ios?'memory.phys_footprint_bytes':'mem_pss_kb']:{unit:ios?'bytes':'KB'}};
+    const points=[30,60].map((fps,time)=>({time,values:{[key]:fps,[Object.keys(descriptors)[1]]:2048},
+      weights:{[key]:ios?1e9:1}}));
+    return {platform,items:window.PerfPlatformCards.historyItems(platform,{descriptors,points,unit:'s',changed:[]},tails)};
+  }
+  const ios=sample('ios'), harmony=sample('harmonyos');
+  for(const a of [android,ios,harmony]){
+    const b={...a,items:[...a.items]};
+    const rows=metrics(a,b);
+    const id=item=>item.key==='fps_cv'?item.key:item.key+':'+item.field;
+    eq(rows.map(row=>row.key).join(','),a.items.map(id).join(','),a.platform+' 同口径对比项和总览逐项同序');
+    eq(rows[1].values[0],a===android?0:33.33,a.platform+' 波动率与总览读数一致，保留有效零值');
+    eq(rows[1].unit+'|'+rows[1].digits+'|'+rows[1].better,'%|2|-1',a.platform+' 百分比保留两位且越低越稳');
+    const noCv={...a,items:a.items.filter(item=>item.key!=='fps_cv')};
+    eq(cv(noCv,a).values[0],null,a.platform+' 对比单侧没有波动率不填零');
+    eq(cv(noCv,noCv),undefined,a.platform+' 两侧都没有波动率时不留空行');
+    const extra={key:'memory.test',label:'新增总览项',field:'mean',unit:'MB',numericValue:98};
+    const expanded={...a,items:[...a.items,extra]};
+    eq(metrics(expanded,expanded).length,rows.length+1,a.platform+' 新增总览项直接进入对比');
+    eq(metrics(a,b).some(row=>row.label===extra.label),false,a.platform+' 移除总览项不残留对比行');
+  }
+  eq(metrics(android,android).find(m=>m.key==='mem_pss_kb:mean').values[0],456.8,'安卓平均内存与峰值分别对比');
+  eq(metrics(android,ios).map(row=>row.key).join(','),'fps_cv,frame_p95_ms:p95,low1:low1,low5:low5','跨端只比较统一秒窗与帧尾统计');
+  eq(cv(ios,harmony).values.join(','),'33.33,33.33','iOS 和鸿蒙按相同秒窗比较');
+  const other={...ios,items:ios.items.map(i=>i.key==='fps_cv'?{...i,signature:'other source'}:i)};
+  eq(cv(ios,other),undefined,'同系统不同帧源不强行对比');
 }
 // Report cards and legends name the same statistics at different levels of detail.
 {

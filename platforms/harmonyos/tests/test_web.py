@@ -4,7 +4,9 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -13,6 +15,7 @@ from perfcollectharmony.catalog import list_runs, report_path  # noqa: E402
 from perfcollectharmony.controller import CaptureController  # noqa: E402
 from perfcollectharmony.session import SessionResult  # noqa: E402
 from perfcollectharmony.sampling import SamplingError  # noqa: E402
+from perfcollectharmony import web as web_module  # noqa: E402
 from perfcollectharmony.web import make_server  # noqa: E402
 
 
@@ -116,32 +119,94 @@ class CatalogTests(unittest.TestCase):
 
 class WebTests(unittest.TestCase):
     def test_csv_download_preserves_capture_directory_and_rejects_bad_path(self):
-        with tempfile.TemporaryDirectory() as temp:
-            output = Path(temp)
-            folder = make_run(output)
-            before = {p.name:p.read_bytes() for p in folder.iterdir()}
-            server = make_server(CaptureController(output), output, port=0, history_only=True)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            conn = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+        workspace = tempfile.TemporaryDirectory()
+        output = Path(workspace.name)
+        folder = make_run(output)
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        server = make_server(CaptureController(output), output, port=0, history_only=True)
+        server.timeout = 0.05
+        stopping = threading.Event()
+        workers = []
+
+        def start_request(request, address):
+            # An unfinished handler keeps its temporary files alive even if the bounded join fails.
+            def serve_request(temporary_directory):
+                server.process_request_thread(request, address)
+
+            worker = threading.Thread(target=serve_request, args=(workspace,), daemon=True)
+            workers.append(worker)
+            worker.start()
+
+        def listen():
+            while not stopping.is_set():
+                server.handle_request()
+
+        server.process_request = start_request
+        listener = threading.Thread(target=listen, daemon=True)
+        listener.start()
+        conn = HTTPConnection('127.0.0.1', server.server_port, timeout=10)
+        started = time.perf_counter()
+        milestones = {}
+        original_export = web_module.export_csv
+
+        def timed_export(*args, **kwargs):
+            milestones['export entered'] = time.perf_counter() - started
             try:
-                conn.request('GET', '/api/csv?run_id=' + folder.name)
-                response = conn.getresponse()
-                self.assertEqual(200, response.status)
-                self.assertIn('attachment', response.getheader('Content-Disposition'))
-                payload = response.read()
-                self.assertEqual(len(payload), int(response.getheader('Content-Length')))
-                self.assertIn('SP_daemon.fps', payload.decode('utf-8-sig'))
-                conn.request('GET', '/api/csv?run_id=../../outside')
-                response = conn.getresponse()
-                self.assertEqual(404, response.status)
-                response.read()
-                self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
+                return original_export(*args, **kwargs)
             finally:
+                milestones['export exited'] = time.perf_counter() - started
+
+        export_patch = patch.object(web_module, 'export_csv', timed_export)
+        export_patch.start()
+        phase = 'download headers'
+        try:
+            conn.request('GET', '/api/csv?run_id=' + folder.name)
+            response = conn.getresponse()
+            milestones[phase] = time.perf_counter() - started
+            self.assertEqual(200, response.status)
+            self.assertIn('attachment', response.getheader('Content-Disposition'))
+            phase = 'download body'
+            payload = response.read()
+            milestones[phase] = time.perf_counter() - started
+            self.assertEqual(len(payload), int(response.getheader('Content-Length')))
+            self.assertIn('SP_daemon.fps', payload.decode('utf-8-sig'))
+            phase = 'path traversal rejection'
+            conn.request('GET', '/api/csv?run_id=../../outside')
+            response = conn.getresponse()
+            self.assertEqual(404, response.status)
+            response.read()
+            milestones[phase] = time.perf_counter() - started
+            phase = 'capture directory contents'
+            self.assertEqual(before, {p.name: p.read_bytes() for p in folder.iterdir()})
+        finally:
+            first_error = sys.exc_info()[1]
+            failed_at = time.perf_counter() - started
+            cleanup_error = None
+            active = True
+            try:
+                stopping.set()
                 conn.close()
-                server.shutdown()
+                deadline = time.monotonic() + 10
+                listener.join(max(0, deadline - time.monotonic()))
                 server.server_close()
-                thread.join(2)
+                for worker in workers:
+                    worker.join(max(0, deadline - time.monotonic()))
+                active = listener.is_alive() or any(worker.is_alive() for worker in workers)
+                if not active:
+                    workspace.cleanup()
+            except Exception as exc:
+                cleanup_error = exc
+            finally:
+                export_patch.stop()
+            first_error_type = type(first_error).__name__ if first_error is not None else None
+            diagnostic = (f'phase={phase}, elapsed={failed_at:.3f}s, milestones={milestones}, '
+                          f'cleanup={time.perf_counter() - started - failed_at:.3f}s, '
+                          f'first_error_type={first_error_type}, threads_alive={active}, '
+                          f'cleanup_error={cleanup_error!r}')
+            if first_error is not None:
+                print(diagnostic, file=sys.stderr)
+            elif active or cleanup_error is not None:
+                self.fail(diagnostic)
 
 
     def test_runs_api_reuses_server_cache_and_refreshes_appends(self):

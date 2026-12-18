@@ -5,16 +5,19 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools'))
 from perfcollectharmony.adapter import HarmonyAdapter
+from perfcollectharmony import hdc
 from perfcollectharmony.core import CaptureHooks, CaptureRequest
 from perfcollectharmony.failures import classify_failure
 from perfcollectharmony.hdc import CommandResult, HdcClient, bounded_runner
 from perfcollectharmony.provenance import command_evidence
 from build_contract_fixtures import fixture_files
+from runner_clock import RunnerClock
 from test_session import chunk, ok_result, FakeClient
 
 
@@ -44,13 +47,32 @@ class HarmonyHardeningTests(unittest.TestCase):
         self.assertEqual('output_budget_exceeded', events[-1]['payload']['failure']['code'])
 
     def test_timeout_keeps_prefix_and_reaps_only_local_process(self):
+        clock = RunnerClock()
+        prefix = bytearray()
+        prefix_received = None
+        timeout_s = 5
+
+        def on_chunk(stream, data, _stamp):
+            nonlocal prefix_received
+            if stream == 'stdout':
+                prefix.extend(data)
+                if prefix == b'partial':
+                    prefix_received = time.monotonic()
+                    clock.advance(timeout_s + 1)
+
         started = time.monotonic()
-        result = bounded_runner((sys.executable, '-c',
-            "import os,time; os.write(1,b'partial'); time.sleep(20)"), 0.4, 1024)
-        self.assertTrue(result.timed_out); self.assertFalse(result.ok)
-        self.assertEqual('partial', result.stdout)
-        self.assertTrue(result.local_process_reaped)
-        self.assertLess(time.monotonic() - started, 4)
+        with patch.object(hdc, 'time', clock):
+            result = bounded_runner((sys.executable, '-c',
+                "import os,time; os.write(1,b'partial'); time.sleep(20)"), timeout_s, 1024, on_chunk=on_chunk)
+        finished = time.monotonic()
+        detail = f'elapsed={finished - started:.3f}s, observed_prefix={bytes(prefix)!r}, result={result!r}'
+        self.assertIsNotNone(prefix_received, detail)
+        self.assertTrue(result.timed_out, detail)
+        self.assertFalse(result.ok, detail)
+        self.assertEqual('partial', result.stdout, detail)
+        self.assertTrue(result.local_process_reaped, detail)
+        self.assertLess(finished - prefix_received, 4, detail)
+        self.assertLess(finished - started, 8, detail)
 
     def test_classification_matrix_is_explicit_and_not_accuracy_certification(self):
         cases = [({'exception': FileNotFoundError('hdc')}, 'tool_missing'),

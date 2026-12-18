@@ -42,7 +42,7 @@ async function settled(page, open) {
   await page.waitForFunction(open => {
     const panel = document.getElementById('history-inspector');
     const main = document.querySelector('.report-main');
-    if (main.querySelector('.history-tick-motion')) return false;
+    if (main.querySelector('.history-tick-motion, .history-overview-changing, .history-overview-ghost, .history-overview-held')) return false;
     if (panel.inert === open || (getComputedStyle(panel).visibility === 'visible') !== open ||
         [...main.getAnimations(), ...panel.getAnimations()].some(a => a.playState === 'running')) return false;
     const view = main.getBoundingClientRect();
@@ -63,6 +63,19 @@ async function exercise(page, width, reduced) {
   await chart.evaluate(el => Promise.allSettled(el.closest('.chart-card').getAnimations().map(a => a.finished)));
   await settled(page, false);
   const initial = await grid(chart);
+  const summary = page.locator('.report-reveal .summary:visible').first();
+  const readOverview = () => summary.evaluate(el => {
+    const items = [...el.querySelectorAll(':scope > .item')];
+    const resources = items.filter(c => c.hasAttribute('data-overview-resource'));
+    const frames = items.filter(c => !c.hasAttribute('data-overview-resource'));
+    const y = c => c.getBoundingClientRect().top;
+    return {values: items.map(c => c.textContent), height:el.offsetHeight,
+      hasGroups: frames.length > 0 && resources.length > 0,
+      rows:new Set(items.map(y)).size, grouped:frames.length && resources.length &&
+        frames.every(c => y(c) === y(frames[0])) && resources.every(c => y(c) > y(frames[0]))};
+  });
+  const before = await readOverview();
+  assert.equal(before.rows,1,'unlocked summary must occupy one row');
   // Capture the incoming ticks at the beginning of the fade. The graph
   // model can already be new while the canvas still contains the old scale.
   const ticks = await chart.evaluateHandle(el => {
@@ -97,10 +110,14 @@ async function exercise(page, width, reduced) {
     };
   });
   const stop = await chart.evaluateHandle(el => {
-    const y = el.getBoundingClientRect().top;
+    const summary = el.closest('.report-reveal').querySelector('.summary');
+    // The panel intentionally grows above the first chart. The chart must
+    // follow that height exactly, including the last frame on release.
+    const relativeY = () => el.getBoundingClientRect().top - summary.getBoundingClientRect().bottom;
+    const y = relativeY();
     let frame, drift = 0, stretch = 0;
     function sample() {
-      drift = Math.max(drift, Math.abs(el.getBoundingClientRect().top - y));
+      drift = Math.max(drift, Math.abs(relativeY() - y));
       for (const canvas of el.querySelectorAll('canvas')) {
         if (canvas.offsetWidth && getComputedStyle(canvas).visibility === 'visible')
           stretch = Math.max(stretch, Math.abs(canvas.getBoundingClientRect().width / canvas.offsetWidth - 1));
@@ -126,6 +143,17 @@ async function exercise(page, width, reduced) {
   await click(.33);
   const first = await reading(.33);
   const locked = await grid(chart);
+  const during = await readOverview();
+  assert.deepEqual(during.values,before.values,'pin must preserve summary values and order');
+  if (width === 1920 || width < 900) {
+    assert.equal(during.rows,1);
+    assert.equal(during.height,before.height,'single-row pin must preserve summary height');
+  }
+  if (width === 1440 && before.values.length >= 12 && before.hasGroups) assert.equal(during.rows,2);
+  if (during.rows > 1) {
+    assert.equal(during.rows,2);
+    assert.equal(during.grouped,true,'frame and resource groups must remain distinct');
+  }
   assert.ok(width < 900 ? locked.width === initial.width : locked.width < initial.width);
   const changed = JSON.stringify(locked.labels) !== JSON.stringify(initial.labels);
   async function checkTicks(expect) {
@@ -139,10 +167,12 @@ async function exercise(page, width, reduced) {
   await checkTicks(changed && !reduced);
   await click(.62);
   assert.notEqual(await reading(.62), first, 'moving the lock must update the timestamp');
+  assert.deepEqual(await readOverview(),during,'relocking must not rebuild or reflow the overview');
   await checkTicks(false);
   assert.equal(await blueLine(page, chart, .33), false, 'previous lock still visible');
   await page.keyboard.press('Escape');
   await settled(page, false);
+  assert.deepEqual(await readOverview(),before,'release must restore the full-width summary');
   assert.equal(await blueLine(page, chart, .62), false, 'line survived Escape');
   await checkTicks(changed && !reduced);
   await ticks.evaluate(probe => probe.stop());
@@ -162,6 +192,7 @@ async function exercise(page, width, reduced) {
   await settled(page, false);
   assert.equal(await blueLine(page, chart, .44), false, 'line survived rapid release');
   assert.equal((await grid(chart)).width, initial.width);
+  assert.deepEqual(await readOverview(),before,'rapid reversal must leave no stale split or ghost');
   const { drift, stretch } = await stop.evaluate(done => done());
   await stop.dispose();
   assert.ok(drift <= 1, 'first chart jumped by ' + drift + 'px');

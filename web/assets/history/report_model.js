@@ -90,7 +90,153 @@
     return {descriptors:status.platform_latest||{},points:window.PerfCharts.recentLivePoints(status.platform_series||[],'time',status.platform_time_unit),
       origin:status.platform_origin||0,unit:status.platform_time_unit,changed:status.platform_changed_metrics||[]};
   }
-  window.PerfReportModel={fromSamples:fromSamples,fromRows:fromRows,fromLive:fromLive,eventSamples:eventSamples,waitingForGameFrame:waitingForGameFrame};
+  // Only the history overview requests CV. Consume original observations before
+  // display hold/decimation, keeping one partial second and population moments.
+  function fpsSeconds(key) {
+    const second=1e9;
+    let ns=0, frames=0, count=0, mean=0, m2=0, estimated=false, zeroSpan=0;
+    function gap() {
+      ns=frames=zeroSpan=0; // Never join partial seconds across lost coverage.
+    }
+    function commit(value=frames,repeat=1) {
+      const delta=value-mean;
+      count+=repeat;
+      mean+=delta*repeat/count;
+      m2+=delta*(value-mean)*repeat;
+      ns=frames=0;
+    }
+    function rate(fps,duration) {
+      if(!Number.isSafeInteger(duration)||duration<=0)return gap();
+      if(fps===0)zeroSpan+=duration;
+      else { estimated=true; zeroSpan=0; }
+      if(ns+duration>=second){
+        const part=second-ns;
+        commit(frames+fps*part/second);
+        duration-=part;
+        if(duration>=second)commit(fps,Math.floor(duration/second));
+        duration%=second;
+      }
+      frames+=fps*duration/second;
+      ns+=duration;
+    }
+    function intervals(values,start,end) {
+      // The first new frame after a confirmed static window can span that
+      // same pause. Account for it once, including a pause at end of capture.
+      for(let i=start;i<end;i++){
+        let dt=values[i];
+        if(zeroSpan && dt>zeroSpan)dt-=zeroSpan;
+        zeroSpan=0;
+        ns+=dt;
+        // Frame endpoints belong to (start, end], including exact boundaries.
+        if(ns>second){
+          // Batch whole empty seconds so even a very long pause takes O(1).
+          const crossed=Math.floor((ns-1)/second), remainder=ns-crossed*second;
+          commit();
+          if(crossed>1)commit(0,crossed-1);
+          ns=remainder;
+        }
+        frames++;
+        if(ns===second)commit();
+      }
+    }
+    function result() {
+      if(count<2 || !(mean>0))return null;
+      const value=100*Math.sqrt(m2/count)/mean;
+      return Number.isFinite(value)?{key,value,count,estimated}:null;
+    }
+    return {gap,rate,intervals,result};
+  }
+  function validIntervals(values) {
+    return Array.isArray(values)&&values.length>0&&values.every(dt=>Number.isSafeInteger(dt)&&dt>0);
+  }
+  function androidFpsCv(prepared) {
+    if(prepared.targetSwitched)return null;
+    const seconds=fpsSeconds('fps');
+    let target, layer, lastSeq, lastTime, continuous=false;
+    function observe(data,time,seq,values,offset,length) {
+      if(Number.isSafeInteger(seq)){
+        if(seq<=lastSeq)return;
+        if(lastSeq!=null && seq!==lastSeq+1)continuous=false;
+        lastSeq=seq;
+      }
+      if(!Number.isFinite(time)||time<0){continuous=false;return;}
+      if(time<=lastTime)return;
+      const duration=Math.round((time-lastTime)*1e6);
+      lastTime=time;
+      if(data?.layer!==layer || (duration>1.5e9 && !length))continuous=false;
+      layer=data?.layer;
+      if(!continuous)seconds.gap();
+      if(!Number.isFinite(data?.fps)||data.fps<0||data.error||data.reason_code==='target_background'){
+        continuous=false;
+        return;
+      }
+      // SurfaceFlinger's first ring after startup or a layer reset can
+      // contain seconds of frames from before this observation. Rebase.
+      if(continuous){
+        if(data.fps===0)seconds.rate(0,duration);
+        else if(length)seconds.intervals(values,offset,offset+length);
+        else seconds.rate(data.fps,duration);
+      }
+      continuous=true;
+    }
+    for(const row of prepared.rows){
+      if(row.target && target && row.target!==target)return null;
+      if(row.target)target=row.target;
+      if(row.fps_windows_dropped)continuous=false;
+      const windows=row.fps_windows, values=row.frame_intervals_ns;
+      if(Array.isArray(windows)&&windows.length){
+        // A row may pack several native queries. Split only when the
+        // individual counts account for the complete, ordered interval list.
+        const aligned=validIntervals(values)&&windows.reduce((n,w)=>{
+          const size=w?.data?.jank_total??0;
+          return Number.isSafeInteger(size)&&size>=0?n+size:NaN;
+        },0)===values.length;
+        let offset=0;
+        for(const w of windows){
+          const length=aligned?w?.data?.jank_total||0:0;
+          observe(w?.data,w?.sampled_t_ms,w?.seq,values,offset,length);
+          offset+=length;
+        }
+      }else if(window.PerfCharts.metricIsFresh(row,'fps')){
+        const meta=row.metric_meta?.fps;
+        observe(row.fps,meta?.sampled_at_ms??row.t_ms,meta?.seq,values,0,validIntervals(values)?values.length:0);
+      }
+    }
+    return seconds.result();
+  }
+  function platformFpsCv(points,key,unit,changed) {
+    const scale={ns:1,us:1e3,ms:1e6,s:1e9}[unit];
+    if(!key||!scale||changed?.includes(key))return null;
+    const seconds=fpsSeconds(key);
+    let lastTime,instance;
+    for(const point of points){
+      if(!(key in point.values))continue; // unrelated asynchronous update
+      if(!Number.isFinite(point.time)||point.time<=lastTime)continue;
+      const elapsed=Math.round((point.time-lastTime)*scale);
+      lastTime=point.time;
+      const fps=point.values[key], intervals=point.frame_intervals_ns;
+      const reset=point.round_gap || (instance!=null && point.instance!=null && instance!==point.instance);
+      if(point.instance!=null)instance=point.instance;
+      if(reset)seconds.gap();
+      if(!Number.isFinite(fps)||fps<0||point.fps_reason||point.held?.has(key)){
+        seconds.gap();
+        continue;
+      }
+      if(fps>0 && validIntervals(intervals)){
+        seconds.intervals(intervals,0,intervals.length);
+        continue;
+      }
+      // CoreProfile weights are device nanoseconds. Game-layer FPS carries
+      // seconds. Older unweighted sources need adjacent source timestamps.
+      const weight=point.weights?.[key];
+      const duration=key==='fps.coreprofile_system_graphics'&&weight?Math.round(weight):
+        key==='fps'&&weight?Math.round(weight*1e9):!reset&&elapsed<=1.5e9?elapsed:null;
+      seconds.rate(fps,duration);
+    }
+    return seconds.result();
+  }
+  window.PerfReportModel={fromSamples:fromSamples,fromRows:fromRows,fromLive:fromLive,eventSamples:eventSamples,waitingForGameFrame:waitingForGameFrame,
+    androidFpsCv:androidFpsCv,platformFpsCv:platformFpsCv};
 })();
 // Candidate snapshots are explicit observations, never automatic game ownership.
 (function () {

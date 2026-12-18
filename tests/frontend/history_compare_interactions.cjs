@@ -175,8 +175,10 @@ async function check(page, base, names, width, reduced) {
   if (width === 320) {
     // 两份真实报告不一定有相同项。仅在窄屏用例中注入零差值、缺测各一行。
     await page.evaluate(() => {
-      const tails = window.PerfCharts.frameTails;
-      window.PerfCharts.frameTails = points => ({...tails(points), low1:0, low5:null});
+      const historyItems = window.PerfPlatformCards.historyItems;
+      window.PerfPlatformCards.historyItems = (platform,...rest) => historyItems(platform,...rest)
+        .filter(item => platform !== 'ios' || item.key !== 'low5')
+        .map(item => item.key === 'low1' ? {...item,numericValue:0} : item);
     });
   }
   const panel = page.locator('#compare-panel'), slots = page.locator('#cmp-slots');
@@ -194,8 +196,9 @@ async function check(page, base, names, width, reduced) {
     // 替换期间旧表可以继续显示。等新列加载后再核对联动状态。
     await page.waitForFunction(expected => {
       const titles = document.querySelectorAll('#compare-panel .report-identity .column-name');
-      return titles.length === 2 && expected.every((name,i) => !name || titles[i].textContent === name);
-    }, pair.map(name => meta(name).remark));
+      return !document.querySelector('#compare-panel[aria-busy="true"]') &&
+        titles.length === 2 && expected.every((name,i) => titles[i].textContent === name);
+    }, pair.map(name => meta(name).remark || name.split('/').at(-1)));
     await settle(page);
     const titles = await panel.locator('.report-identity .column-name').allTextContents();
     assert.deepEqual(await slots.locator('.slot-name').allTextContents(), titles);
@@ -204,7 +207,13 @@ async function check(page, base, names, width, reduced) {
       if (meta(name).remark) assert.equal(titles[i], meta(name).remark);
     }
     assert.equal(await page.locator('.compare-btn[aria-pressed=true]').count(), 2);
-    assert.equal(await panel.locator('tr.cmp-row').count(), 5, 'cross-platform metrics');
+    assert.deepEqual(await panel.locator('tr.cmp-row th').allTextContents(),
+      ['帧率波动率','帧时间 P95','1% Low','5% Low','时长','采样点数'], 'cross-platform metrics');
+    const cv = panel.locator('[data-metric="fps_cv"]');
+    for (const reading of await cv.locator('.pair-value').allTextContents()) {
+      assert.match(reading, /^\d[\d,]*\.\d{2} %$/);
+    }
+    assert.match(await cv.locator('.cmp-delta').textContent(), /百分点$/);
   }
   const entry = await watchEntry(page);
   const expectedEntry = reduced ? [] : ['slots', 'results'];

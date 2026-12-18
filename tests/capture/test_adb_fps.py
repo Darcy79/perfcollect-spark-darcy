@@ -54,12 +54,13 @@ def response(process, data):
 
 
 class TestFpsShell(unittest.TestCase):
-    def channel(self, reply=response):
+    def channel(self, reply=response, **shell_options):
         process = Process(reply)
         patcher = patch("platforms.android.connection.adb_fps.subprocess.Popen", return_value=process)
         factory = patcher.start()
         self.addCleanup(patcher.stop)
-        shell = FpsShell(["adb", "-s", "serial"], timeout=.05)
+        # Normal protocol checks must allow the reader thread time to run on busy hosts.
+        shell = FpsShell(["adb", "-s", "serial"], **shell_options)
         self.addCleanup(shell.close)
         return shell, process, factory
 
@@ -100,7 +101,7 @@ class TestFpsShell(unittest.TestCase):
             shell.query(["rm", "something"])
 
     def test_timeout_never_returns_partial_response(self):
-        shell, _, _ = self.channel(lambda process, data: None)
+        shell, _, _ = self.channel(lambda process, data: None, timeout=.05)
         with self.assertRaisesRegex(FpsShellError, "timeout"):
             shell.query(ARGS)
 

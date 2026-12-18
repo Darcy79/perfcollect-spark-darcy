@@ -294,9 +294,12 @@
     var weighted=(key==='fps' && gameLayerFps(metric)) || rules.includes('weighted_mean');
     var mode=rules.includes('sum')?'sum':weighted?'weighted_mean':'mean';
     var divisor=factor(metric,key);
-    return window.PerfCharts.rangeStatsLine(metricName(key,metric,descriptors),
-      points.map(function(p){var v=p.values[key];return finite(v)?v/divisor:null;}),
-      metric.unit==='count'&&key!=='process.thread_count'?'次':displayUnit(metric,key),mode,
+    var label=metricName(key,metric,descriptors);
+    var values=points.map(function(p){var v=p.values[key];return finite(v)?v/divisor:null;});
+    var unit=metric.unit==='count'&&key!=='process.thread_count'?'次':displayUnit(metric,key);
+    if(/^(?:memory\.|(?:sys_)?mem_\w+_kb$)/.test(key) && mode==='mean')
+      return window.PerfCharts.memoryRangeLines(label,values,unit,points,key);
+    return window.PerfCharts.rangeStatsLine(label,values,unit,mode,
       mode==='weighted_mean'?points.map(function(p){return (p.weights||{})[key];}):null,
       diskRate(key)?formatDiskRate:null);
   }
@@ -366,9 +369,9 @@
   }
   function frameTailCards(tails) {
     return [
-      {key:'frame_p95_ms',label:'帧时间 P95',numericValue:tails.p95_ms,value:fmt(tails.p95_ms),unit:'ms'},
-      {key:'low1',label:'1% Low',numericValue:tails.low1,value:formatFps(tails.low1),unit:'FPS'},
-      {key:'low5',label:'5% Low',numericValue:tails.low5,value:formatFps(tails.low5),unit:'FPS'}
+      {key:'frame_p95_ms',field:'p95',label:'帧时间 P95',numericValue:tails.p95_ms,value:fmt(tails.p95_ms),unit:'ms'},
+      {key:'low1',field:'low1',label:'1% Low',numericValue:tails.low1,value:formatFps(tails.low1),unit:'FPS'},
+      {key:'low5',field:'low5',label:'5% Low',numericValue:tails.low5,value:formatFps(tails.low5),unit:'FPS'}
     ];
   }
   // The chart legends still name the aggregation. Report cards and comparison rows
@@ -394,7 +397,7 @@
       value:frame.stutterPct.toFixed(2),numericValue:frame.stutterPct,unit:'%'});
     return items;
   }
-  function overviewItems(descriptors, points, changed, history, aggregates, platform, tails) {
+  function overviewItems(descriptors, points, changed, history, aggregates, platform, tails, fpsCv) {
     changed=changed||[];
     var jankKeys=platform==='harmonyos'?harmonyJankKeys(descriptors):[];
     function includeMissingJank(items) {
@@ -405,7 +408,7 @@
     }
     if(history){
       return window.PerfCharts.orderedReportItems(reportSummaryItems(descriptors,points,changed,aggregates)
-        .concat(frameTailCards(tails || window.PerfCharts.frameTails(points))));
+        .concat(frameTailCards(tails || window.PerfCharts.frameTails(points))),fpsCv);
     }
     var result=[];
     function add(key,label,note,sessionFpsMean) {
@@ -633,8 +636,8 @@
     var end=(state.points[state.points.length-1].time-state.origin)/state.scale;
     window.PerfCharts.paintTimeWave(state.wave,data(state.points,key,state.origin,state.unit),start,end);
   }
-  function iosChartData(descriptors,points,unit) {
-    var desc=Object.assign({},descriptors),scale={ns:1e9,us:1e6,ms:1000,s:1}[unit];
+  function iosChartDescriptors(descriptors) {
+    var desc=Object.assign({},descriptors);
     Object.keys(desc).forEach(function(k){
       if(desc[k].view&&metricView(k,desc[k]))return;
       // Legacy CoreAnimation FPS is not a validated high-refresh display counter.
@@ -642,6 +645,10 @@
       if(desc[k].scope==='display' && String(desc[k].source||'').includes('CoreAnimationFramesPerSecond'))delete desc[k];
       if((k.startsWith('io.process_disk_')&&!diskRate(k)) || (k.startsWith('memory.') && !['memory.resident_bytes','memory.phys_footprint_bytes'].includes(k)))delete desc[k];
     });
+    return desc;
+  }
+  function iosChartData(descriptors,points,unit) {
+    var desc=iosChartDescriptors(descriptors),scale={ns:1e9,us:1e6,ms:1000,s:1}[unit];
     var counters=['network.process_rx_bytes','network.process_tx_bytes'].filter(function(k){return desc[k];});
     if(!counters.length)return {desc:desc,points:points};
     counters.forEach(function(k){
@@ -684,6 +691,14 @@
     // original charts when an older capture has more than one possible FPS source.
     var fps=objectKeys(descriptors).concat(descriptors.fps?['fps']:[]);
     return fps.length===1?[fps[0]]:[];
+  }
+  // Comparison needs the same frame source and cards, without projecting network curves.
+  function historyItems(platform, model, tails, frameKeys) {
+    const {points, changed, aggregates, unit}=model;
+    const desc=platform==='ios' && !frameKeys ? iosChartDescriptors(model.descriptors) : model.descriptors;
+    const keys=frameKeys || platformFrameKeys(platform,desc,aggregates);
+    const cv=window.PerfReportModel.platformFpsCv(points,keys[0],unit,changed);
+    return overviewItems(desc,points,changed,true,aggregates,platform,tails,cv);
   }
   function frameGapText(code) {
     return ({
@@ -748,7 +763,7 @@
       return row;
     }).sort((a,b)=>a.time-b.time);
   }
-  function render(root, descriptors, points, origin, unit, changed, history, session, platform, labels, networkObservations, aggregates) {
+  function render(root, descriptors, points, origin, unit, changed, history, session, platform, labels, networkObservations, aggregates, options) {
     var groups=metricGroups;
     if(platform==='harmonyos'){
       groups=metricGroups.filter(g=>g[0]!=='GPU 频率' && g[0]!=='GPU 负载')
@@ -764,6 +779,7 @@
       });
     }
     var frameKeys=platformFrameKeys(platform,descriptors,aggregates);
+    var historyOverview=history && options?.historyOverview;
     var objects=objectKeys(descriptors);
     groups=objects.filter(function(k){return !metricView(k,descriptors[k]);}).map(function(k){return [metricName(k,descriptors[k],descriptors),[k],['#4fc3f7']];}).concat(viewGroups(descriptors,groups));
     var frameMetrics=new Set(frameKeys.concat(platform==='ios'?['stutter.coreprofile_system_graphics']:[]));
@@ -801,7 +817,7 @@
       if(labels&&session)makeLabels(state,timeline,session,history);
       if(history)state.networkTrack=node('div','network-change-track',null,root);
       var help=node('div','platform-chart-help',null,root);
-      state.closeHelp=window.PerfMetricHelp.mount(help,platform,history?'history':'live',descriptors);
+      state.closeHelp=window.PerfMetricHelp.mount(help,platform,historyOverview?'history':history?'offline':'live',descriptors);
       var plotRoot=node('div','platform-chart-stack',null,root);
       state.unavailable=node('details','platform-unavailable',null,root);
       state.unavailableTitle=node('summary',null,null,state.unavailable);
@@ -869,7 +885,9 @@
           (m.availability?'；可用性 '+m.availability:'')+(typeof m.reason==='string'?'；'+m.reason.slice(0,512):''));
     });
     var tails=history?window.PerfCharts.frameTails(points):aggregates&&aggregates.frame_tails||window.PerfCharts.frameTails([]);
-    var items=overviewItems(descriptors,points,changed,history,aggregates,platform,tails);
+    var items=historyOverview
+      ? historyItems(platform,{descriptors,points,changed,aggregates,unit},tails,frameKeys)
+      : overviewItems(descriptors,points,changed,history,aggregates,platform,tails);
     if(!history){
       var tailIndex=jankKeys.length?items.findLastIndex(item=>jankKeys.includes(item.key))+1:Math.min(items.length,1);
       items.splice(tailIndex,0,...frameTailCards(tails));
@@ -1014,7 +1032,7 @@
           seconds:function(x) {return c.chart.convertFromPixel({xAxisIndex:0},x);},
           lines:function(a,b) {
             var selected=state.points.filter(function(p){var t=(p.time-state.origin)/state.scale;return t>=a && t<=b;});
-            var lines=c.drawable.map(function(item){return rangeStats(item.key,state.descriptors[item.key],state.descriptors,selected);});
+            var lines=c.drawable.flatMap(function(item){return rangeStats(item.key,state.descriptors[item.key],state.descriptors,selected);});
             if(c.totals)lines.push(window.PerfCharts.networkSelectionLine(state.points,state.origin,state.scale,a,b,platform==='harmonyos'));
             return lines;
           }
@@ -1068,5 +1086,5 @@
   }
   if(window.addEventListener)window.addEventListener('resize',function(){owners.forEach(function(state){drawWave(state);setPin(state,state.pinTime);drawLabels(state);});});
   if(window.addEventListener)window.addEventListener('keydown',function(e){if(e.key==='Escape')owners.forEach(function(s){if(s.pinTime!==null)setPin(s,null);});});
-  window.PerfPlatformCards={displayPoints:platformDisplayPoints,displayText:displayText,displayUnit:displayUnit,factor:factor,metricView:metricView,viewGroups:viewGroups,labelRows:labelRows,iosChartData:iosChartData,keys:keys,requestKeys:requestKeys,render:render,dispose:dispose,data:data,summaryItems:summaryItems,reportSummaryItems:reportSummaryItems,overviewItems:overviewItems,metricName:metricName,harmonyReportStutter:harmonyReportStutter};
+  window.PerfPlatformCards={displayPoints:platformDisplayPoints,displayText:displayText,displayUnit:displayUnit,factor:factor,metricView:metricView,viewGroups:viewGroups,labelRows:labelRows,iosChartData:iosChartData,keys:keys,requestKeys:requestKeys,render:render,dispose:dispose,data:data,summaryItems:summaryItems,reportSummaryItems:reportSummaryItems,overviewItems:overviewItems,historyItems:historyItems,metricName:metricName,harmonyReportStutter:harmonyReportStutter};
 })();
